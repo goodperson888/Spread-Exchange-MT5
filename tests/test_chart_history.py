@@ -23,6 +23,27 @@ class ChartHistoryTests(unittest.TestCase):
     def sample(self, key, at, entry=1):
         self.store.sample(dict(key=key,time_ms=at,entry=entry,exit=entry+.1,valid=True))
 
+    def test_large_expired_history_is_deleted_in_bounded_batches(self):
+        old=self.at-40*86400000
+        count=self.store.CLEANUP_BATCH+10
+        with self.store.db:
+            for table in ('quotes','pair_quotes','quote_minutes'):
+                self.store.db.executemany(f'INSERT INTO {table} VALUES (?,?,?)',
+                    [(old+i,self.key,'{}') for i in range(count)])
+        self.store.sample(dict(key=self.key,time_ms=self.at,entry=1,exit=2),cleanup=False)
+        for table in ('quotes','pair_quotes','quote_minutes'):
+            self.assertEqual(self.store.db.execute(f'SELECT count(*) FROM {table} WHERE time<?',(old+count,)).fetchone()[0],count)
+        self.sample(self.key,self.at+1)
+        for table in ('quotes','pair_quotes','quote_minutes'):
+            self.assertEqual(self.store.db.execute(f'SELECT count(*) FROM {table} WHERE time<?',(old+count,)).fetchone()[0],10)
+        self.assertLess(int(time.time()*1000)-self.store.last_cleanup,60000)
+        self.assertGreater(int(time.time()*1000)-self.store.last_cleanup,58000)
+        self.store.last_cleanup=0
+        self.sample(self.key,self.at+2)
+        for table in ('quotes','pair_quotes','quote_minutes'):
+            self.assertEqual(self.store.db.execute(f'SELECT count(*) FROM {table} WHERE time<?',(old+count,)).fetchone()[0],0)
+        self.assertTrue(self.store.read_samples(self.key,self.at-1))
+
     def test_terminal_path_change_recovers_history_but_other_accounts_never_mix(self):
         variant=copy.deepcopy(self.c);variant['mt5']['terminal_path']='C:/test/terminal64.exe'
         foreign=copy.deepcopy(self.c);foreign['mt5']['account']='OTHER'

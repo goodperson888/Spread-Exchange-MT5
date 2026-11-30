@@ -166,6 +166,17 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
         self.store.close()
 
     def connect(self, config, api_key='', api_secret='', mt5_mcp_token=''):
+        # Browser timeouts do not cancel the handler. Never queue a second
+        # connection behind an unknown first outcome or overwrite its evidence.
+        gate = self.__dict__.setdefault('_connect_gate', threading.Lock())
+        if not gate.acquire(blocking=False):
+            raise ValueError('上一轮连接仍在处理中，请等待结果后再重试；页面超时不会取消后台连接')
+        try:
+            return self._connect(config,api_key,api_secret,mt5_mcp_token)
+        finally:
+            gate.release()
+
+    def _connect(self, config, api_key='', api_secret='', mt5_mcp_token=''):
         config = copy.deepcopy(config)
         validate_trading(config)
         if pool_pair(config) or native_pair(config):
@@ -174,23 +185,39 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
             return result
         started=time.monotonic()
         evidence=dict(started_ms=now_ms(),requested_mode=config['execution']['mode'],
-                      requested_lots=config['strategy']['mt5_lots'])
+                      requested_lots=config['strategy']['mt5_lots'],exchange=exchange_venues.venue(config))
+        stage_started = started
+        timings = []
         def record(state,error_code='NONE'):
             effective=getattr(self,'config',None) or {}
             plan=getattr(self,'plan',None) or {}
-            self.exchange_connection=register_connection(dict(evidence,state=state,error_code=error_code,
+            self.exchange_connection=register_connection(dict(evidence,state=state,error_code=error_code,timings=timings,
                 elapsed_ms=round((time.monotonic()-started)*1000),connected=bool(self.connected),
+                stage_elapsed_ms=round((time.monotonic()-stage_started)*1000),
                 effective_mode=effective.get('execution',{}).get('mode'),
                 effective_lots=plan.get('lots'),effective_qty=plan.get('qty')))
-        record('connecting')
+        def progress(stage):
+            nonlocal stage_started
+            at = time.monotonic()
+            if evidence.get('stage'):
+                timings.append(dict(stage=evidence['stage'],elapsed_ms=round((at-stage_started)*1000)))
+            evidence.update(stage=stage,stage_started_ms=now_ms())
+            stage_started=at
+            record('connecting')
+        self._exchange_progress = progress
+        progress('WAIT_RUNTIME')
         try:
             result=self._exchange_connect(config,api_key,api_secret,mt5_mcp_token)
         except Exception as exc:
             error=str(exc)
-            record('failed','QUOTE_TIME_REGRESSION' if '报价时间倒退' in error else
+            record('failed','RATE_LIMIT' if getattr(exc,'code',None)=='LIGHTER_RATE_LIMIT' else
+                'QUOTE_TIME_REGRESSION' if '报价时间倒退' in error else
                 'STORAGE_FULL' if 'database or disk is full' in error.lower() else
                 'TIMEOUT' if isinstance(exc,TimeoutError) or '超时' in error else 'CONNECTION_ERROR')
             raise
+        finally:
+            self.__dict__.pop('_exchange_progress',None)
+        progress('COMPLETE')
         record('connected')
         exchange_fee_reference.register(self.market_meta.get('exchange_fee_reference', {}))
         result['exchange_connection']=dict(self.exchange_connection)
@@ -208,6 +235,8 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
             raise ValueError('实盘连接需要币安 API Key 和 Secret Key；请先保存本机连接配置')
         
         with self.lock:
+            progress = self._exchange_progress
+            progress('VALIDATE_CONTEXT')
             if self._native_connection_pending():
                 raise ValueError('双品种行情仍在连接，请等待当前检查完成')
             if self.engine.state.get('enabled'):
@@ -231,11 +260,14 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
             meta = {'mt5_transport':'工作进程持久会话 + tick 轮询','exchange':exchange_venues.metadata(config),
                     'exchange_fee_reference':exchange_fee_reference.initial(config)}
             try:
+                progress('EXCHANGE_SPEC')
                 new_spec = new_binance.spec(config['symbol'])
                 if config['costs']['usdt_usd_auto']:
+                    progress('FX_REFERENCE')
                     fx = new_binance.usdt_usd()
                     config['costs']['usdt_usd'] = fx['value']
                     meta['fx'] = fx
+                progress('MT5_SESSION')
                 if config['mt5']['adapter'] == 'paper':
                     mt5 = inspect_paper_terminal(config['mt5'])
                     if not mt5.get('connected'):
@@ -265,6 +297,7 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
                             raise ValueError('当前 MT5 账户币种不是 USD，本版无法准确换算佣金和持仓费')
                         if int(snapshot['account'].get('margin_mode', -1)) != 2:
                             raise ValueError('当前 MT5 账户不是对冲模式；本版按逐组持仓管理，只允许 MT5 对冲账户实盘')
+                        progress('EXCHANGE_ACCOUNT')
                         try:
                             permissions = new_binance.api_permissions()
                         except Exception as exc:
@@ -272,6 +305,7 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
                             meta['binance_permission_warning'] = str(exc)
                         new_binance.preflight(permissions)
                         if config['costs']['binance_fee_auto']:
+                            progress('EXCHANGE_FEES')
                             try:
                                 fees = new_binance.commission_rate(config['symbol'])
                                 meta['exchange_fee_reference'] = exchange_fee_reference.verified(meta['exchange_fee_reference'],fees)
@@ -284,8 +318,10 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
                         # Opening capacity must not prevent connecting to recover,
                         # reconcile, adopt, or close positions already on-platform.
                         # Recheck with fresh funds when the user starts new entries.
+                        progress('MT5_MARGIN')
                         meta['mt5_margin_check'] = self._mt5_entry_margin_check(config,new_terminal)
 
+                progress('EXCHANGE_QUOTE')
                 new_stream = exchange_venues.stream(config,new_binance,BinanceBookTicker).start()
                 market = new_stream.quote(max_age_ms=config['strategy']['max_quote_age_ms'],wait_ms=2500)
                 if market is None:
@@ -293,6 +329,7 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
                     meta['binance_transport'] = 'REST 回退（WebSocket 正在重连）'
                 else:
                     meta['binance_transport'] = 'WebSocket 盘口' if exchange_venues.venue(config)=='lighter' else 'WebSocket bookTicker'
+                progress('PAIR_PLAN')
                 new_plan = executable_plan(config, snapshot['spec'], new_spec, market['bid'])
                 new_quote = self._quote(snapshot['quote'], market, config,prefer_newer=True)
                 broker = PaperBroker() if mode == 'paper' else LiveBroker(config, new_binance, new_terminal, new_spec)
@@ -305,10 +342,14 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
                 self.engine.state.pop('entry_margin',None)
                 if meta.get('mt5_margin_check'):
                     self.engine.state['entry_margin']={**meta['mt5_margin_check'],'phase':'connect'}
+                progress('JOURNAL_PAUSE')
                 self.engine.pause('实盘连接已建立，启动前必须完成持仓对账' if mode=='live'
                                   else '纸面行情已连接，新开仓尚未启动')
-                self.store.sample(new_quote)
+                progress('FIRST_SAMPLE')
+                self.store.sample(new_quote,cleanup=False)
+                progress('QUOTE_BRIDGE')
                 self._restore_push_bridge()
+                progress('PREPARE_WORKERS')
                 def publish(q):
                     self.store.sample(q)
                 new_pump = QuotePump(config,new_binance,new_stream,new_terminal,self.push_bridge,
@@ -330,6 +371,7 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
                                        new_risk_monitor,new_stream,new_terminal,new_binance))
                 raise
 
+            progress('INSTALL_CONNECTION')
             old_resources=tuple(getattr(self,name,None) for name in
                 ('pump','external_monitor','maintenance','entry_preflight','risk_monitor','market_stream','terminal','binance'))
             self.pool=None;self.engine.multi_pair=False
@@ -369,6 +411,7 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
             self.reconciled = False
             self.pump=new_pump
             try:
+                progress('START_WORKERS')
                 self.pump.start()
                 if self.external_monitor: self.external_monitor.start()
                 self.maintenance.start()
@@ -383,9 +426,11 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
                 self._disconnect_pair_resources()
                 raise
             finally:
+                if sys.exc_info()[0] is None:progress('CLOSE_PREVIOUS')
                 current=(new_pump,new_external,new_maintenance,new_preflight,new_risk_monitor,new_stream,new_terminal,new_binance)
                 self._close_resources(resource for resource in old_resources
                                       if not any(resource is item for item in current))
+            progress('STATUS_SNAPSHOT')
             return self.snapshot()
 
     @staticmethod

@@ -698,6 +698,7 @@
     const rawAlarm=connection?.state==='failed'?connection.message||result.last_error
       :exchangeFailure?result.last_error||'上次重新连接未完成'
       :(connecting||!result.connected)&&/双品种已连接/.test(state.alarm||'')?result.last_error||''
+      :!result.connected?result.last_error||(state.alarm?'上次运行提示（非本次连接结果）：'+state.alarm:'')
       :state.alarm||result.last_error||(currentPause?pause.reason_label:'');
     // A rollback can finish after the pause alarm was written. Keep the
     // durable group reason in the history, but do not present the old

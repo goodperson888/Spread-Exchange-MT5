@@ -16,20 +16,45 @@ from liquidity_guard import safe_evidence as liquidity_evidence
 
 
 _CURRENT_CONNECTION = {}
+_CONNECTION_UPDATED = 0
+CONNECTION_STAGES = dict(WAIT_RUNTIME='等待运行锁',VALIDATE_CONTEXT='核验连接配置',
+    EXCHANGE_SPEC='读取交易所合约规格',FX_REFERENCE='读取换算汇率',MT5_SESSION='读取 MT5 会话与账户',
+    EXCHANGE_ACCOUNT='核验交易所账户',EXCHANGE_FEES='读取交易所费率',MT5_MARGIN='检查单组保证金',
+    EXCHANGE_QUOTE='读取交易所首轮行情',PAIR_PLAN='核验配对数量',JOURNAL_PAUSE='持久化暂停记录',
+    FIRST_SAMPLE='写入首笔行情',QUOTE_BRIDGE='启动 EA 报价接收器',PREPARE_WORKERS='准备后台观察',
+    INSTALL_CONNECTION='安装新连接',START_WORKERS='启用行情与后台观察',
+    CLOSE_PREVIOUS='关闭旧连接',STATUS_SNAPSHOT='生成连接结果',COMPLETE='连接完成')
 
 
 def register_connection(sample):
     """Publish a tiny immutable connection outcome; never retain config/errors."""
-    global _CURRENT_CONNECTION
-    clean=numbers(sample,'started_ms elapsed_ms requested_lots effective_lots effective_qty')
+    global _CURRENT_CONNECTION, _CONNECTION_UPDATED
+    clean=numbers(sample,'started_ms elapsed_ms stage_started_ms stage_elapsed_ms requested_lots effective_lots effective_qty')
+    if sample.get('exchange') in ('binance','lighter'):clean['exchange']=sample['exchange']
+    if sample.get('stage') in CONNECTION_STAGES:
+        clean.update(stage=sample['stage'],stage_label=CONNECTION_STAGES[sample['stage']])
+    if isinstance(sample.get('timings'),list):
+        clean['timings']=[dict(stage=row['stage'],**numbers(row,'elapsed_ms')) for row in sample['timings'][-24:]
+                          if isinstance(row,dict) and row.get('stage') in CONNECTION_STAGES]
     for key in ('requested_mode','effective_mode'):
         if sample.get(key) in ('paper','live'):clean[key]=sample[key]
     if sample.get('state') in ('connecting','connected','failed'):clean['state']=sample['state']
-    if sample.get('error_code') in ('NONE','QUOTE_TIME_REGRESSION','STORAGE_FULL','TIMEOUT','CONNECTION_ERROR'):
+    if sample.get('error_code') in ('NONE','QUOTE_TIME_REGRESSION','STORAGE_FULL','TIMEOUT','CONNECTION_ERROR','RATE_LIMIT'):
         clean['error_code']=sample['error_code']
     if type(sample.get('connected')) is bool:clean['connected']=sample['connected']
+    _CONNECTION_UPDATED=time.monotonic()
     _CURRENT_CONNECTION=clean
     return dict(clean)
+
+
+def connection_snapshot():
+    updated=_CONNECTION_UPDATED
+    result=dict(_CURRENT_CONNECTION)
+    if result.get('state')=='connecting':
+        delta=round(max(0,time.monotonic()-updated)*1000)
+        for field in ('elapsed_ms','stage_elapsed_ms'):
+            if field in result:result[field]+=delta
+    return result
 
 
 def numbers(row, fields):
@@ -348,10 +373,13 @@ def export_report(path):
         db.close()
     report=build_report(state,events)
     report['market_transport']=transport_snapshot(_CURRENT_TRANSPORT)
-    report['connection']=dict(_CURRENT_CONNECTION)
+    report['connection']=connection_snapshot()
+    if report['connection'].get('exchange')=='lighter':
+        from lighter_broker import REQUEST_BUDGET
+        report['exchange_request_budget']=REQUEST_BUDGET.status()
     report['exchange_fee_reference']=exchange_fee_reference.snapshot()
     report['notes'].append('exchange_fee_reference为当前连接采用的单边百分比费率及来源：verified=账户核验、manual=手填、fallback=自动读取失败后备用估算、estimate=纸面估算；error_code仅为固定分类。盘口证据中的fee_basis与费用拆分记录当次判断依据，非实际扣费。后台核验仅供后续新组，已有组费用保持锁定；不含账户、凭据、原始回执或错误原文。')
-    report['notes'].append('connection为本进程最近一次交易所/MT5连接尝试的请求模式、手数及完成后的实际模式和数量；失败可保留旧连接。runtime是数据库最后提交状态，两者含义不同；不含配置原文、凭据或错误原文，不增加平台查询。')
+    report['notes'].append('connection为本进程最近一次交易所/MT5连接尝试，stage为当前步骤，timings为已结束步骤耗时，elapsed_ms为本机单调总耗时；失败可保留旧连接。exchange_request_budget为 Lighter 本地滚动限流计数与等待时间，不代表平台额度。runtime是数据库最后提交状态，旧暂停原因不代表本次连接错误；不含配置原文、凭据或错误原文，不增加平台查询。')
     report['notes'].append('market_transport为导出时当前连接的内存行情通道状态、重连次数及固定错误分类；不新增平台请求，不含原始错误、代理地址或凭据，不能还原过去每次断线。')
     report['storage']=storage_snapshot(path)
     report['notes'].append('storage为导出时数据所在磁盘的可用空间及数据库/WAL/SHM大小，单位字节；按需读取，不增加下单路径的磁盘检查，不含数据目录路径。')

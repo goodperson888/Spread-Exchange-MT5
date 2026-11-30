@@ -9,6 +9,23 @@ from trading_store import Store
 
 
 class DiagnosticsTests(unittest.TestCase):
+    def test_pending_connection_clock_and_stage_allowlist(self):
+        from unittest.mock import patch
+        from execution_diagnostics import connection_snapshot
+        self.addCleanup(register_connection,{})
+        with patch('execution_diagnostics.time.monotonic',return_value=10):
+            register_connection(dict(state='connecting',elapsed_ms=200,stage_elapsed_ms=100,
+                stage='FIRST_SAMPLE',exchange='lighter',error_code='RATE_LIMIT',
+                timings=[dict(stage='MT5_MARGIN',elapsed_ms=15,account='SECRET'),
+                         dict(stage='SECRET',elapsed_ms=20)],api_key='SECRET'))
+        with patch('execution_diagnostics.time.monotonic',return_value=12):
+            result=connection_snapshot()
+        self.assertEqual(result['elapsed_ms'],2200)
+        self.assertEqual(result['stage_elapsed_ms'],2100)
+        self.assertEqual(result['stage_label'],'写入首笔行情')
+        self.assertEqual(result['timings'],[dict(stage='MT5_MARGIN',elapsed_ms=15)])
+        self.assertNotIn('SECRET',json.dumps(result))
+
     def test_connection_outcome_is_allowlisted_and_separate_from_persisted_mode(self):
         self.addCleanup(register_connection,{})
         with tempfile.TemporaryDirectory() as directory:

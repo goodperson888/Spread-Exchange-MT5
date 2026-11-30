@@ -166,6 +166,20 @@ class VenueTests(unittest.TestCase):
         with self.assertRaisesRegex(Exception,'额度'):b.take(priority=True)
         now[0]=220.;b.take(priority=True)
 
+    def test_budget_status_is_read_only_and_accounts_for_reserved_slots(self):
+        now=[100.];b=RequestBudget(lambda:now[0])
+        for _ in range(46):b.take()
+        now[0]=110.
+        for _ in range(10):b.take(priority=True)
+        before=list(b.calls)
+        self.assertEqual(b.status()['read_retry_ms'],50000)
+        self.assertEqual(b.status()['used'],56)
+        self.assertEqual(list(b.calls),before)
+        now[0]=160.
+        self.assertEqual(b.status()['used'],10)
+        self.assertEqual(b.status()['read_retry_ms'],0)
+        b.backoff();self.assertEqual(b.status()['read_retry_ms'],60000)
+
     def test_risk_uses_cross_equity_not_deposited_collateral(self):
         account=dict(collateral='1000',cross_asset_value='50',cross_maintenance_margin_requirement='45',available_balance='5')
         self.assertEqual(Lighter.risk_account(account)['totalMarginBalance'],50)

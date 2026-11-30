@@ -41,6 +41,17 @@ class RequestBudget:
     def backoff(self):
         with self.lock:self.blocked_until=max(self.blocked_until,self.clock()+60)
 
+    def status(self):
+        """Cached local accounting only; no requests and no budget consumption."""
+        with self.lock:
+            now=self.clock()
+            active=[at for at in self.calls if at>now-60]
+            # More than 46 slots can be occupied by reserved trade requests.
+            ready_at=active[len(active)-46]+60 if len(active)>=46 else now
+            return dict(window_ms=60000,used=len(active),read_limit=46,priority_limit=56,
+                        read_retry_ms=round(max(0,ready_at-now,self.blocked_until-now)*1000),
+                        backoff_ms=round(max(0,self.blocked_until-now)*1000))
+
 
 REQUEST_BUDGET=RequestBudget()
 

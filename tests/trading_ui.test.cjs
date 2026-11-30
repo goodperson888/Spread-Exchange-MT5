@@ -4,6 +4,15 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 
+test('disconnected status labels an old pause separately from current connection errors',async()=>{
+ const snapshot={connected:false,state:{enabled:false,groups:[],orders:[],alarm:'Lighter 查询额度暂不足'},capabilities:{mode:'live'}};
+ const f=pageFixture(false,{'/api/trading/status':()=>snapshot});await f.refresh();
+ assert.match(f.el('trading-result').textContent,/上次运行提示（非本次连接结果）：Lighter 查询额度暂不足/);
+ snapshot.last_error='本次 MT5 会话已断开';await f.refresh();
+ assert.match(f.el('trading-result').textContent,/本次 MT5 会话已断开/);
+ assert.doesNotMatch(f.el('trading-result').textContent,/Lighter 查询额度暂不足/);
+});
+
 // Execute the actual button handlers without contacting any trading account.
 function pageFixture(reconcileFails = false, handlers = {}) {
   const elements = new Map(), calls = [], charts=[], streams=[], listeners={}, windowListeners={};

@@ -57,6 +57,51 @@ class EntryMarginTests(unittest.TestCase):
 
     def connect(self):return self.r.connect(self.c,'test-key','test-secret')
 
+    def test_second_connect_rejected_without_wait_or_replacing_first_evidence(self):
+        entered=threading.Event();release=threading.Event();errors=[]
+        read=self.terminal.call.side_effect
+        def held(command,**kwargs):
+            if command=='snapshot':entered.set();release.wait(3)
+            return read(command,**kwargs)
+        self.terminal.call.side_effect=held
+        def first():
+            try:self.connect()
+            except Exception as exc:errors.append(exc)
+        thread=threading.Thread(target=first);thread.start()
+        try:
+            self.assertTrue(entered.wait(2))
+            evidence=self.r.exchange_connection
+            with self.assertRaisesRegex(ValueError,'上一轮连接仍在处理'):self.connect()
+            self.assertIs(self.r.exchange_connection,evidence)
+        finally:
+            release.set();thread.join(3)
+        self.assertFalse(thread.is_alive());self.assertEqual(errors,[])
+        self.assertTrue(self.r.connected)
+        self.assertEqual(self.r.exchange_connection['stage'],'COMPLETE')
+
+    def test_first_sample_skips_retention_and_exports_exact_pending_stage(self):
+        from execution_diagnostics import connection_snapshot
+        original=self.store.sample
+        def sample(q,**kwargs):
+            self.assertEqual(kwargs,{'cleanup':False})
+            evidence=connection_snapshot()
+            self.assertEqual(evidence['stage'],'FIRST_SAMPLE')
+            self.assertEqual(evidence['state'],'connecting')
+            original(q,**kwargs)
+        with patch.object(self.store,'sample',side_effect=sample):self.connect()
+        self.assertEqual(self.store.last_cleanup,0)
+        stages=[x['stage'] for x in self.r.exchange_connection['timings']]
+        self.assertIn('JOURNAL_PAUSE',stages);self.assertIn('FIRST_SAMPLE',stages)
+
+    def test_failed_connect_releases_gate_and_preserves_failure_stage(self):
+        from trading_brokers import ApiError
+        self.exchange.spec.side_effect=ApiError('LIGHTER_RATE_LIMIT','limited')
+        with self.assertRaises(ApiError):self.connect()
+        self.assertEqual(self.r.exchange_connection['stage'],'EXCHANGE_SPEC')
+        self.assertEqual(self.r.exchange_connection['error_code'],'RATE_LIMIT')
+        self.exchange.spec.side_effect=None
+        self.connect();self.assertTrue(self.r.connected)
+
     def existing_group(self):
         self.r.engine.start(self.c)
         self.r.engine.tick(self.c,dict(lots=.02,qty=2,contract=100),quote(self.c))

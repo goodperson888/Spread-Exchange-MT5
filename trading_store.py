@@ -41,6 +41,7 @@ def same_chart_market(left, right):
 
 
 class Store:
+    CLEANUP_BATCH = 512
     def __init__(self, path):
         self.path = Path(path).resolve()
         self.lock = threading.RLock()
@@ -80,7 +81,7 @@ class Store:
             self.db.executemany('INSERT INTO events(time,kind,data) VALUES (?,?,?)',
                 [(int(time.time()*1000),kind,json.dumps(data or {},allow_nan=False)) for kind,data in events])
 
-    def sample(self, quote):
+    def sample(self, quote, *, cleanup=True):
         # Process-local clocks cannot be interpreted after a restart. Copy
         # only for history; the strategy retains its original timing markers.
         quote={key:value for key,value in quote.items()
@@ -101,11 +102,19 @@ class Store:
             self.db.execute('INSERT OR IGNORE INTO quote_minutes VALUES (?,?,?)',
                             (bucket, quote['key'], json.dumps(quote, allow_nan=False)))
             now = int(time.time()*1000)
-            if now - self.last_cleanup >= 60000:
-                self.db.execute('DELETE FROM quotes WHERE time < ?', (now-86400000,))
-                self.db.execute('DELETE FROM pair_quotes WHERE time < ?', (now-86400000,))
-                self.db.execute('DELETE FROM quote_minutes WHERE time < ?', (now-30*86400000,))
-                self.last_cleanup = now
+            if cleanup and now - self.last_cleanup >= 60000:
+                # A reconnect after several idle days can leave millions of old
+                # samples. Bound each transaction so history retention cannot
+                # turn the first quote into one enormous deletion/WAL write.
+                pending = False
+                for history, age in (('quotes',86400000), ('pair_quotes',86400000),
+                                     ('quote_minutes',30*86400000)):
+                    deleted = self.db.execute(f'''DELETE FROM {history} WHERE rowid IN (
+                        SELECT rowid FROM {history} WHERE time < ? ORDER BY time LIMIT ?
+                    )''', (now-age,self.CLEANUP_BATCH)).rowcount
+                    pending = pending or deleted == self.CLEANUP_BATCH
+                # Catch up in small transactions, at most once per second.
+                self.last_cleanup = now - 59000 if pending else now
 
     def _bucketed(self, db, table, keys, start, end, limit):
         if end <= start or limit <= 0:
