@@ -95,6 +95,24 @@ class RejectMt5OpenBroker(PaperBroker):
 
 
 class EngineTests(unittest.TestCase):
+    def test_verified_terminal_cancel_skips_duplicate_query_but_rejects_bad_evidence(self):
+        for change,reused in (({},True),({'qty':3},False),({'ticket':'different'},False),
+                              ({'cancel_terminal_verified':False},False),({'qty':.2},False)):
+            with self.subTest(change=change):
+                broker=PaperBroker();engine=Engine(self.store,broker)
+                engine.state.update(groups=[],orders=[],enabled=True)
+                g={'id':'g','status':'opening'}
+                o={'id':'o','group':'g','leg':'binance','action':'open','requested':2,
+                   'result':dict(status='pending',qty=.5,price=4306,ticket='same')}
+                engine.state['groups']=[g];engine.state['orders']=[o]
+                broker.cancel=unittest.mock.Mock(return_value=dict(dict(status='done',qty=2,price=4306,
+                    ticket='same',cancel_terminal_verified=True),**change))
+                broker.query=unittest.mock.Mock(return_value=dict(status='unknown',qty=0,price=0))
+                engine.resolve(g)
+                self.assertEqual(broker.query.call_count,0 if reused else 1)
+                self.assertEqual(o['result']['status'],'done' if reused else 'pending')
+                if reused:self.assertEqual(o['result']['confirmation_source'],'cancel_terminal')
+
     def test_unknown_first_leg_reconciles_and_continues_within_exposure_window(self):
         broker=ReconcileThenFillBroker();engine=Engine(self.store,broker);engine.start(self.c)
         engine.tick(self.c,self.plan,quote(self.c))

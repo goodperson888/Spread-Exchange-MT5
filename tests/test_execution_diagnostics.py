@@ -9,6 +9,24 @@ from trading_store import Store
 
 
 class DiagnosticsTests(unittest.TestCase):
+    def test_private_order_transport_and_stage_metrics_are_allowlisted(self):
+        from types import SimpleNamespace
+        from execution_diagnostics import register_order_transport,order_transport_snapshot
+        from execution_evidence import result_evidence
+        self.addCleanup(register_order_transport,None)
+        register_order_transport(SimpleNamespace(status=lambda:dict(state='subscribed',ready=True,
+            reconnects=2,last_received_ms=123,terminal_updates=1,rejected_updates=0,
+            account='PRIVATE',auth='PRIVATE',error='PRIVATE')))
+        evidence=order_transport_snapshot()
+        self.assertTrue(evidence['ready']);self.assertEqual(evidence['reconnects'],2)
+        self.assertNotIn('PRIVATE',json.dumps(evidence))
+        result=result_evidence(dict(confirmation_source='private_push',timings=dict(
+            lighter_signer_queue_ms=1,lighter_sdk_send_ms=25,lighter_send_wait_ms=26,
+            lighter_confirmation_wait_ms=4,auth='PRIVATE')))
+        self.assertEqual(result['confirmation_source'],'private_push')
+        self.assertEqual(len(result['timings']),4);self.assertNotIn('PRIVATE',json.dumps(result))
+        self.assertNotIn('confirmation_source',result_evidence(dict(confirmation_source='PRIVATE')))
+
     def test_pending_connection_clock_and_stage_allowlist(self):
         from unittest.mock import patch
         from execution_diagnostics import connection_snapshot

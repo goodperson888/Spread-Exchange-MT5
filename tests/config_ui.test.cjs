@@ -110,6 +110,7 @@ test('opening dispatch and MT5 quote interval restore, dirty and save as pair ex
  assert.equal(f.run('dirtyFields.has("entry-dispatch")'),true);
  assert.equal(f.run('dirtyFields.has("mt5-quote-poll-ms")'),true);
  const c=f.run('formConfig()');assert.equal(c.execution.entry_dispatch,'serial');assert.equal(c.execution.mt5_quote_poll_ms,20);
+ f.edit('entry-dispatch','parallel');assert.equal(f.run('formConfig()').execution.entry_dispatch,'parallel');
  f.run('populate({...formConfig(),execution:{...formConfig().execution,entry_dispatch:"auto",mt5_quote_poll_ms:50}})');
  assert.equal(f.el('entry-dispatch').value,'auto');assert.equal(f.el('mt5-quote-poll-ms').value,'50');
 });

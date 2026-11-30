@@ -168,7 +168,7 @@
 <label id="exchange-symbol-field">交易所完整合约名<input id="symbol" list="exchange-symbols" value="XAUUSDT" maxlength="24" spellcheck="false"><datalist id="exchange-symbols"><option value="XAUUSDT"><option value="PAXGUSDT"></datalist></label>
 <label>执行模式<select id="exec-mode"><option value="paper">纸面模拟（可用 MCP）</option><option value="live">实盘（仅 Windows MT5）</option></select></label>
 <label>入场优先腿<select id="entry-leg"><option value="binance">币安优先（先卖币安，再买 MT5）</option><option value="mt5">MT5 优先（先买 MT5，再卖币安）</option></select></label>
-<label title="自动模式仅对已核验、独立安装的两个 MT5 终端并发开仓。双边意图一次事务保存后同时派发，各腿独立核验；并发不保证同时成交。单终端双品种、交易所 × MT5 继续串行，入场优先腿仅用于串行。保存后重新连接生效。">开仓派发方式<select id="entry-dispatch"><option value="auto">不同 MT5 终端自动并发</option><option value="serial">串行：按优先腿开仓</option></select></label>
+<label title="交易所 × MT5 默认串行，可手动选择双腿并发，减少等待第一腿确认的时间。自动模式仅对独立安装的两个 MT5 终端并发；同一 MT5 双品种仍串行。并发先一起保存两腿意图，再同时派发，不保证同时成交；拒单、部分成交或未知回执会核对原订单并保护性减仓。入场优先腿仅用于串行。保存后重新连接生效。">开仓派发方式<select id="entry-dispatch"><option value="auto">自动：交易所串行／独立 MT5 并发</option><option value="serial">串行：按优先腿开仓</option><option value="parallel">双腿并发：交易所与 MT5／独立 MT5</option></select></label>
 </div>
 <p id="mode-compatibility" class="note" role="status" aria-live="polite"></p>
 <div id="exchange-network"><div class="proxy-tools" id="binance-proxy-tools">

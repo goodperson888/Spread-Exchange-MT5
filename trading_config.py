@@ -105,8 +105,8 @@ def validate(c):
         raise ValueError('运行模式或行情来源无效')
     if e.get('entry_leg') not in ('binance', 'mt5'):
         raise ValueError('入场优先腿必须选择币安或 MT5')
-    if e['entry_dispatch'] not in ('auto', 'serial'):
-        raise ValueError('开仓派发方式必须为不同终端自动并发或串行')
+    if e['entry_dispatch'] not in ('auto', 'serial', 'parallel'):
+        raise ValueError('开仓派发方式必须为自动、串行或双腿并发')
     if c['mt5']['adapter'] not in ('paper', 'mcp', 'native'):
         raise ValueError('MT5 适配器无效')
     if e['mode'] == 'live' and (e['quote_source'] != 'market' or c['mt5']['adapter'] != 'native'):

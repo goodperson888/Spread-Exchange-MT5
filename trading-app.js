@@ -336,6 +336,11 @@
     if(el('record-pair-filter')?.value&&el('record-pair-filter').value!=='all')orders=orders.filter(o=>visibleGroups.has(o.group));
     if(!orders?.length) return '<p class="note">暂无双边订单。每次下单意图会先持久化，再发送到平台。</p>';
     const byGroup=new Map(groups.map(g=>[g.id,g]));
+    const openingLegsByGroup=new Map();
+    for(const o of orders)if(o.action==='open') {
+      if(!openingLegsByGroup.has(o.group))openingLegsByGroup.set(o.group,new Set());
+      openingLegsByGroup.get(o.group).add(o.leg);
+    }
     const page=recordPage('orders',orders.slice().reverse(),'双边订单流水');
     const rows=page.items.map(o=>{
       const r=o.result||{},g=byGroup.get(o.group),filled=Number(r.qty||0),price=Number(r.price||0);
@@ -344,7 +349,8 @@
       const quantity=isNative(g)?`${n(filled)} 手 / ${n(filled*g.leg_contracts[o.leg])} 合约数量`:o.leg==='mt5'&&g?`${n(filled)} 盎司 / ${n(filled/g.contract)} 手`:`${n(filled)} XAU`;
       const status=o.source==='external'?'平台外部平仓 · 已回补':o.imported?'原持仓成本登记（本次未下单）':r.status==='done'?(filled>0?'已成交':'未成交'):(r.status==='pending'?'待确认':'状态未知');
       const currency=isNative(g)?'USD':o.leg==='binance'?(g?.pair?.exchange==='lighter'?'USDC':'USDT'):'USD';
-      const fee=o.imported?'历史费用见接管汇总':Number.isFinite(Number(r.fee))?`${Number(r.fee).toFixed(4)} ${currency}${r.fee_verified?' · 已核验':''}`:'未单独回填';
+      const zeroRate=g?.pair?.exchange==='lighter'&&g?.costs?.binance_taker_percent===0;
+      const fee=o.imported?'历史费用见接管汇总':r.fee!=null&&Number.isFinite(Number(r.fee))?`${Number(r.fee).toFixed(4)} ${currency}${r.fee_verified?' · 已核验':''}`:zeroRate?'锁定费率 0% · 成交费用待核对':'成交费用待核对';
       const stages=[];
       if(Number.isFinite(o.dispatch_ms)&&Number.isFinite(o.signal_time_ms)) stages.push(`采样→调用 ${Math.max(0,o.dispatch_ms-o.signal_time_ms)} ms`);
       const execution=g?.['execution_'+o.action];
@@ -356,11 +362,19 @@
       if(Number.isFinite(r.request_ms)) stages.push(`适配器调用 ${r.request_ms} ms`);
       const initial=o.initial_result||r,t=initial.timings;
       if(Number.isFinite(t?.order_send_ms))stages.push(`MT5 order_send ${n(t.order_send_ms)} ms（调用至返回）`);
+      for(const [key,label] of [['lighter_signer_queue_ms','Lighter 签名通道排队'],['lighter_sdk_send_ms','Lighter SDK 签名与发送'],['lighter_send_wait_ms','Lighter 发送回报等待'],['lighter_confirmation_wait_ms','Lighter 成交确认等待']]) {
+        if(Number.isFinite(t?.[key]))stages.push(`${label} ${n(t[key])} ms`);
+      }
+      const sources={private_cache:'账户推送缓存',private_push:'账户实时推送',rest:'REST 查询',cancel_terminal:'撤单核对终态回执'};
+      if(sources[r.confirmation_source])stages.push(`成交确认来源：${sources[r.confirmation_source]}`);
       if(o.source!=='external'&&Number.isFinite(r.reconcile_time_ms)) stages.push(`查询确认 ${Math.max(0,r.reconcile_time_ms-o.created_ms)} ms（非实际成交延迟）`);
       else if(!Number.isFinite(r.request_ms)&&Number.isFinite(r.fill_time_ms)) stages.push(`意图→本机回报 ${Math.max(0,r.fill_time_ms-o.created_ms)} ms`);
       const timing=o.source==='external'?'<br><span class="muted">平台成交时间 · 后台回补</span>':o.imported||!stages.length?'':`<br><span class="muted" title="本机测量，含适配器内部校验；不是交易所撮合时间">${stages.join('<br>')}</span>`;
       const signal=Number.isFinite(o.signal_spread)?n(canonical(g,o.signal_spread)):'—';
-      const actual=Number.isFinite(o.actual_spread)?n(canonical(g,o.actual_spread)):'等待双边成交';
+      const openingLegs=openingLegsByGroup.get(o.group)||new Set();
+      const neverSent=['binance','mt5'].find(leg=>!openingLegs.has(leg));
+      const actual=Number.isFinite(o.actual_spread)?n(canonical(g,o.actual_spread)):
+        g?.status==='closed'?(g.entry_skipped?'本组未开仓':openingLegs.size===1&&!g.imported?`保护性撤回完成，${legLabel(g,neverSent)} 未下单`:'双边成交价差未核验'):'等待双边成交';
       const delta=canonical(g,o.spread_slippage);
       const spreadDelta=Number.isFinite(delta)?`${delta>=0?'+':''}${n(delta)}`:'—';
       const executionDetails=[];
@@ -416,6 +430,7 @@
     const exchange=legLabel(last,'binance'), names={verified:'账户已核验',manual:'手动填写',fallback:'备用估算，未核验',estimate:'纸面估算'};
     const errors={TIMEOUT:'读取超时',UNITS_UNVERIFIED:'平台非零费率单位尚未核验',READ_FAILED:'账户费率读取失败'};
     let message=!last?.connected?'连接后显示当前采用的交易所费率':r?`${exchange} 单边吃单费率 ${Number(r.taker_percent).toFixed(4)}% · ${names[r.state]||'来源待核对'}`:'交易所费率来源未记录，请重新连接更新';
+    if(last?.connected&&r?.state==='verified'&&r.taker_percent===0)message+=' · 当前账户零交易手续费';
     if(r?.state==='fallback')message+='；后台每 60 秒重试，请核对备用值';
     const detail=message+(r?.error_code&&r.error_code!=='NONE'?`。${errors[r.error_code]||'读取失败'}。`:'。')+
       (r?.checked_ms?`核验时间 ${dateTime(r.checked_ms)}。`:'')+(r?.attempted_ms?`最近尝试 ${dateTime(r.attempted_ms)}。`:'')+

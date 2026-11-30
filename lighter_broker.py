@@ -127,6 +127,8 @@ class SDKSession:
             from lighter_order_stream import LighterOrderStream
             self.stream=LighterOrderStream(BASE.replace('https:','wss:')+'/stream',account,self.auth,
                 lambda row,plan,owner,index: terminal_receipt(row,plan,owner,index)['status']=='done',proxy_url=proxy or None)
+            from execution_diagnostics import register_order_transport
+            register_order_transport(self.stream)
             self.stream.start()
         try:self.call(create(),timeout=15)
         except Exception:
@@ -182,15 +184,29 @@ class SDKSession:
         if r.get('code')!=200 or not isinstance(r.get('orders'),list):raise ValueError('Lighter 活动订单未确认')
         return r['orders']
 
-    async def find(self,market,index):
+    async def find(self,market,index,evidence=None,wait_empty=False):
+        evidence={} if evidence is None else evidence
         cached=self.stream.order(market,index)
-        if cached is not None:return cached
+        if cached is not None:
+            evidence['confirmation_source']='private_cache'
+            return cached
         rest=asyncio.create_task(self.find_rest(market,index))
         pushed=asyncio.create_task(self.stream.wait_order(market,index))
         try:
             done,_=await asyncio.wait((rest,pushed),return_when=asyncio.FIRST_COMPLETED)
-            if pushed in done and pushed.result() is not None:return pushed.result()
-            return await rest
+            if pushed in done and pushed.result() is not None:
+                evidence['confirmation_source']='private_push'
+                return pushed.result()
+            row=await rest
+            # A temporarily empty REST history is not a final rejection.
+            # Keep the private waiter alive within the caller's existing timeout.
+            if row is None and wait_empty:
+                update=await pushed
+                if update is not None:
+                    evidence['confirmation_source']='private_push'
+                    return update
+            evidence['confirmation_source']='rest'
+            return row
         finally:
             for task in (rest,pushed):
                 if not task.done():task.cancel()
@@ -214,21 +230,29 @@ class SDKSession:
         pushed=asyncio.create_task(self.stream.wait_order(plan['market_index'],index))
         try:
             done,_=await asyncio.wait((task,pushed),return_when=asyncio.FIRST_COMPLETED)
-            if pushed in done and pushed.result() is not None:return dict(accepted=True,terminal=pushed.result())
+            if pushed in done and pushed.result() is not None:
+                plan.setdefault('_evidence',{})['confirmation_source']='private_push'
+                return dict(accepted=True,terminal=pushed.result())
             return await asyncio.shield(task)
         finally:
             if not pushed.done():pushed.cancel()
             await asyncio.gather(pushed,return_exceptions=True)
 
     async def send_locked(self,plan,index):
+        queued=time.monotonic()
         async with self.write_lock:
+            plan.setdefault('_evidence',{})['lighter_signer_queue_ms']=round((time.monotonic()-queued)*1000,3)
             if time.monotonic()>=plan['deadline']:return dict(accepted=False,submitted=False)
             try:self.budget.take(priority=True)
             except ApiError:return dict(accepted=False,submitted=False,rate_limited=True)
-            _,response,error=await asyncio.wait_for(self.sdk.create_order(market_index=plan['market_index'],
-                client_order_index=index,base_amount=plan['base_amount'],price=plan['price'],is_ask=plan['is_ask'],
-                order_type=self.sdk.ORDER_TYPE_LIMIT,time_in_force=self.sdk.ORDER_TIME_IN_FORCE_IMMEDIATE_OR_CANCEL,
-                reduce_only=plan['reduce_only'],order_expiry=self.sdk.DEFAULT_IOC_EXPIRY),15)
+            started=time.monotonic()
+            try:
+                _,response,error=await asyncio.wait_for(self.sdk.create_order(market_index=plan['market_index'],
+                    client_order_index=index,base_amount=plan['base_amount'],price=plan['price'],is_ask=plan['is_ask'],
+                    order_type=self.sdk.ORDER_TYPE_LIMIT,time_in_force=self.sdk.ORDER_TIME_IN_FORCE_IMMEDIATE_OR_CANCEL,
+                    reduce_only=plan['reduce_only'],order_expiry=self.sdk.DEFAULT_IOC_EXPIRY),15)
+            finally:
+                plan['_evidence']['lighter_sdk_send_ms']=round((time.monotonic()-started)*1000,3)
             # Error strings and signed payloads never leave this session.
             return dict(accepted=bool(not error and response and as_dict(response).get('code')==200),submitted=True)
 
@@ -483,6 +507,11 @@ class Lighter:
     def submit(self,order,spec):
         try:plan=order_plan(order,spec);index=client_index(self.account,order['id'])
         except Exception as exc:return dict(status='done',qty=0,price=0,submitted=False,error=str(exc))
+        evidence=plan['_evidence']={}
+        def measured(result):
+            result['timings']={key:value for key,value in evidence.copy().items() if key.endswith('_ms')}
+            if 'confirmation_source' in evidence:result['confirmation_source']=evidence['confirmation_source']
+            return result
         if order.get('depth_guard'):
             try:
                 provider=getattr(self,'depth_provider',None)
@@ -501,32 +530,40 @@ class Lighter:
         try:
             session=self.sdk();remaining=plan['deadline']-time.monotonic()
             if remaining<=0:return dict(status='done',qty=0,price=0,submitted=False,error='Lighter 派发前报价或开仓时限已过期')
-            accepted=session.call(session.send(plan,index),timeout=min(18,max(.05,remaining)),mutation=True)
+            started=time.monotonic()
+            try:accepted=session.call(session.send(plan,index),timeout=min(18,max(.05,remaining)),mutation=True)
+            finally:evidence['lighter_send_wait_ms']=round((time.monotonic()-started)*1000,3)
             if isinstance(accepted,dict):
                 if accepted.get('submitted') is False:return dict(status='done',qty=0,price=0,submitted=False,error=(
                     'Lighter 请求额度暂不足，未发送订单' if accepted.get('rate_limited') else 'Lighter 等待签名通道期间报价或开仓时限已过期'))
                 if accepted.get('terminal') is not None:
-                    return terminal_receipt(accepted['terminal'],plan,self.account,index)
+                    return measured(terminal_receipt(accepted['terminal'],plan,self.account,index))
                 accepted=accepted.get('accepted',False)
             # Give the matching private push / REST history the remainder of
             # the original entry window; acceptance alone cannot hedge MT5.
             if accepted and plan['deadline']>time.monotonic():
                 try:
-                    row=session.call(session.find(plan['market_index'],index),timeout=min(1.,max(.05,plan['deadline']-time.monotonic())))
+                    started=time.monotonic()
+                    try:row=session.call(session.find(plan['market_index'],index,evidence,wait_empty=True),timeout=min(1.,max(.05,plan['deadline']-time.monotonic())))
+                    finally:evidence['lighter_confirmation_wait_ms']=round((time.monotonic()-started)*1000,3)
                     receipt=terminal_receipt(row,plan,self.account,index)
-                    if receipt['status']=='done':return receipt
+                    if receipt['status']=='done':return measured(receipt)
                 except Exception:pass
             # Acceptance alone MUST NOT release the MT5 hedge as a full fill.
-            return dict(status='pending' if accepted else 'unknown',qty=0,price=0,
-                        raw_status='accepted' if accepted else 'unconfirmed')
-        except Exception:return dict(status='unknown',qty=0,price=0,error='Lighter 下单回执未确认，等待按原订单 ID 核对')
+            return measured(dict(status='pending' if accepted else 'unknown',qty=0,price=0,
+                        raw_status='accepted' if accepted else 'unconfirmed'))
+        except Exception:return measured(dict(status='unknown',qty=0,price=0,error='Lighter 下单回执未确认，等待按原订单 ID 核对'))
 
     def query(self,order):
         try:
             spec=self.spec(order['symbol']);plan=order_plan(order,spec);index=client_index(self.account,order['id'])
             session=self.sdk();budget=max(.05,min(12,float(order.get('query_timeout_ms',12000))/1000))
-            row=session.call(session.find(spec['market_id'],index),timeout=budget)
-            return terminal_receipt(row,plan,self.account,index)
+            evidence={};started=time.monotonic()
+            row=session.call(session.find(spec['market_id'],index,evidence),timeout=budget)
+            receipt=terminal_receipt(row,plan,self.account,index)
+            receipt['timings']={'lighter_confirmation_wait_ms':round((time.monotonic()-started)*1000,3)}
+            if 'confirmation_source' in evidence:receipt['confirmation_source']=evidence['confirmation_source']
+            return receipt
         except Exception:return dict(status='unknown',qty=0,price=0,error='Lighter 订单核对尚未完成；不会重复发送')
 
     def cancel(self,order):
@@ -535,8 +572,11 @@ class Lighter:
         if not row:raise ValueError('Lighter 原订单未找到，不能猜测撤单')
         validated=terminal_receipt(row,order_plan(order,spec),self.account,index)
         if validated['status']=='unknown':return validated
-        if validated['status']!='done':session.call(session.cancel(spec['market_id'],int(row['order_index'])),timeout=18,mutation=True)
-        return self.query(order)
+        if validated['status']!='done':
+            session.call(session.cancel(spec['market_id'],int(row['order_index'])),timeout=18,mutation=True)
+            validated=self.query(order)
+        if validated['status']=='done':validated['cancel_terminal_verified']=True
+        return validated
 
     def normalized_trades(self,symbol,rows):
         result=[];seen=set();market=self.spec(symbol)['market_id']

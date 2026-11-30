@@ -374,6 +374,24 @@ test('execution timing names local stages and missing paired spread stays unknow
   assert.doesNotMatch(html,/偏移 \+0/);
 });
 
+test('closed single-platform rollback does not claim paired fill or verified missing zero fee',async()=>{
+  const g={id:'rollback',status:'closed',qty:1,lots:.01,contract:100,
+    pair:{type:'exchange_mt5',exchange:'lighter'},costs:{binance_taker_percent:0},valuation:{net:-.5}};
+  const orders=['open','close'].map((action,i)=>({id:'o'+i,group:g.id,leg:'binance',action,
+    requested:1,created_ms:1000,result:{status:'done',qty:1,price:3500,fee:null,
+      confirmation_source:'private_push',timings:{lighter_signer_queue_ms:2,lighter_send_wait_ms:40}}}));
+  const f=pageFixture(false,{'/api/trading/reconcile':()=>({connected:true,pair:g.pair,
+    auto_values:{exchange_fee_reference:{state:'verified',taker_percent:0}},state:{groups:[g],orders}})});
+  await f.el('trading-reconcile').onclick();
+  const html=f.el('orders').innerHTML;
+  assert.match(html,/保护性撤回完成，MT5 未下单/);
+  assert.doesNotMatch(html,/等待双边成交|0\.0000 USDC · 已核验/);
+  assert.match(html,/锁定费率 0% · 成交费用待核对/);
+  assert.match(html,/Lighter 签名通道排队 2 ms/);
+  assert.match(html,/账户实时推送/);
+  assert.match(f.el('exchange-fee-status').textContent,/当前账户零交易手续费/);
+});
+
 
 test('unfinished groups and unknown fills disable start even if connection was reconciled', async()=>{
   for(const status of ['opening','unwinding','closing','attention']) {

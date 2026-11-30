@@ -237,6 +237,8 @@ def result_evidence(result):
     if cause: data['close_cause']=cause
     if type(result.get('valid')) is bool: data['valid']=result['valid']
     if type(result.get('fee_verified')) is bool: data['fee_verified']=result['fee_verified']
+    if result.get('confirmation_source') in ('private_cache','private_push','rest','cancel_terminal'):
+        data['confirmation_source']=result['confirmation_source']
     for key in ('ticket','deal','position','position_identifier'):
         if key in result: data['has_'+key]=result[key] not in (None,'',0,'0')
         elif type(result.get('has_'+key)) is bool: data['has_'+key]=result['has_'+key]
@@ -254,7 +256,8 @@ def result_evidence(result):
             if isinstance(request.get(key),(int,float)) and not isinstance(request[key],bool) and math.isfinite(request[key])}
     if isinstance(timings,dict):
         data['timings']={key:timings[key] for key in ('terminal_queue_ms','terminal_roundtrip_ms','worker_preflight_ms',
-            'order_check_ms','order_send_ms','fill_normalize_ms','worker_submit_ms')
+            'order_check_ms','order_send_ms','fill_normalize_ms','worker_submit_ms',
+            'lighter_signer_queue_ms','lighter_sdk_send_ms','lighter_send_wait_ms','lighter_confirmation_wait_ms')
             if isinstance(timings.get(key),(int,float)) and not isinstance(timings[key],bool)
             and math.isfinite(timings[key]) and timings[key]>=0}
     if result.get('status') in ('done','pending','unknown'): data['status']=result['status']

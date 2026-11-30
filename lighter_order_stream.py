@@ -24,6 +24,11 @@ class LighterOrderStream:
         self.url, self.account_index = url, int(account_index)
         self.auth, self.validate, self.proxy_url = auth, validate, proxy_url
         self.ready = False
+        self.state = 'idle'
+        self.reconnects = 0
+        self.last_received_ms = 0
+        self.terminal_updates = 0
+        self.rejected_updates = 0
         self._intents = {}
         self._task = None
         # WebSocket DEBUG logs may contain the auth frame. Keep this private
@@ -34,6 +39,12 @@ class LighterOrderStream:
     def start(self):
         if self._task is None or self._task.done():
             self._task = asyncio.create_task(self._run())
+
+    def status(self):
+        """Small cached counters only; never expose account, orders or auth."""
+        return dict(state=self.state,ready=self.ready,reconnects=self.reconnects,
+                    last_received_ms=self.last_received_ms,terminal_updates=self.terminal_updates,
+                    rejected_updates=self.rejected_updates)
 
     def arm(self, plan, client_index):
         now = time.monotonic()
@@ -78,6 +89,8 @@ class LighterOrderStream:
         if not isinstance(orders, dict):
             return
         self.ready = True
+        self.state = 'subscribed'
+        self.last_received_ms = int(time.time()*1000)
         for market, rows in orders.items():
             if not isinstance(rows, list):
                 continue
@@ -103,6 +116,7 @@ class LighterOrderStream:
                             not isinstance(row['status'], str)):
                         continue
                     if not self.validate(row, entry['plan'], self.account_index, key[1]):
+                        self.rejected_updates += 1
                         continue
                 except (ValueError, TypeError, KeyError, ArithmeticError):
                     continue
@@ -110,12 +124,14 @@ class LighterOrderStream:
                 # not replace it while the submit HTTP call is still returning.
                 if entry['row'] is None:
                     entry['row'] = dict(row)
+                    self.terminal_updates += 1
                     entry['event'].set()
 
     async def _run(self):
         delay = 1
         while True:
             try:
+                self.state = 'connecting'
                 from websockets.asyncio.client import connect
                 async with connect(self.url, proxy=self.proxy_url, open_timeout=5,
                                    ping_interval=20, ping_timeout=20, close_timeout=1,
@@ -147,9 +163,10 @@ class LighterOrderStream:
                 raise
             except Exception:
                 # Private errors can contain credentials; REST remains recovery.
-                pass
+                self.reconnects += 1
             finally:
                 self._reset()
+                self.state = 'reconnecting'
             await asyncio.sleep(delay)
             delay = min(delay * 2, 30)
 
@@ -159,3 +176,4 @@ class LighterOrderStream:
             self._task.cancel()
             await asyncio.gather(self._task, return_exceptions=True)
             self._task = None
+        self.state = 'closed'

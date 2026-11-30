@@ -142,6 +142,23 @@ class VenueTests(unittest.TestCase):
         with self.assertRaises(ValueError):l.normalized_trades('XAU',[dict(t,ask_account_id=9)])
         with self.assertRaises(ValueError):l.normalized_trades('XAU',[t,t])
 
+    def test_terminal_cancel_lookup_reuses_strict_evidence_without_second_query(self):
+        l=Lighter(dict(account_index=123));l.spec=Mock(return_value=spec())
+        sdk=Mock();l.sdk=Mock(return_value=sdk);sdk.call.return_value=row()
+        l.query=Mock(side_effect=AssertionError('duplicate terminal lookup'))
+        result=l.cancel(intent())
+        self.assertEqual(result['status'],'done');self.assertTrue(result['cancel_terminal_verified'])
+        self.assertEqual(sdk.call.call_count,1);sdk.cancel.assert_not_called()
+        sdk.call.return_value=row(owner_account_index=999)
+        self.assertEqual(l.cancel(intent())['status'],'unknown')
+
+    def test_pending_cancel_still_requires_post_cancel_confirmation(self):
+        l=Lighter(dict(account_index=123));l.spec=Mock(return_value=spec())
+        sdk=Mock();l.sdk=Mock(return_value=sdk);sdk.call.side_effect=[row(status='open'),None]
+        l.query=Mock(return_value=dict(status='unknown',qty=0,price=0))
+        result=l.cancel(intent());self.assertNotIn('cancel_terminal_verified',result)
+        sdk.cancel.assert_called_once_with(92,998);l.query.assert_called_once()
+
     def test_read_only_margin_check_uses_effective_account_imf_not_exchange_minimum(self):
         l=Lighter(dict(account_index=123));l.account_info=Mock(return_value=dict(available_balance='100',
             positions=[dict(market_id=92,initial_margin_fraction='20.00',position='0',sign=0,position_value='0',
@@ -313,6 +330,35 @@ class PrivatePushTests(unittest.IsolatedAsyncioTestCase):
         s.stream=NS(order=lambda *a:None,wait_order=pushed);s.find_rest=rest
         self.assertEqual(await s.find(92,7),row());self.assertTrue(cancelled.is_set())
         s.sdk.create_order.assert_not_awaited()
+
+    async def test_empty_rest_does_not_discard_pending_private_fill(self):
+        s=self.session();release=asyncio.Event();evidence={}
+        async def pushed(*args):await release.wait();return row()
+        s.stream=NS(order=lambda *a:None,wait_order=pushed)
+        s.find_rest=AsyncMock(return_value=None)
+        task=asyncio.create_task(s.find(92,7,evidence,wait_empty=True))
+        for _ in range(4):await asyncio.sleep(0)
+        self.assertFalse(task.done())
+        release.set();self.assertEqual(await task,row())
+        self.assertEqual(evidence['confirmation_source'],'private_push')
+
+    async def test_empty_rest_waiter_respects_caller_timeout_and_cleans_reads(self):
+        s=self.session();cancelled=asyncio.Event()
+        async def pushed(*args):
+            try:await asyncio.Event().wait()
+            finally:cancelled.set()
+        s.stream=NS(order=lambda *a:None,wait_order=pushed);s.find_rest=AsyncMock(return_value=None)
+        with self.assertRaises(asyncio.TimeoutError):await asyncio.wait_for(s.find(92,7,wait_empty=True),.01)
+        self.assertTrue(cancelled.is_set());s.sdk.create_order.assert_not_awaited()
+
+    async def test_recovery_empty_rest_does_not_introduce_extra_wait(self):
+        s=self.session();cancelled=asyncio.Event()
+        async def pushed(*args):
+            try:await asyncio.Event().wait()
+            finally:cancelled.set()
+        s.stream=NS(order=lambda *a:None,wait_order=pushed);s.find_rest=AsyncMock(return_value=None)
+        self.assertIsNone(await asyncio.wait_for(s.find(92,7),.1))
+        self.assertTrue(cancelled.is_set())
 
     async def test_terminal_push_is_armed_and_validated_before_releasing_hedge(self):
         from lighter_order_stream import LighterOrderStream

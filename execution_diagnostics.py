@@ -16,6 +16,26 @@ from liquidity_guard import safe_evidence as liquidity_evidence
 
 
 _CURRENT_CONNECTION = {}
+_CURRENT_ORDER_TRANSPORT = None
+
+
+def register_order_transport(stream):
+    global _CURRENT_ORDER_TRANSPORT
+    _CURRENT_ORDER_TRANSPORT=stream
+
+
+def order_transport_snapshot():
+    stream=_CURRENT_ORDER_TRANSPORT
+    if stream is None:return {}
+    sample=stream.status();result={'exchange':'lighter'}
+    if sample.get('state') in ('idle','connecting','subscribed','reconnecting','closed'):
+        result['state']=sample['state']
+    if type(sample.get('ready')) is bool:result['ready']=sample['ready']
+    for key in ('reconnects','last_received_ms','terminal_updates','rejected_updates'):
+        if type(sample.get(key)) is int and sample[key]>=0:result[key]=sample[key]
+    return result
+
+
 _CONNECTION_UPDATED = 0
 CONNECTION_STAGES = dict(WAIT_RUNTIME='等待运行锁',VALIDATE_CONTEXT='核验连接配置',
     EXCHANGE_SPEC='读取交易所合约规格',FX_REFERENCE='读取换算汇率',MT5_SESSION='读取 MT5 会话与账户',
@@ -149,7 +169,7 @@ def build_report(state, events):
         'dispatch_mode=parallel表示双边开仓或已配平程序组平仓的两腿意图在一个事务中持久化，再并发调用适配器；同一组close_batch标识同批平仓请求。serial表示串行开仓或逐笔减仓。dispatch_queue_ms为意图全部落盘至该线程调用的单调耗时，last_dispatch_gap_ms为最近一批两个适配器调用的本机时间间隔，不是同时成交保证。未发出的本地拦截记录submitted=false，不计实际请求耗时；线程创建失败须手动重试，报价在落盘后过期则等待新报价。',
         '原生MT5平仓成功回执缺价格、原订单短暂待处理时最多提供300ms本机核对期，期间平仓组继续阻止开新仓；超时或部分成交仍暂停，不恢复已暂停的程序。cost_verification_stage为已平仓后台费用核验的固定步骤分类；缺失或待核验不能视为实际费用为零。',
         'receipt为已有平台回执的白名单字段与原字段类型；missing、null、零值和无法解析分别保留。币安values含avgPrice、cumQuote、executedQty及平台时间，price_source说明归一化价格来源；MT5含直接order_send回执，precheck_receipt单列order_check结果，即使同次调用已由历史确认也保留原回执。编号仅保留有无，不导出请求回显、账户、注释和错误原文。',
-        'validation_issues为本机校验失败的固定分类；reconcile.first_cancel/last_cancel记录首次及最近一次撤单调用返回与耗时，returned仅代表调用正常返回，不证明撤单成功；撤单后仍查询原订单。ack_received_ms为MT5原生下单调用返回的本机时间，早于可能的历史补查。所有新增采集复用已有调用和日志提交，不增加查询；平台原始时间不用于推断时区或本机延迟。',
+        'validation_issues为本机校验失败的固定分类；reconcile.first_cancel/last_cancel记录首次及最近一次撤单调用返回与耗时，returned仅代表调用正常返回，不证明撤单成功；撤单后核验原订单，Lighter已通过完整校验的终态可直接复用，confirmation_source=cancel_terminal时query_ms仅为复用处理耗时，未再查询平台。ack_received_ms为MT5原生下单调用返回的本机时间，早于可能的历史补查。所有新增采集复用已有调用和日志提交，不增加查询；平台原始时间不用于推断时区或本机延迟。',
     ])
     probe=state.get('mt5_history_probe')
     if isinstance(probe,dict):
@@ -377,6 +397,8 @@ def export_report(path):
     if report['connection'].get('exchange')=='lighter':
         from lighter_broker import REQUEST_BUDGET
         report['exchange_request_budget']=REQUEST_BUDGET.status()
+        report['order_transport']=order_transport_snapshot()
+        report['notes'].append('order_transport为本进程最近建立的 Lighter 私有订单推送通道缓存状态与计数，不增加查询；ready表示订阅就绪，不保证下一笔即时推送。回执confirmation_source区分私有推送、缓存、REST与复用撤单核对终态。lighter_signer_queue_ms为签名通道排队，sdk_send为SDK签名及发送调用，send_wait为调用者等待HTTP或推送返回，confirmation_wait为后续原单确认；阶段可能重叠，不能相加，也不是纯撮合或网络耗时。超时后仍在后台结束的发送可能缺少SDK完整耗时。')
     report['exchange_fee_reference']=exchange_fee_reference.snapshot()
     report['notes'].append('exchange_fee_reference为当前连接采用的单边百分比费率及来源：verified=账户核验、manual=手填、fallback=自动读取失败后备用估算、estimate=纸面估算；error_code仅为固定分类。盘口证据中的fee_basis与费用拆分记录当次判断依据，非实际扣费。后台核验仅供后续新组，已有组费用保持锁定；不含账户、凭据、原始回执或错误原文。')
     report['notes'].append('connection为本进程最近一次交易所/MT5连接尝试，stage为当前步骤，timings为已结束步骤耗时，elapsed_ms为本机单调总耗时；失败可保留旧连接。exchange_request_budget为 Lighter 本地滚动限流计数与等待时间，不代表平台额度。runtime是数据库最后提交状态，旧暂停原因不代表本次连接错误；不含配置原文、凭据或错误原文，不增加平台查询。')

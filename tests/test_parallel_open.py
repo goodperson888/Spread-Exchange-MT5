@@ -211,7 +211,7 @@ class ParallelOpenTests(unittest.TestCase):
 
     def test_execution_controls_validate_and_old_profiles_get_their_own_defaults(self):
         import pair_profiles
-        for field,bad in (('entry_dispatch','parallel'),('entry_dispatch',True),
+        for field,bad in (('entry_dispatch','invalid'),('entry_dispatch',True),
                           ('mt5_quote_poll_ms',True),('mt5_quote_poll_ms',9),
                           ('mt5_quote_poll_ms',1001),('mt5_quote_poll_ms',20.5)):
             with self.subTest(field=field,value=bad):
@@ -242,6 +242,51 @@ class ParallelOpenTests(unittest.TestCase):
         self.b.submit=submit;g=self.open()
         self.assertEqual(g['status'],'open');self.assertEqual(g['entry_dispatch'],'serial')
         self.assertEqual(sent,[self.owner,self.owner])
+
+    def test_exchange_parallel_is_explicit_and_preserves_original_lighter_deadline(self):
+        self.c=config();self.c['pair']=dict(type='exchange_mt5',exchange='lighter',short_symbol='XAU')
+        self.c['strategy']['liquidity_guard_enabled']=False
+        self.c['symbol']='XAU';self.p=dict(lots=.02,qty=2,contract=100)
+        self.assertFalse(self.e._parallel_entry(self.c))
+        self.c['execution']['entry_dispatch']='parallel';validate(self.c)
+        self.assertTrue(self.e._parallel_entry(self.c))
+        self.install(overlap=True);g=self.open()
+        self.assertEqual(g['status'],'open');self.assertEqual(len(self.sent),2)
+        self.assertTrue(all(o['_submit_deadline_monotonic']>0 for o in self.sent))
+        self.assertEqual(len({o['_submit_deadline_monotonic'] for o in self.sent}),1)
+        self.assertTrue(all('_submit_deadline_monotonic' not in o for o in self.store.load()['orders']))
+
+    def test_exchange_parallel_partial_rejection_unwinds_only_confirmed_quantities(self):
+        self.c=config();self.c['execution']['entry_dispatch']='parallel'
+        self.p=dict(lots=.02,qty=2,contract=100)
+        self.install({'binance':dict(status='done',qty=.5,price=4306)},overlap=True)
+        g=self.open()
+        self.assertEqual(g['status'],'closed');self.assertFalse(self.e.state['enabled'])
+        closes=[o for o in self.sent if o['action']=='close']
+        self.assertEqual({leg:sum(o['requested'] for o in closes if o['leg']==leg)
+                          for leg in ('binance','mt5')},{'binance':.5,'mt5':2})
+
+    def test_explicit_parallel_cannot_share_one_mt5_terminal(self):
+        self.c['execution']['entry_dispatch']='parallel'
+        self.c['pair']['endpoints']['mt5']['terminal_path']='c:/mt5-1/terminal64.exe'
+        self.assertFalse(self.e._parallel_entry(self.c))
+
+    def test_exchange_parallel_unknown_keeps_ids_then_unwinds_verified_partial(self):
+        self.c=config();self.c['execution']['entry_dispatch']='parallel'
+        self.p=dict(lots=.02,qty=2,contract=100)
+        self.install({'binance':dict(status='unknown',qty=0,price=0)},overlap=True)
+        g=self.open();ids=[o['id'] for o in self.e.state['orders']]
+        self.assertFalse(self.e.state['enabled']);self.assertEqual(g['status'],'opening')
+        self.b.query=lambda o:dict(status='unknown',qty=0,price=0)
+        self.e.uncertain(g)[0]['reconcile']['next_ms']=0
+        self.e.tick(self.c,self.p,quote(self.c))
+        self.assertEqual([o['id'] for o in self.e.state['orders']],ids)
+        self.b.query=lambda o:dict(status='done',qty=.5,price=o['reference'],ticket=o['id'])
+        self.e.uncertain(g)[0]['reconcile']['next_ms']=0
+        self.e.tick(self.c,self.p,quote(self.c))
+        self.assertEqual(g['status'],'closed')
+        self.assertEqual(len([o for o in self.sent if o['action']=='open']),2)
+        self.assertEqual(self.e.amounts(g),{'binance':0,'mt5':0})
 
 
 if __name__=='__main__':unittest.main()

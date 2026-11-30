@@ -506,6 +506,7 @@ class Engine:
                 reconcile['next_ms']=now_ms
             if now_ms < int(reconcile.get('next_ms',0)):
                 continue
+            confirmed_cancel=None
             if o['result'].get('status')=='pending':
                 if not reconcile.get('cancel_sent'):
                     cancel_started=time.monotonic()
@@ -514,6 +515,14 @@ class Engine:
                     try:
                         reply=self.broker.cancel(o)
                         cancel.update(returned=True,result=result_evidence(reply) if isinstance(reply,dict) else {})
+                        if (isinstance(reply,dict) and reply.get('cancel_terminal_verified') is True
+                                and reply.get('status')=='done' and self.result_valid(reply,o['requested'])
+                                and reply.get('ticket') and reply.get('qty',0)>=max(o['result'].get('qty',0),
+                                    o['initial_result']['qty'] if self._price_only_full_fill(o) else 0)
+                                and (not o['result'].get('ticket') or str(o['result']['ticket'])==str(reply.get('ticket')))):
+                            confirmed_cancel=dict(reply)
+                            confirmed_cancel.pop('cancel_terminal_verified',None)
+                            confirmed_cancel['confirmation_source']='cancel_terminal'
                         reconcile['cancel_sent']=True
                     except Exception as exc:
                         cancel.update(returned=False,result=result_evidence(dict(error=True,
@@ -533,7 +542,7 @@ class Engine:
             query_budget=query_order['query_timeout_ms']
             query_started=time.monotonic()
             try:
-                r=self.broker.query(query_order)
+                r=confirmed_cancel if confirmed_cancel is not None else self.broker.query(query_order)
             except Exception as exc:
                 r={'status':'unknown','qty':0,'price':0,'error':str(exc)}
             shape_valid=self.result_valid(r,o['requested'])
@@ -787,7 +796,10 @@ class Engine:
 
     @staticmethod
     def _parallel_entry(c):
-        if not native_pair(c) or c['execution'].get('entry_dispatch','auto')!='auto': return False
+        mode=c['execution'].get('entry_dispatch','auto')
+        if mode=='serial': return False
+        if not native_pair(c): return mode=='parallel'
+        if mode not in ('auto','parallel'): return False
         endpoints=c.get('pair',{}).get('endpoints',{})
         if set(endpoints)!={'binance','mt5'}: return False
         a,b=(endpoints[leg] for leg in ('binance','mt5'))
@@ -819,7 +831,10 @@ class Engine:
         can_start=lambda:(time.monotonic()<self._entry_deadlines[g['id']]
                           and valid_group_quote(q,g['key'],limits))
         # No platform reads or state/journal writes run before the common gate.
-        for index,receipt in dispatch_pair(self.broker,[copy.deepcopy(o) for o in orders],ready,
+        wires=copy.deepcopy(orders)
+        if g.get('pair',{}).get('exchange')=='lighter':
+            for wire in wires:wire['_submit_deadline_monotonic']=self._entry_deadlines[g['id']]
+        for index,receipt in dispatch_pair(self.broker,wires,ready,
                 clock_ms=stamp,can_start=can_start,action='open'):
             self._accept_order_result(g,orders[index],receipt)
         local={o['result'].get('error_code') for o in orders}
