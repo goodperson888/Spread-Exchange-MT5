@@ -106,6 +106,7 @@ class PumpTests(unittest.TestCase):
         c,b,s,t,p,w,pump=self.fixture();pump.collect()
         self.assertTrue(w.is_set());t.call.assert_not_called()
         q,version,error=pump.read();self.assertEqual(version,1);self.assertTrue(q['valid'])
+        self.assertNotIn('quote_health',q)
         self.assertAlmostEqual(q['entry'],5.8);self.assertEqual(q['key'],pair_key(c))
         pump.collect();self.assertEqual(p.call_count,1)
         s.quote.return_value=dict(s.quote.return_value,bid=4307)
@@ -125,6 +126,21 @@ class PumpTests(unittest.TestCase):
         self.assertTrue(trade.is_alive())
         self.assertEqual(pump.read()[0]['binance']['bid'],4307)
         release_trade.set();trade.join(1)
+
+    def test_stable_ea_can_fail_alignment_while_both_quotes_are_within_age_limit(self):
+        c,b,s,t,p,w,pump=self.fixture();at=milliseconds()
+        b.quote.return_value.update(observed_ms=at-2500)
+        s.quote.return_value.update(observed_ms=at)
+        with patch('market_push.milliseconds',return_value=at):pump.collect()
+        q=pump.read()[0];t.call.assert_not_called()
+        self.assertEqual(q['mt5_transport'],'EA Socket 推送')
+        self.assertFalse(q['valid'])
+        health=q['quote_health']
+        self.assertEqual(health['issues'],('LOCAL_SKEW',))
+        self.assertEqual(health['a_age_ms'],0);self.assertEqual(health['b_age_ms'],2500)
+        self.assertEqual(health['local_skew_ms'],2500)
+        self.assertLess(health['b_age_ms'],health['max_quote_age_ms'])
+        self.assertEqual(p.call_count,1)  # Existing history publication only.
 
     def test_stopped_old_connection_cannot_publish(self):
         c,b,s,t,p,w,pump=self.fixture();pump.close();pump.collect();p.assert_not_called()
@@ -174,6 +190,9 @@ class PumpTests(unittest.TestCase):
             stale=pump.read()[0]
             self.assertFalse(stale['valid'])
             self.assertEqual(stale['mt5']['observed_ms'],at)
+            self.assertEqual(stale['quote_health']['issues'],('B_STALE','LOCAL_SKEW'))
+            self.assertEqual(stale['quote_health']['b_age_ms'],elapsed)
+            self.assertEqual(stale['quote_health']['max_quote_age_ms'],c['strategy']['max_quote_age_ms'])
             with tempfile.TemporaryDirectory() as directory:
                 store=Store(Path(directory)/'test.sqlite3')
                 try:

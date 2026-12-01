@@ -15,6 +15,7 @@ from market_push import TickFreshness
 from quote_fallback import BackgroundRead
 from execution_latency import LatencyStats
 from entry_observations import PROCESS_ENTRY_OBSERVATIONS
+from quote_health import PROCESS_QUOTE_HEALTH
 from runtime_maintenance import evidence
 import external_closes
 import close_cause
@@ -483,7 +484,8 @@ class NativePairRuntime:
                 self.engine.state.pop('entry_margin',None)
                 self.position_report=None;self.adoption_preview=None;self.external_close_status=None
                 self.market_meta=dict(pair=pair_info(c),strategy_trigger='双品种报价驱动；同一 MT5 请求由持久会话有序发送')
-                self.latency.reset(mode);PROCESS_ENTRY_OBSERVATIONS.reset(mode);self._restore_push_bridge()
+                self.latency.reset(mode);PROCESS_ENTRY_OBSERVATIONS.reset(mode)
+                PROCESS_QUOTE_HEALTH.reset(mode);self._restore_push_bridge()
                 self.engine.entry_confirmations.clear()
                 self.engine.exit_confirmations.clear()
                 self.pump=pump;pump_installed=True;self.pump.bridge=self.push_bridge

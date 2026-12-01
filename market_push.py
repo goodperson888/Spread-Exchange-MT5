@@ -10,6 +10,7 @@ import threading
 import time
 from execution_latency import LatencyStats, PROCESS_LATENCY
 from quote_fallback import BackgroundRead
+from quote_health import annotate_invalid
 
 
 def milliseconds():
@@ -278,7 +279,9 @@ class QuotePump:
                  entry=market['bid']*fx-mt5['ask'], exit=market['ask']*fx-mt5['bid'],
                  mt5_transport=self.mt5_transport, binance_transport=self.binance_transport,
                  exchange_stream_status=self.stream.status() if hasattr(self.stream,'status') else {})
-        q['valid'] = valid_quote(q, c)
+        checked=milliseconds()
+        q['valid'] = valid_quote(q,c,now=checked)
+        annotate_invalid(q,q['key'],c['strategy'],checked)
         # Keep raw sample IDs unique without rounding the display/strategy to seconds.
         q['time_ms'] = max(q['time_ms'], self.last_stamp + 1)
         self.last_stamp = q['time_ms']; self.last_signature = signature

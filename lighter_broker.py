@@ -12,6 +12,7 @@ import re
 import threading
 import time
 from collections import deque
+from contextvars import ContextVar
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 from urllib.parse import urlencode, urlsplit
 from urllib.request import build_opener, ProxyHandler, Request
@@ -19,6 +20,28 @@ from trading_brokers import ApiError, BinanceBookTicker, Binance, websocket
 from execution_evidence import capture_receipt
 
 BASE='https://mainnet.zklighter.elliot.ai'
+_ORDER_TIMINGS=ContextVar('lighter_order_timings',default=None)
+
+
+class _OrderTimingMixin:
+    """Time the pinned SDK's existing calls without owning nonces or payloads.
+
+    Task-local context follows wait_for's child task. Other SDK operations,
+    including concurrent reads and cancellation, cannot write into this order.
+    """
+    def sign_create_order(self,*args,**kwargs):
+        evidence=_ORDER_TIMINGS.get()
+        if evidence is None:return super().sign_create_order(*args,**kwargs)
+        started=time.monotonic()
+        try:return super().sign_create_order(*args,**kwargs)
+        finally:evidence['lighter_sign_ms']=round((time.monotonic()-started)*1000,3)
+
+    async def send_tx(self,*args,**kwargs):
+        evidence=_ORDER_TIMINGS.get()
+        if evidence is None:return await super().send_tx(*args,**kwargs)
+        started=time.monotonic()
+        try:return await super().send_tx(*args,**kwargs)
+        finally:evidence['lighter_send_tx_ms']=round((time.monotonic()-started)*1000,3)
 
 
 class RequestBudget:
@@ -118,7 +141,8 @@ class SDKSession:
         self.thread=threading.Thread(target=self.loop.run_forever,name='lighter-sdk',daemon=True);self.thread.start()
         async def create():
             import lighter
-            self.sdk=lighter.SignerClient(url=BASE,account_index=account,api_private_keys={key_index:private_key})
+            class TimedSigner(_OrderTimingMixin,lighter.SignerClient):pass
+            self.sdk=TimedSigner(url=BASE,account_index=account,api_private_keys={key_index:private_key})
             self.write_lock=asyncio.Lock();self.sends=set()
             if proxy:self.sdk.api_client.rest_client.proxy=proxy
             # Fetch the initial nonce during connection, rather than add a
@@ -246,12 +270,14 @@ class SDKSession:
             try:self.budget.take(priority=True)
             except ApiError:return dict(accepted=False,submitted=False,rate_limited=True)
             started=time.monotonic()
+            timing_token=_ORDER_TIMINGS.set(plan['_evidence'])
             try:
                 _,response,error=await asyncio.wait_for(self.sdk.create_order(market_index=plan['market_index'],
                     client_order_index=index,base_amount=plan['base_amount'],price=plan['price'],is_ask=plan['is_ask'],
                     order_type=self.sdk.ORDER_TYPE_LIMIT,time_in_force=self.sdk.ORDER_TIME_IN_FORCE_IMMEDIATE_OR_CANCEL,
                     reduce_only=plan['reduce_only'],order_expiry=self.sdk.DEFAULT_IOC_EXPIRY),15)
             finally:
+                _ORDER_TIMINGS.reset(timing_token)
                 plan['_evidence']['lighter_sdk_send_ms']=round((time.monotonic()-started)*1000,3)
             # Error strings and signed payloads never leave this session.
             return dict(accepted=bool(not error and response and as_dict(response).get('code')==200),submitted=True)
@@ -644,7 +670,8 @@ class LighterBookTicker(BinanceBookTicker):
         super().__init__('LIGHTER',True,proxy_url);self.market_id=market_id
         self.levels={'bids':{},'asks':{}};self.offset=None;self.nonce=None
 
-    def handle(self,message):
+    def handle(self,message,*,received_counter=None):
+        received_counter=time.perf_counter() if received_counter is None else received_counter
         kind=message.get('type')
         if kind not in ('subscribed/order_book','update/order_book'):return False
         if message.get('channel')!=f'order_book:{self.market_id}':return False
@@ -667,7 +694,8 @@ class LighterBookTicker(BinanceBookTicker):
         if stamp is None:stamp=now
         if isinstance(stamp,bool) or not isinstance(stamp,(int,float)) or not math.isfinite(stamp):raise ValueError('盘口时间无效')
         q=dict(bid=float(b),ask=float(a),bid_qty=float(levels['bids'][b]),ask_qty=float(levels['asks'][a]),
-               time_ms=int(stamp),received_ms=now,source_sequence=f'{offset}:{nonce}',time_basis='source' if message.get('timestamp') else 'receipt_only')
+               time_ms=int(stamp),received_ms=now,source_sequence=f'{offset}:{nonce}',time_basis='source' if message.get('timestamp') else 'receipt_only',
+               _push_received_perf_counter=received_counter)
         with self.lock:
             self.levels=levels;self.offset=offset;self.nonce=nonce
             self.value=q;self.last_received_ms=now;self.connection_state='streaming';self.error=''
@@ -698,10 +726,11 @@ class LighterBookTicker(BinanceBookTicker):
                 with self.lock:self.socket=ws;self.connection_state='subscribed'
                 ws.send(json.dumps(dict(type='subscribe',channel=f'order_book/{self.market_id}')));ws.settimeout(30)
                 while not self.stop_event.is_set():
-                    message=json.loads(ws.recv())
+                    raw=ws.recv();received_counter=time.perf_counter()
+                    message=json.loads(raw)
                     if message.get('type')=='ping':ws.send(json.dumps(dict(type='pong')));continue
                     if message.get('error') or message.get('type')=='error':raise ValueError('订阅失败')
-                    if self.handle(message):backoff=1
+                    if self.handle(message,received_counter=received_counter):backoff=1
             except Exception as exc:
                 with self.lock:
                     self.value=None;self.ready.clear();self.connection_state='reconnecting';self.reconnects+=1

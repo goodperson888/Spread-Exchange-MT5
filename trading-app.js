@@ -207,7 +207,7 @@
           if(pendingQuotes.length>30000)pendingQuotes=pendingQuotes.slice(-30000);
           const q=latestLive,age=x=>Math.max(0,Date.now()-(x?.observed_ms||x?.time_ms||0)),sourceTime=x=>x?.source_time_ms||x?.time_ms||0;
           const sourceGap=Math.abs(sourceTime(q.mt5)-sourceTime(q.binance));
-          el('quote-latency').textContent=`${legLabel(q,'mt5')} ${q.mt5_transport||'行情'} · ${legLabel(q,'binance')} ${q.binance_transport||'行情'} · 报价年龄：品种 B ${age(q.mt5)} ms / 品种 A ${age(q.binance)} ms · 本机收到时间差 ${Math.abs((q.mt5?.observed_ms||0)-(q.binance?.observed_ms||0))} ms · 原始时间差 ${sourceGap>=60000?'约 '+n(sourceGap/60000)+' 分钟（不代表传输延迟）':sourceGap+' ms'}${q.exchange_stream_status?.error?' · '+q.exchange_stream_status.error:''}${q.valid===false?' · 当前报价不满足交易校验':''}`;
+          el('quote-latency').textContent=`${legLabel(q,'mt5')} ${q.mt5_transport||'行情'} · ${legLabel(q,'binance')} ${q.binance_transport||'行情'} · 报价年龄：品种 B ${age(q.mt5)} ms / 品种 A ${age(q.binance)} ms · 本机收到时间差 ${Math.abs((q.mt5?.observed_ms||0)-(q.binance?.observed_ms||0))} ms · 原始时间差 ${sourceGap>=60000?'约 '+n(sourceGap/60000)+' 分钟（不代表传输延迟）':sourceGap+' ms'}${q.exchange_stream_status?.error?' · '+q.exchange_stream_status.error:''}${q.valid===false?' · '+quoteHealthText(q.quote_health,q):''}`;
           showQuote(q);paintSoon();
         }
         streamLabel();
@@ -362,7 +362,7 @@
       if(Number.isFinite(r.request_ms)) stages.push(`适配器调用 ${r.request_ms} ms`);
       const initial=o.initial_result||r,t=initial.timings;
       if(Number.isFinite(t?.order_send_ms))stages.push(`MT5 order_send ${n(t.order_send_ms)} ms（调用至返回）`);
-      for(const [key,label] of [['lighter_signer_queue_ms','Lighter 签名通道排队'],['lighter_sdk_send_ms','Lighter SDK 签名与发送'],['lighter_send_wait_ms','Lighter 发送回报等待'],['lighter_confirmation_wait_ms','Lighter 成交确认等待']]) {
+      for(const [key,label] of [['lighter_signer_queue_ms','Lighter 签名通道排队'],['lighter_sign_ms','Lighter 本机签名'],['lighter_send_tx_ms','Lighter SDK 发送至返回'],['lighter_sdk_send_ms','Lighter SDK 签名与发送'],['lighter_send_wait_ms','Lighter 发送回报等待'],['lighter_confirmation_wait_ms','Lighter 成交确认等待']]) {
         if(Number.isFinite(t?.[key]))stages.push(`${label} ${n(t[key])} ms`);
       }
       const sources={private_cache:'账户推送缓存',private_push:'账户实时推送',rest:'REST 查询',cancel_terminal:'撤单核对终态回执'};
@@ -1097,6 +1097,25 @@
     return {reached:remaining===0&&allowed&&!ambiguous&&!!last.state?.enabled,
       detail:`${equal?'= 设定值':upper?'≥ 上限':'≤ 下限'} ${n(threshold)} · ${remaining===0?'已到价':equal?'距指定值 '+n(remaining):'还差 '+n(remaining)}；${state}`};
   }
+  function quoteHealthText(health,context=last,brief=false) {
+    const displayed=context?.quote?.pair?context.quote:context;
+    const a=legLabel(displayed,'binance'),b=legLabel(displayed,'mt5');
+    const labels={MISSING_QUOTE:'缺少报价',KEY_MISMATCH:'报价组合不匹配',
+      A_INVALID_PRICES:a+'价格异常',B_INVALID_PRICES:b+'价格异常',
+      A_MISSING_TIME:a+'缺少收到时间',B_MISSING_TIME:b+'缺少收到时间',
+      A_FUTURE:a+'本机收到时间异常',B_FUTURE:b+'本机收到时间异常',
+      A_STALE:a+'报价过期',B_STALE:b+'报价过期',LOCAL_SKEW:'两侧报价不同步',UNKNOWN:'报价未通过校验'};
+    const causes=[...new Set((Array.isArray(health?.issues)?health.issues:[]).map(code=>labels[code]).filter(label=>typeof label==='string'))];
+    const reason=causes.length?brief?causes[0]+(causes.length>1?'等'+causes.length+'项':''):causes.join('、'):'报价无效或过期';
+    if(brief||!health)return reason;
+    const details=[];
+    if(Number.isFinite(health.a_age_ms))details.push(a+'年龄 '+n(health.a_age_ms)+' ms');
+    if(Number.isFinite(health.b_age_ms))details.push(b+'年龄 '+n(health.b_age_ms)+' ms');
+    if(Number.isFinite(health.max_quote_age_ms))details.push('年龄上限 '+n(health.max_quote_age_ms)+' ms');
+    if(Number.isFinite(health.local_skew_ms))details.push('收到时间差 '+n(health.local_skew_ms)+' ms');
+    if(Number.isFinite(health.max_clock_skew_ms))details.push('时间差上限 '+n(health.max_clock_skew_ms)+' ms');
+    return reason+(details.length?'：'+details.join(' / '):'');
+  }
   function drawChart(rawSamples) {
     const windowMinutes=Math.max(1,Number(el('chart-window').value)||1440);
     const rangeEnd=Date.now(),rangeStart=rangeEnd-windowMinutes*60000;
@@ -1125,8 +1144,9 @@
     const groups=(last?.state?.groups||[]).filter(g=>!last?.pool||g.key===last?.quote?.key);
     const targetMarks=groups.filter(g=>g.status==='open').map(g=>({field:reverse(g)?'entry':'exit',mark:{name:(g.imported?'旧仓 ':'')+'#'+g.id+(g.imported?(g.management_enabled?' 接管止盈':' 目标（暂停）'):' 已锁定止盈'),yAxis:g.parameters?.target_mode==='absolute'?g.parameters.exit_spread_usd:canonical(g,g.entry-g.parameters?.take_contraction_usd)}})).filter(x=>Number.isFinite(x.mark.yAxis));
     const marks=targetMarks.map(x=>x.mark);
-    const missing=gaps.map(gap=>[{name:gap.reason,xAxis:gap.start,itemStyle:{color:'rgba(100,116,139,.16)'},label:{show:true,color:'#536274',position:'insideTop'}},{xAxis:gap.end}]);
-    text('chart-gaps',gaps.length?`发现 ${gaps.length} 处无有效采样区间，已用灰色标出；最近一处 ${date(gaps.at(-1).start)} 至 ${date(gaps.at(-1).end)}。可点“回到最新”补读本机历史；停机或断线期间未采集的报价无法补造。`:'当前已加载的采样未发现明显缺口；停留后台后会自动补读本机记录。');
+    const missing=gaps.map(gap=>[{name:gap.quote_health?quoteHealthText(gap.quote_health,last,true):gap.reason,xAxis:gap.start,itemStyle:{color:'rgba(100,116,139,.16)'},label:{show:true,color:'#536274',position:'insideTop'}},{xAxis:gap.end}]);
+    const latestGap=gaps.at(-1),gapDetail=latestGap?.quote_health?`最近无效采样：${quoteHealthText(latestGap.quote_health)}。`:'旧采样未记录具体原因；新版本会记录两侧报价年龄及时间差。';
+    text('chart-gaps',gaps.length?`发现 ${gaps.length} 处无有效采样区间，已用灰色标出；最近一处 ${date(latestGap.start)} 至 ${date(latestGap.end)}。${latestGap.reason==='本机采样缺失'?'该区间没有本机采样记录。':gapDetail} 可悬浮查看区间原因；停机或断线期间未采集的报价无法补造。`:'当前已加载的采样未发现明显缺口；停留后台后会自动补读本机记录。');
     const nearest=(at,field)=>{let best=null,distance=Infinity;for(const x of samples){const d=Math.abs(x.time_ms-at);if(d<distance){best=x;distance=d;}}return best&&Number.isFinite(best[field])?[at,best[field]]:null;};
     const firstTime=samples[0]?.time_ms??0,lastTime=samples.at(-1)?.time_ms??0;
     const opened=groups.filter(g=>!g.imported&&g.opened_ms>=firstTime&&g.opened_ms<=lastTime).map(g=>({name:'#'+g.id,value:[g.opened_ms,canonical(g,g.entry)]}));
@@ -1227,6 +1247,18 @@
         '<br>'+(midpoint?'上沿 · ':'')+escape(view.names.exit)+'：'+value(sample.exit)+(lowerAllowed?condition(sample.exit,lower,'≤'):'')+
         '<br>两侧报价差：'+value(Number.isFinite(sample.entry)&&Number.isFinite(sample.exit)?sample.exit-sample.entry:null)+
         '<br>仅表示当时报价条件；是否开仓还需模式、持仓及风控校验。';
+    };
+    const originalTooltip=tooltip.formatter;
+    tooltip.formatter=params=>{
+      const items=Array.isArray(params)?params:[params],point=items[0];
+      if(!point)return '';
+      const at=Number(point.axisValue??point.value?.[0]);
+      const body=originalTooltip?originalTooltip(params):escape(dateTime(at))+'<br>'+items.map(p=>
+        escape(p.seriesName)+'：'+(Number.isFinite(p.value?.[1])?p.value[1].toFixed(3):'—')).join('<br>');
+      const gap=gaps.find(g=>g.start<=at&&at<=g.end);
+      if(!gap)return body;
+      return body+'<br>区间内存在：'+escape(gap.quote_health?quoteHealthText(gap.quote_health):gap.reason)+
+        (Number.isFinite(gap.quote_health?.checked_ms)?'<br>最近无效采样：'+escape(dateTime(gap.quote_health.checked_ms)):'');
     };
     const dynamicNames={entry:`动态参考 · ${native?view.labels.sell:'入场'}`,exit:`动态参考 · ${native?view.labels.buy:'退出'}`,upper:`动态上限 · ${native?view.labels.sell:'入场'}`,lower:`动态下限 · ${native?view.labels.buy:'退出'}`};
     const dynamicLegendNames=[...(hasDynamicEntry?[dynamicNames.entry,dynamicNames.upper]:[]),...(hasDynamicExit?[dynamicNames.exit,dynamicNames.lower]:[])];

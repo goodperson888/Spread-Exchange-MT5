@@ -257,7 +257,8 @@ def result_evidence(result):
     if isinstance(timings,dict):
         data['timings']={key:timings[key] for key in ('terminal_queue_ms','terminal_roundtrip_ms','worker_preflight_ms',
             'order_check_ms','order_send_ms','fill_normalize_ms','worker_submit_ms',
-            'lighter_signer_queue_ms','lighter_sdk_send_ms','lighter_send_wait_ms','lighter_confirmation_wait_ms')
+            'lighter_signer_queue_ms','lighter_sign_ms','lighter_send_tx_ms',
+            'lighter_sdk_send_ms','lighter_send_wait_ms','lighter_confirmation_wait_ms')
             if isinstance(timings.get(key),(int,float)) and not isinstance(timings[key],bool)
             and math.isfinite(timings[key]) and timings[key]>=0}
     if result.get('status') in ('done','pending','unknown'): data['status']=result['status']

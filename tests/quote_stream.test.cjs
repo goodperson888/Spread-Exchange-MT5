@@ -117,6 +117,36 @@ test('detect gaps before thinning while retaining normal minute archive cadence'
  assert.equal(chartSeries(Array.from({length:100},(_,i)=>q(i*60000)),30*86400000).gaps.length,0);
 });
 
+test('invalid chart interval keeps only the latest invalid sample diagnostic and leaves source rows intact',()=>{
+ const first={issues:['A_STALE'],checked_ms:1000,a_age_ms:4000,b_age_ms:0},
+  latest={issues:['LOCAL_SKEW','LOCAL_SKEW','<img src=x>'],checked_ms:2000,
+   a_age_ms:2500,b_age_ms:0,local_skew_ms:2500,max_quote_age_ms:3000,max_clock_skew_ms:2000,
+   raw_error:'PRIVATE',account:'PRIVATE',a_bid:100};
+ const rows=[q(0),{...q(1000),valid:false,quote_health:first},
+  {...q(2000),valid:false,quote_health:latest},q(3000)];
+ const before=JSON.stringify(rows),series=chartSeries(rows,86400000);
+ assert.deepEqual(series.gaps,[{start:0,end:3000,reason:'报价无效或过期',quote_health:{
+  issues:['LOCAL_SKEW'],checked_ms:2000,a_age_ms:2500,b_age_ms:0,local_skew_ms:2500,
+  max_quote_age_ms:3000,max_clock_skew_ms:2000}}]);
+ assert.deepEqual(series.samples,[rows[0],rows[3]]);
+ assert.equal(series.lines.filter(x=>x.entry===null).length,1);
+ assert.equal(JSON.stringify(rows),before);
+ assert.doesNotMatch(JSON.stringify(series.gaps),/PRIVATE|img|a_bid/);
+});
+
+test('malformed or absent health metadata does not fabricate a diagnostic for a legacy gap',()=>{
+ for(const health of [undefined,{}, {issues:'A_STALE'},{issues:['<script>']},
+  {issues:['B_STALE'],a_age_ms:NaN,b_age_ms:'PRIVATE',local_skew_ms:Infinity}]) {
+  const series=chartSeries([q(0),{...q(1000),valid:false,quote_health:health},q(2000)],86400000);
+  const gap=series.gaps[0];
+  if(health?.issues?.[0]==='B_STALE')assert.deepEqual(gap.quote_health,{issues:['B_STALE']});
+  else assert.deepEqual(gap,{start:0,end:2000,reason:'报价无效或过期'});
+ }
+ const series=chartSeries([q(0),{...q(1000),valid:false,quote_health:{issues:['A_STALE']}},
+  {...q(2000),valid:false},q(3000)],86400000);
+ assert.equal(series.gaps[0].quote_health,undefined); // Do not mislabel the latest legacy sample.
+});
+
 test('open group mark-to-market moves with the latest quote while closed group stays fixed',()=>{
  const basis={key:'a',time_ms:1000,usdt_usd:1,binance:{ask:100},mt5:{bid:99}};
  const latest={key:'a',time_ms:1250,usdt_usd:1,binance:{ask:101},mt5:{bid:100}};

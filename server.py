@@ -45,6 +45,7 @@ import exit_rules
 import external_closes
 import close_cause
 from market_push import PushBridge, QuoteEvents, QuotePump, TickFreshness, observed_quote
+from quote_health import PROCESS_QUOTE_HEALTH
 from entry_preflight import EntryPreflight
 from liquidation_risk import BinanceRiskMonitor, risk_snapshot
 from native_pair import NativePairRuntime, settings_for
@@ -386,6 +387,7 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
             self.latency.reset(mode)
             PROCESS_EXIT_OBSERVATIONS.reset(mode)
             PROCESS_ENTRY_OBSERVATIONS.reset(mode)
+            PROCESS_QUOTE_HEALTH.reset(mode)
             self.engine.entry_confirmations.clear()
             self.engine.exit_confirmations.clear()
             self.engine.quote_provider = self._execution_quote

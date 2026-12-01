@@ -379,7 +379,7 @@ test('closed single-platform rollback does not claim paired fill or verified mis
     pair:{type:'exchange_mt5',exchange:'lighter'},costs:{binance_taker_percent:0},valuation:{net:-.5}};
   const orders=['open','close'].map((action,i)=>({id:'o'+i,group:g.id,leg:'binance',action,
     requested:1,created_ms:1000,result:{status:'done',qty:1,price:3500,fee:null,
-      confirmation_source:'private_push',timings:{lighter_signer_queue_ms:2,lighter_send_wait_ms:40}}}));
+      confirmation_source:'private_push',timings:{lighter_signer_queue_ms:2,lighter_sign_ms:3,lighter_send_tx_ms:35,lighter_send_wait_ms:40}}}));
   const f=pageFixture(false,{'/api/trading/reconcile':()=>({connected:true,pair:g.pair,
     auto_values:{exchange_fee_reference:{state:'verified',taker_percent:0}},state:{groups:[g],orders}})});
   await f.el('trading-reconcile').onclick();
@@ -388,6 +388,8 @@ test('closed single-platform rollback does not claim paired fill or verified mis
   assert.doesNotMatch(html,/等待双边成交|0\.0000 USDC · 已核验/);
   assert.match(html,/锁定费率 0% · 成交费用待核对/);
   assert.match(html,/Lighter 签名通道排队 2 ms/);
+  assert.match(html,/Lighter 本机签名 3 ms/);
+  assert.match(html,/Lighter SDK 发送至返回 35 ms/);
   assert.match(html,/账户实时推送/);
   assert.match(f.el('exchange-fee-status').textContent,/当前账户零交易手续费/);
 });
@@ -579,6 +581,45 @@ test('chart shades missing samples and disconnects invalid quotes',async()=>{
  assert.match(f.el('chart-gaps').textContent,/2 处.*灰色/);
  assert.ok(line.markArea.data.some(x=>x[0].name==='本机采样缺失'));
  assert.ok(line.markArea.data.some(x=>x[0].name==='报价无效或过期'));
+});
+
+test('grey intervals identify Lighter and show recorded ages and limits without accepting raw text',async()=>{
+ const now=Date.now(),snapshot=monitoredSnapshot(now);snapshot.quote.pair={exchange:'lighter'};
+ const rows=[{...snapshot.quote,time_ms:now-2000},{...snapshot.quote,time_ms:now-1000,valid:false,
+  quote_health:{issues:['A_STALE','LOCAL_SKEW','<img src=x>'],checked_ms:now-1000,
+   a_age_ms:4200,b_age_ms:100,local_skew_ms:4100,max_quote_age_ms:3000,max_clock_skew_ms:2000}},
+  snapshot.quote];
+ const f=pageFixture(false,{'/api/trading/reconcile':()=>snapshot,
+  '/api/trading/chart?minutes=0':()=>({samples:rows})});
+ await f.el('trading-reconcile').onclick();
+ const chart=f.charts.at(-1),line=chart.series[0],message=f.el('chart-gaps').textContent;
+ assert.ok(line.markArea.data.some(x=>/Lighter报价过期/.test(x[0].name)));
+ assert.match(message,/Lighter报价过期、两侧报价不同步.*Lighter年龄 4,200 ms.*MT5年龄 100 ms.*年龄上限 3,000 ms.*收到时间差 4,100 ms.*时间差上限 2,000 ms/);
+ const tooltip=chart.tooltip.formatter([{axisValue:now-1000,seriesName:'入场<img src=x>',value:[now-1000,null]}]);
+ assert.match(tooltip,/区间内存在：Lighter报价过期.*最近无效采样/);
+ assert.match(tooltip,/入场&lt;img src=x&gt;/);assert.doesNotMatch(tooltip,/<img|undefined|NaN/);
+ const outside=chart.tooltip.formatter([{axisValue:now-3000,seriesName:'入场',value:[now-3000,3]}]);
+ assert.doesNotMatch(outside,/区间内存在/);assert.match(outside,/3\.000/);
+ assert.equal(chart.tooltip.formatter([]),'');
+ f.listeners.visibilitychange();await flushUI();
+ f.streams.at(-1).emit({samples:[{...rows[1],time_ms:now+1}]});await flushUI();
+ assert.match(f.el('quote-latency').textContent,/Lighter报价过期.*年龄上限 3,000 ms/);
+ assert.doesNotMatch(f.el('quote-latency').textContent,/<img/);
+});
+
+test('diagnostic wrapper retains native price and terminal tooltip details',async()=>{
+ const snapshot=nativeChartSnapshot(),now=snapshot.quote.time_ms;
+ snapshot.quote.pair.endpoints={binance:{name:'平台甲<&'},mt5:{name:'平台乙'}};
+ const rows=[{...snapshot.quote,time_ms:now-2000},{...snapshot.quote,time_ms:now-1000,valid:false,
+  quote_health:{issues:['B_STALE'],checked_ms:now-1000,b_age_ms:4000,max_quote_age_ms:3000}},snapshot.quote];
+ const f=pageFixture(false,{'/api/trading/status':()=>snapshot,
+  '/api/trading/chart?minutes=60':()=>({samples:rows})});
+ f.el('chart-window').value='60';await f.refresh();
+ const chart=f.charts.at(-1),hint=chart.tooltip.formatter([
+  {seriesId:'midpoint',axisValue:now,value:[now,(snapshot.quote.entry+snapshot.quote.exit)/2]}]);
+ assert.match(hint,/下沿 · 开仓 · 卖 平台甲&lt;&amp;／买 平台乙/);
+ assert.match(hint,/区间内存在：平台乙报价过期.*年龄 4,000 ms.*年龄上限 3,000 ms/);
+ assert.match(hint,/仅表示当时报价条件/);assert.doesNotMatch(hint,/平台甲<&/);
 });
 
 function editableSnapshot(mode='group') {

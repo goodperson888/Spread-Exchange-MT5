@@ -97,6 +97,27 @@ class LatencyTests(unittest.TestCase):
         self.assertEqual(phases['binance_push_to_strategy_ms']['median_ms'],12)
         self.assertEqual(phases['mt5_push_to_strategy_ms']['median_ms'],10)
 
+    def test_lighter_websocket_is_push_and_its_receipt_clock_survives_pair_publication(self):
+        from lighter_broker import LighterBookTicker
+        stats=LatencyStats();stream=LighterBookTicker(92)
+        stream.handle(dict(type='subscribed/order_book',channel='order_book:92',timestamp=10000000,
+            order_book=dict(offset=1,nonce=10,bids=[dict(price='3500',size='2')],
+                            asks=[dict(price='3501',size='3')])),received_counter=10)
+        market=stream.quote();market['observed_ms']=100
+        q=dict(key='lighter',binance=market,mt5=dict(observed_ms=103),
+               binance_transport='WebSocket 盘口',mt5_transport='原生轮询')
+        with patch('execution_latency.time.perf_counter',return_value=10.005), \
+             patch('execution_latency.time.monotonic',return_value=10.005):LatencyStats.published(q)
+        with patch('execution_latency.time.perf_counter',return_value=10.012), \
+             patch('execution_latency.time.monotonic',return_value=10.012):
+            stats.quote(q,110);stats.quote(q,150)
+        snapshot=stats.snapshot()
+        self.assertEqual(snapshot['counters']['binance_quote_push'],1)
+        self.assertNotIn('binance_quote_unknown',snapshot['counters'])
+        self.assertEqual(snapshot['phases']['binance_push_to_publish_ms']['median_ms'],5)
+        self.assertEqual(snapshot['phases']['binance_push_to_strategy_ms']['median_ms'],12)
+        self.assertEqual(snapshot['phases']['binance_push_to_strategy_ms']['samples'],1)
+
     def test_strategy_lock_wait_and_cycle_are_separate(self):
         import _test_runtime
         from server import TradingRuntime
@@ -120,7 +141,7 @@ class LatencyTests(unittest.TestCase):
             store=Store(Path(temp)/'state.db')
             try:
                 q=quote(config());LatencyStats.published(q)
-                q['mt5']['_push_received_perf_counter']=123.456
+                for leg in ('binance','mt5'):q[leg]['_push_received_perf_counter']=123.456
                 store.sample(q)
                 for table in ('quotes','quote_minutes'):
                     raw=store.db.execute('SELECT data FROM '+table).fetchone()[0]
@@ -129,6 +150,7 @@ class LatencyTests(unittest.TestCase):
                     self.assertNotIn('_push_received_perf_counter',raw)
                 self.assertIn('_published_monotonic',q)
                 self.assertIn('_push_received_perf_counter',q['mt5'])
+                self.assertIn('_push_received_perf_counter',q['binance'])
             finally:store.close()
 
     def test_native_quote_read_captures_queue_and_roundtrip_without_extra_calls(self):
@@ -194,7 +216,9 @@ class LatencyTests(unittest.TestCase):
                 def submit(order):
                     clock[0] += .05
                     result=original_submit(order)
-                    result['timings']={'order_send_ms':30,'terminal_queue_ms':5,'private':100}
+                    result['timings']=({'order_send_ms':30,'terminal_queue_ms':5,'private':100} if order['leg']=='mt5'
+                        else {'lighter_signer_queue_ms':1,'lighter_sign_ms':2,'lighter_send_tx_ms':40,
+                              'lighter_sdk_send_ms':45,'lighter_send_wait_ms':46,'lighter_confirmation_wait_ms':3,'private':100})
                     return result
                 with patch.object(store, 'commit', side_effect=commit) as commits, \
                      patch.object(e.broker, 'submit', side_effect=submit), \
@@ -210,9 +234,13 @@ class LatencyTests(unittest.TestCase):
                 self.assertGreaterEqual(phases['pair_open_ms']['median_ms'], 140)
                 self.assertEqual(phases['mt5_order_send_ms']['median_ms'],30)
                 self.assertEqual(phases['mt5_terminal_queue_ms']['median_ms'],5)
+                self.assertEqual(phases['lighter_sign_ms']['median_ms'],2)
+                self.assertEqual(phases['lighter_send_tx_ms']['median_ms'],40)
+                self.assertEqual(phases['lighter_sdk_send_ms']['samples'],1)
                 self.assertEqual(phases['result_journal_ms']['median_ms'],10)
                 self.assertEqual(phases['open_dispatch_gap_ms']['samples'],1)
                 self.assertNotIn('mt5_private',phases)
+                self.assertNotIn('mt5_lighter_sign_ms',phases)
                 with patch('execution_diagnostics.PROCESS_LATENCY', stats):
                     report = export_report(store.path)
                 self.assertEqual(report['latency'], stats.snapshot())

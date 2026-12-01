@@ -18,6 +18,7 @@ from market_push import TickFreshness
 from quote_fallback import BackgroundRead
 from execution_latency import LatencyStats
 from entry_observations import PROCESS_ENTRY_OBSERVATIONS
+from quote_health import PROCESS_QUOTE_HEALTH
 from native_pair import NativePairBroker, NativePairObserver
 import external_closes
 
@@ -484,6 +485,7 @@ class PoolRuntime:
                 self.position_report=None;self.external_close_status=None;self.last_error=''
                 self.latency.reset(c['execution']['mode'])
                 PROCESS_ENTRY_OBSERVATIONS.reset(c['execution']['mode'])
+                PROCESS_QUOTE_HEALTH.reset(c['execution']['mode'])
                 self.engine.entry_confirmations.clear()
                 self.engine.exit_confirmations.clear()
                 for e in owner.endpoints:owner.pump.ingest(e,initial[e['id']])

@@ -20,6 +20,8 @@ class LatencyStats:
         'open_quote_to_execution_ms', 'close_quote_to_execution_ms', 'mt5_quote_queue_ms', 'mt5_quote_roundtrip_ms',
         'mt5_terminal_queue_ms', 'mt5_terminal_roundtrip_ms', 'mt5_worker_preflight_ms',
         'mt5_order_check_ms', 'mt5_order_send_ms', 'mt5_fill_normalize_ms', 'mt5_worker_submit_ms',
+        'lighter_signer_queue_ms', 'lighter_sign_ms', 'lighter_send_tx_ms', 'lighter_sdk_send_ms',
+        'lighter_send_wait_ms', 'lighter_confirmation_wait_ms',
         'intent_journal_ms', 'binance_open_request_ms', 'binance_close_request_ms',
         'mt5_open_request_ms', 'mt5_close_request_ms', 'confirmation_query_ms',
         'pair_open_ms', 'pair_close_ms', 'close_dispatch_gap_ms', 'maintenance_account_ms',
@@ -85,7 +87,7 @@ class LatencyStats:
             for leg in ('binance', 'mt5'):
                 transport = quote.get(leg+'_transport', quote.get(leg, {}).get('transport'))
                 # Only fixed labels leave the process, never arbitrary upstream text.
-                source = ('push' if transport in ('EA Socket 推送', 'WebSocket bookTicker') else
+                source = ('push' if transport in ('EA Socket 推送', 'WebSocket bookTicker', 'WebSocket 盘口') else
                           'poll' if isinstance(transport, str) and ('轮询' in transport or transport=='REST 回退') else 'unknown')
                 name = leg+'_quote_'+source
                 self.counters[name] = self.counters.get(name, 0)+1

@@ -13,6 +13,7 @@ from execution_evidence import reason_code, REASON_LABELS, result_evidence
 from commission_reference import safe_references
 from reference_diagnostics import PROCESS_REFERENCE_DIAGNOSTICS
 from liquidity_guard import safe_evidence as liquidity_evidence
+from quote_health import PROCESS_QUOTE_HEALTH
 
 
 _CURRENT_CONNECTION = {}
@@ -398,7 +399,7 @@ def export_report(path):
         from lighter_broker import REQUEST_BUDGET
         report['exchange_request_budget']=REQUEST_BUDGET.status()
         report['order_transport']=order_transport_snapshot()
-        report['notes'].append('order_transport为本进程最近建立的 Lighter 私有订单推送通道缓存状态与计数，不增加查询；ready表示订阅就绪，不保证下一笔即时推送。回执confirmation_source区分私有推送、缓存、REST与复用撤单核对终态。lighter_signer_queue_ms为签名通道排队，sdk_send为SDK签名及发送调用，send_wait为调用者等待HTTP或推送返回，confirmation_wait为后续原单确认；阶段可能重叠，不能相加，也不是纯撮合或网络耗时。超时后仍在后台结束的发送可能缺少SDK完整耗时。')
+        report['notes'].append('order_transport为本进程最近建立的 Lighter 私有订单推送通道缓存状态与计数，不增加查询；ready表示订阅就绪，不保证下一笔即时推送。回执confirmation_source区分私有推送、缓存、REST与复用撤单核对终态。lighter_signer_queue_ms为签名通道排队，lighter_sign_ms为本机签名与签名结果解码，lighter_send_tx_ms为SDK原有send_tx调用至返回（含HTTP/平台等待，不是纯网络耗时）。sdk_send包含SDK准备、签名及发送，send_wait为调用者等待HTTP或推送返回，confirmation_wait为后续原单确认；阶段包含或重叠，不能全部相加，也不是撮合耗时。推送先返回或超时后仍在后台结束的发送，尚未结束的阶段可缺失，不能当作零；latency仅汇总初始回执已有阶段。')
     report['exchange_fee_reference']=exchange_fee_reference.snapshot()
     report['notes'].append('exchange_fee_reference为当前连接采用的单边百分比费率及来源：verified=账户核验、manual=手填、fallback=自动读取失败后备用估算、estimate=纸面估算；error_code仅为固定分类。盘口证据中的fee_basis与费用拆分记录当次判断依据，非实际扣费。后台核验仅供后续新组，已有组费用保持锁定；不含账户、凭据、原始回执或错误原文。')
     report['notes'].append('connection为本进程最近一次交易所/MT5连接尝试，stage为当前步骤，timings为已结束步骤耗时，elapsed_ms为本机单调总耗时；失败可保留旧连接。exchange_request_budget为 Lighter 本地滚动限流计数与等待时间，不代表平台额度。runtime是数据库最后提交状态，旧暂停原因不代表本次连接错误；不含配置原文、凭据或错误原文，不增加平台查询。')
@@ -409,9 +410,11 @@ def export_report(path):
     report['exit_observations']=PROCESS_EXIT_OBSERVATIONS.snapshot(aliases)
     report['notes'].append('exit_observations为本次连接内策略实际检查过的退出条件，最多512段；原因、规则或报价有效性改变及每30秒开启新段，first/latest为该段首末证据，samples累计检查次数，min_exit_spread/max_net为段内极值，极值未必同时出现。仅用限量内存，不增加平台请求或日志提交；重启/重新连接清空。报价无效、恢复等待等提前返回不重新估值，缺少net不能当作零。规则中revision对应当时锁定版本，整篮子按加权入场与篮子净收益检查。图表记录与策略取样独立；未被策略取用的瞬时行情、导出前旧版未采集的瞬间及已淘汰段无法还原。内存与持久化快照不是原子快照，未映射组仅统计数量。')
     report['latency']=PROCESS_LATENCY.snapshot()
+    report['quote_health']=PROCESS_QUOTE_HEALTH.snapshot()
+    report['notes'].append('quote_health为当前进程交易所+MT5行情接收端实际生成的无效图表报价样本，最多256段；A为交易所腿、B为MT5腿，STALE表示该腿首见报价年龄超限，LOCAL_SKEW表示双边本机接收时间差超限，FUTURE表示本机收到时间异常。first/latest记录原因、当时限制及两侧年龄；同原因与限制最多合并30秒，首末之间不保证持续无效，不代表断线时长。P为本字段内部匿名配对编号；不含账号、口令或错误原文。只用限量内存，不增加平台请求或日志提交；重新连接后清空，旧日志与未采集瞬间不能追补。')
     report['notes'].append('latency为当前进程内每阶段最近最多512个样本的中位数、P95、P99、最大值和最新值，重启或重新连接清空，mode区分纸面与实盘；P99少于100个样本时标记p99_low_sample，不可视为稳定结论。不增加平台查询或日志提交。strategy_cycle包含锁内整轮调度，strategy_lock_wait为调度线程取得共享锁的等待；strategy_pass为一次engine.tick，含执行与确认，decision为条件评估及估值。')
     report['notes'].append('quote_pickup为本进程发布双边报价至首次策略取用的单调时钟耗时；quote_wait及两边quote_age沿用本机接收墙钟计算，不能当作跨平台网络延迟。counters中quote_push/poll/unknown为策略首次取用的报价样本传输方式，非收包率；binance/mt5在双MT5模式分别代表A/B腿。')
-    report['notes'].append('mt5_push_parse/accept/notify分别为Python读到完整一行后解析校验、缓存更新及唤醒通知耗时；不含操作系统或Socket缓冲区中读出前的排队。binance/mt5_push_to_publish及push_to_strategy为对应腿完整消息读出至组合发布及首次策略取用，复用未变化腿时包含其缓存停留；均使用Python单调时钟。mt5_ea_prepare/send由EA自己的单调时钟测量，随下一条报价报告上一次成功发送，send含编码及SocketSend调用；不是经纪商到终端或跨进程传输延迟，旧EA缺少时留空。')
+    report['notes'].append('mt5_push_parse/accept/notify分别为Python读到完整一行后解析校验、缓存更新及唤醒通知耗时；不含操作系统或Socket缓冲区中读出前的排队。binance/mt5_push_to_publish及push_to_strategy为对应腿完整消息读出至组合发布及首次策略取用，复用未变化腿时包含其缓存停留；均使用Python单调时钟。Lighter公开WebSocket在JSON解析前记录收包起点，归入binance_quote_push；这些字段不能测量平台发送前等待或公网单程延迟，不参与报价有效性或连续确认判断。mt5_ea_prepare/send由EA自己的单调时钟测量，随下一条报价报告上一次成功发送，send含编码及SocketSend调用；不是经纪商到终端或跨进程传输延迟，旧EA缺少时留空。')
     report['notes'].append('execution_to_dispatch_ms为本进程本次开/平仓流程开始至该腿调用适配器的单调耗时，execution_open.dispatch_gap_ms为两腿发送间隔；quote_to_execution_ms为触发报价发布至该流程开始的单调耗时。重启缺少计时起点则留空。receipt_handling_wait为收到回报到主线程处理前的等待；result_journal为原有回报落盘耗时。每笔初始回执及其timings可对照actual_spread/spread_slippage，不把后续核验替换后的回执当作初始请求。')
     report['notes'].append('dispatch_quote_age_ms为调用适配器时该腿参考报价的本机年龄，dispatch_quote_alignment_ms为双边参考报价的本机收到时间差；缺少 observed_ms 则留空。两者不使用平台原始时钟，不代表网络传输延迟或成交延迟。')
     report['notes'].append('MT5的terminal_roundtrip包含工作进程内部阶段；worker_submit包含preflight、order_check、order_send和fill_normalize；request还包含适配器处理。上述计时以及strategy_cycle/strategy_pass是包含关系，不能相加；order_send也不等于纯网络耗时。counters中的full_fill/partial_fill/zero_fill/unconfirmed仅统计直接回执，不表示后续对账的最终结果。')

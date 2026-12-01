@@ -9,6 +9,26 @@ from trading_store import Store
 
 
 class DiagnosticsTests(unittest.TestCase):
+    def test_quote_health_export_is_bounded_memory_evidence_without_pair_identity(self):
+        from quote_health import PROCESS_QUOTE_HEALTH,invalid_evidence
+        PROCESS_QUOTE_HEALTH.reset('live');self.addCleanup(PROCESS_QUOTE_HEALTH.reset,'unknown')
+        key='PRIVATE-account|server|symbol'
+        q=dict(key=key,mt5=dict(bid=100,ask=101,observed_ms=96000,token='PRIVATE'),
+            binance=dict(bid=100,ask=101,observed_ms=100000,api_key='PRIVATE'))
+        PROCESS_QUOTE_HEALTH.observe(key,invalid_evidence(q,key,
+            dict(max_quote_age_ms=3000,max_clock_skew_ms=2000),100000))
+        with tempfile.TemporaryDirectory() as directory:
+            store=Store(Path(directory)/'state.db')
+            try:
+                store.commit(dict(groups=[],orders=[]),'boot',{})
+                report=export_report(store.path)
+                evidence=report['quote_health'];row=evidence['episodes'][0]
+                self.assertEqual(evidence['mode'],'live');self.assertEqual(row['pair'],'P1')
+                self.assertEqual(row['latest']['issues'],('B_STALE','LOCAL_SKEW'))
+                self.assertEqual(row['latest']['b_age_ms'],4000)
+                self.assertNotIn('PRIVATE',json.dumps(report,allow_nan=False))
+            finally:store.close()
+
     def test_private_order_transport_and_stage_metrics_are_allowlisted(self):
         from types import SimpleNamespace
         from execution_diagnostics import register_order_transport,order_transport_snapshot
@@ -21,10 +41,14 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertTrue(evidence['ready']);self.assertEqual(evidence['reconnects'],2)
         self.assertNotIn('PRIVATE',json.dumps(evidence))
         result=result_evidence(dict(confirmation_source='private_push',timings=dict(
-            lighter_signer_queue_ms=1,lighter_sdk_send_ms=25,lighter_send_wait_ms=26,
+            lighter_signer_queue_ms=1,lighter_sign_ms=2,lighter_send_tx_ms=20,
+            lighter_sdk_send_ms=25,lighter_send_wait_ms=26,
             lighter_confirmation_wait_ms=4,auth='PRIVATE')))
         self.assertEqual(result['confirmation_source'],'private_push')
-        self.assertEqual(len(result['timings']),4);self.assertNotIn('PRIVATE',json.dumps(result))
+        self.assertEqual(len(result['timings']),6);self.assertNotIn('PRIVATE',json.dumps(result))
+        for invalid in (-1,True,float('nan'),float('inf'),'PRIVATE'):
+            self.assertEqual(result_evidence(dict(timings=dict(lighter_sign_ms=invalid,
+                lighter_send_tx_ms=invalid)))['timings'],{})
         self.assertNotIn('confirmation_source',result_evidence(dict(confirmation_source='PRIVATE')))
 
     def test_pending_connection_clock_and_stage_allowlist(self):

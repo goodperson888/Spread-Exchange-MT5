@@ -361,7 +361,8 @@ class Engine:
         valid=self.result_valid(result,qty)
         if latency is not None:
             latency.outcome(o,result,valid)
-            latency.record_many(('mt5_'+key,value) for key,value in initial_evidence.get('timings',{}).items())
+            latency.record_many((key if key.startswith('lighter_') else 'mt5_'+key,value)
+                for key,value in initial_evidence.get('timings',{}).items())
             if 'received_monotonic' in receipt:
                 latency.record('receipt_handling_wait_ms',(accepted-receipt['received_monotonic'])*1000)
         origin=self._execution_timers.get((g['id'],o['action']))
