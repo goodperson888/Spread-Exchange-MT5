@@ -17,8 +17,16 @@
         this.points=new Map(this.rows.map(q=>[q.time_ms,q]));this.key=key;
       }
       let unordered=false,tail=this.rows.at(-1)?.time_ms??-Infinity;
-      for(const q of samples) {
-        if(!Number.isFinite(q.time_ms)||!Number.isFinite(q.entry)||!Number.isFinite(q.exit)||q.time_ms<since)continue;
+      function* withGaps(){
+        for(const q of samples){
+          const gap=q.gap_before;
+          if(gap?.kind==='quote_wait'&&gap.valid===false&&gap.key===q.key&&Number.isFinite(gap.time_ms)&&gap.time_ms<q.time_ms)yield gap;
+          yield q;
+        }
+      }
+      for(const q of withGaps()) {
+        const gapMarker=q.kind==='quote_wait'&&q.valid===false;
+        if(!Number.isFinite(q.time_ms)||(!gapMarker&&(!Number.isFinite(q.entry)||!Number.isFinite(q.exit)))||q.time_ms<since)continue;
         if(key && q.key && !sameChartMarket(q.key,key))continue;
         if(this.points.has(q.time_ms))continue;
         if(q.time_ms<tail)unordered=true;
@@ -86,6 +94,11 @@
       const clean={issues};
       for(const field of ['checked_ms','a_age_ms','b_age_ms','local_skew_ms','max_quote_age_ms','max_clock_skew_ms'])
         if(Number.isFinite(raw[field]))clean[field]=raw[field];
+      if(raw.stage==='waiting_exchange')clean.stage=raw.stage;
+      if(['NONE','READ_FAILED'].includes(raw.refresh_error_code))clean.refresh_error_code=raw.refresh_error_code;
+      for(const field of ['refresh_elapsed_ms','refresh_request_ms','refresh_retry_ms','wait_elapsed_ms'])
+        if(Number.isFinite(raw[field])&&raw[field]>=0)clean[field]=raw[field];
+      if(typeof raw.refresh_in_flight==='boolean')clean.refresh_in_flight=raw.refresh_in_flight;
       return clean;
     };
     const finishInvalid=end=>{

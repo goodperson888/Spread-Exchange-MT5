@@ -41,6 +41,12 @@ class ExecutionQuoteCacheTests(unittest.TestCase):
         self.assertTrue(valid_quote(q,self.c,now=self.at))
         self.r.terminal.call.assert_not_called();self.r.binance.quote.assert_not_called()
 
+    def test_waiting_intake_never_reuses_previous_quote_through_fast_path(self):
+        self.r.pump.read.side_effect=lambda:(None,1,'')
+        q=self.r._execution_quote()
+        self.assertEqual(q['execution_quote_source'],'refresh')
+        self.r.terminal.call.assert_called_once_with('quote')
+
     def test_real_second_leg_path_uses_cache_and_persists_quote_source(self):
         store=Mock();store.load.return_value=None
         engine=Engine(store,PaperBroker());engine.start(self.c)

@@ -449,6 +449,98 @@ function monitoredSnapshot(now=Date.now()) {
     state:{groups:[],orders:[]}};
 }
 
+test('a later channel pause never borrows the cause of an earlier failed exchange reconnect',async()=>{
+ const now=Date.now(),snapshot=monitoredSnapshot(now);
+ snapshot.state={...snapshot.state,enabled:false,boot_ms:now-1000000,last_start_ms:now-500000,
+  alarm:'报价过期或不可用',last_pause:{time_ms:now-10000,reason_code:'CHANNEL_ERROR',reason_label:'行情或交易通道异常'}};
+ snapshot.last_error='';
+ snapshot.exchange_connection={state:'failed',started_ms:now-600000,stage:'MT5_SESSION',stage_label:'读取 MT5 会话与账户'};
+ const f=pageFixture(false,{'/api/trading/status':()=>snapshot});await f.refresh();
+ const lines=f.el('trading-result').textContent.split('\n');
+ assert.match(lines[0],/自动开仓已暂停.*行情或交易通道异常/);
+ assert.doesNotMatch(lines[0],/重新连接|报价过期/);
+ assert.ok(lines.some(line=>/上次重新连接失败.*开始于.*读取 MT5 会话与账户/.test(line)));
+ snapshot.state.enabled=true;snapshot.state.alarm='';snapshot.state.last_start_ms=now;
+ await f.refresh();
+ assert.match(f.el('trading-result').textContent.split('\n')[0],/自动开仓运行中/);
+ assert.doesNotMatch(f.el('trading-result').textContent.split('\n')[0],/暂停|重新连接/);
+});
+
+test('failed native reconnect stays separate from a retained session pause reason',async()=>{
+ const now=Date.now(),snapshot=monitoredSnapshot(now);
+ snapshot.state={...snapshot.state,enabled:false,last_start_ms:now-1000,
+  last_pause:{time_ms:now,reason_code:'USER_PAUSE',reason_label:'手动暂停新开仓'}};
+ snapshot.connection_attempt={state:'failed',started_ms:now+1,stage:'读取账户与交易权限',message:'重新连接读取超时'};
+ const f=pageFixture(false,{'/api/trading/status':()=>snapshot});await f.refresh();
+ const lines=f.el('trading-result').textContent.split('\n');
+ assert.match(lines[0],/已手动暂停新开仓/);assert.doesNotMatch(lines[0],/读取超时/);
+ assert.ok(lines.some(line=>/上次重新连接失败.*读取账户与交易权限/.test(line)));
+});
+
+test('SSE refresh waits cannot replace prices or advertise an entry and recover on a new quote',async()=>{
+ const snapshot=monitoredSnapshot();snapshot.quote.pair={exchange:'lighter'};
+ const f=pageFixture(false,{'/api/trading/status':()=>snapshot});await f.refresh();
+ f.listeners.visibilitychange();await flushUI();const stream=f.streams.at(-1);stream.onopen();
+ const entry=f.el('live-entry').textContent,exit=f.el('live-exit').textContent;
+ const wait={kind:'quote_wait',key:'a',time_ms:snapshot.quote.time_ms+1,valid:false,pair:{exchange:'lighter'},
+  refresh:{in_flight:true,elapsed_ms:1250},quote_health:{issues:['A_STALE'],a_age_ms:59000,stage:'waiting_exchange'}};
+ stream.emit({samples:[wait]});
+ assert.match(f.el('chart-live-status').textContent,/等待 Lighter 新鲜盘口.*REST 补取中/);
+ assert.match(f.el('quote-latency').textContent,/1,250 ms.*缓存年龄 59,000 ms（已排除）/);
+ assert.match(f.el('live-opportunity').textContent,/等待 Lighter 新鲜盘口.*禁止开仓/);
+ assert.equal(f.el('live-distance').textContent,'—');
+ assert.equal(f.el('live-entry').textContent,entry);assert.equal(f.el('live-exit').textContent,exit);
+ const recovered={...snapshot.quote,time_ms:wait.time_ms+1};stream.emit({samples:[recovered]});
+ assert.match(f.el('chart-live-status').textContent,/图表长连接/);
+ assert.doesNotMatch(f.el('quote-latency').textContent,/等待|缓存年龄/);
+ assert.match(f.el('live-opportunity').textContent,/达到基础阈值/);
+ await f.refresh();assert.doesNotMatch(f.el('chart-live-status').textContent,/等待/);
+ assert.ok(f.calls.every(c=>c.method==='GET'));
+});
+
+test('snapshot refresh wait masks current profit and recovers without SSE or a browser command',async()=>{
+ const snapshot=monitoredSnapshot(),now=snapshot.quote.time_ms;snapshot.quote.pair={exchange:'lighter'};
+ snapshot.state.groups=[{id:'g1',key:'a',status:'open',parameters:{max_quote_age_ms:3000},costs:{},
+  valuation:{net:7,gross:8,fees:1,remaining:{binance:1,mt5:1}}}];
+ snapshot.quote_wait={kind:'quote_wait',key:'a',time_ms:now+1,valid:false,pair:{exchange:'lighter'},
+  refresh:{in_flight:false,error_code:'READ_FAILED',retry_ms:4000},
+  quote_health:{issues:['A_STALE'],stage:'waiting_exchange'}};
+ const f=pageFixture(false,{'/api/trading/status':()=>snapshot});await f.refresh();
+ assert.match(f.el('chart-live-status').textContent,/等待 Lighter 新鲜盘口/);
+ assert.match(f.el('quote-latency').textContent,/读取失败.*4,000 ms/);
+ assert.match(f.el('pnl-stats').innerHTML,/收益待核对/);
+ snapshot.quote={...snapshot.quote,time_ms:now+2};snapshot.quote_wait=null;await f.refresh();
+ assert.doesNotMatch(f.el('chart-live-status').textContent,/等待 Lighter/);
+ assert.doesNotMatch(f.el('quote-latency').textContent,/读取失败|等待重试|已排除/);
+ assert.doesNotMatch(f.el('pnl-stats').innerHTML,/收益待核对/);
+ snapshot.quote={...snapshot.quote,key:'b',time_ms:now};snapshot.quote_wait={kind:'quote_wait',key:'b',
+  time_ms:now+1,valid:false,pair:{exchange:'binance'},refresh:{in_flight:true},quote_health:{issues:['A_STALE']}};
+ await f.refresh();assert.match(f.el('chart-live-status').textContent,/等待 币安 新鲜盘口/);
+ assert.doesNotMatch(f.el('chart-live-status').textContent,/Lighter/);
+ assert.ok(f.calls.every(c=>c.method==='GET'));
+});
+
+test('return from a hidden page restores a brief stored wait and its REST timing',async()=>{
+ const snapshot=monitoredSnapshot(),now=snapshot.quote.time_ms;snapshot.quote.pair={exchange:'lighter'};
+ let rows=[snapshot.quote];
+ const f=pageFixture(false,{'/api/trading/status':()=>snapshot,
+  '/api/trading/chart?minutes=0':()=>({samples:rows})});
+ f.listeners.visibilitychange();await flushUI();f.streams.at(-1).emit({reset:true,samples:[]});await flushUI();
+ f.doc.hidden=true;f.listeners.visibilitychange();
+ const gap={kind:'quote_wait',key:'a',time_ms:now+10,valid:false,quote_health:{issues:['A_STALE'],
+  stage:'waiting_exchange',refresh_in_flight:true,refresh_elapsed_ms:250,refresh_request_ms:80,wait_elapsed_ms:300}};
+ snapshot.quote={...snapshot.quote,time_ms:now+20};rows=[rows[0],{...snapshot.quote,gap_before:gap}];
+ f.doc.hidden=false;f.listeners.visibilitychange();await flushUI();
+ f.streams.at(-1).emit({reset:true,samples:[snapshot.quote]});await flushUI();
+ assert.equal(f.calls.filter(c=>c.url.includes('/chart?')).length,2);
+ const chart=f.charts.at(-1),line=chart.series[0];
+ assert.equal(line.data.filter(x=>x[1]===null).length,1);
+ assert.match(f.el('chart-gaps').textContent,/等待 Lighter 新鲜盘口.*REST 补取中 250 ms.*上次 REST 请求 80 ms.*本次等待 300 ms/);
+ assert.match(chart.tooltip.formatter([{axisValue:now+10,seriesName:'入场',value:[now+10,null]}]),/等待 Lighter 新鲜盘口/);
+ assert.doesNotMatch(f.el('chart-live-status').textContent,/等待 Lighter/);
+ assert.ok(f.calls.every(c=>c.method==='GET'));
+});
+
 test('recovery masks stale profit even when all journal orders are confirmed',async()=>{
  const snapshot=monitoredSnapshot();snapshot.state.recovery=true;snapshot.capabilities.reconciled=false;
  snapshot.state.groups=[{id:'g1',key:'a',status:'open',qty:1,lots:.01,contract:100,parameters:{},

@@ -29,6 +29,34 @@ class DiagnosticsTests(unittest.TestCase):
                 self.assertNotIn('PRIVATE',json.dumps(report,allow_nan=False))
             finally:store.close()
 
+    def test_rest_wait_diagnostics_include_timing_and_failure_counts_without_private_errors(self):
+        from unittest.mock import Mock
+        from market_push import QuotePump
+        from quote_health import PROCESS_QUOTE_HEALTH
+        from test_trading_engine import config
+        PROCESS_QUOTE_HEALTH.reset('live');self.addCleanup(PROCESS_QUOTE_HEALTH.reset,'unknown')
+        c=config();c['mt5'].update(adapter='native',account='PRIVATE',server='PRIVATE')
+        pump=QuotePump(c,Mock(),Mock(),Mock(),None,None,Mock(),threading.Event())
+        self.addCleanup(pump.close)
+        pump.rest_fallback.error=ValueError('PRIVATE signed request')
+        pump.rest_fallback.failures=2;pump.rest_fallback.requests=3
+        pump.rest_fallback.request_ms=1250
+        pump._wait_exchange(dict(bid=100,ask=101,observed_ms=1000),
+                            dict(bid=105,ask=106,observed_ms=1000,api_key='PRIVATE'),5,True)
+        with tempfile.TemporaryDirectory() as directory:
+            store=Store(Path(directory)/'state.db')
+            try:
+                store.commit(dict(groups=[],orders=[]),'boot',{})
+                report=export_report(store.path)
+                row=report['quote_health']['episodes'][0]['latest']
+                self.assertEqual(row['stage'],'waiting_exchange')
+                self.assertFalse(row['refresh_in_flight'])
+                self.assertEqual(row['refresh_request_ms'],1250)
+                self.assertEqual(row['refresh_requests'],3);self.assertEqual(row['refresh_failures'],2)
+                self.assertEqual(row['refresh_error_code'],'READ_FAILED')
+                self.assertNotIn('PRIVATE',json.dumps(report,allow_nan=False))
+            finally:store.close()
+
     def test_private_order_transport_and_stage_metrics_are_allowlisted(self):
         from types import SimpleNamespace
         from execution_diagnostics import register_order_transport,order_transport_snapshot

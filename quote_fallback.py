@@ -14,6 +14,9 @@ class BackgroundRead:
         self.busy = False
         self.value = self.error = None
         self.completed = None
+        self.started_counter = None
+        self.request_ms = None
+        self.requests = self.failures = 0
 
     def read(self, interval):
         """Return a completed observation, scheduling at most one new read."""
@@ -22,6 +25,8 @@ class BackgroundRead:
             if (not self.stopped.is_set() and not self.busy and
                     (self.completed is None or time.monotonic()-self.completed >= delay)):
                 self.busy = True
+                self.started_counter = time.monotonic()
+                self.requests += 1
                 if self.thread is None:
                     self.thread = threading.Thread(target=self._loop, name=self.name, daemon=True)
                     try:self.thread.start()
@@ -30,6 +35,19 @@ class BackgroundRead:
                         raise
                 self.requested.set()
             return self.value, self.error
+
+    def status(self, interval):
+        """Memory-only evidence; never schedules a read or exposes exceptions."""
+        with self.lock:
+            now=time.monotonic()
+            delay=max(interval,self.retry_seconds) if self.error else interval
+            result=dict(in_flight=self.busy,requests=self.requests,failures=self.failures,
+                        error_code='READ_FAILED' if self.error else 'NONE',
+                        retry_ms=round(max(0,delay-(now-self.completed))*1000) if self.completed is not None else 0)
+            if self.busy and self.started_counter is not None:
+                result['elapsed_ms']=round(max(0,now-self.started_counter)*1000)
+            if self.request_ms is not None:result['request_ms']=self.request_ms
+            return result
 
     def _loop(self):
         while True:
@@ -43,6 +61,8 @@ class BackgroundRead:
                 if self.stopped.is_set(): return
                 self.value, self.error = value, error
                 self.completed = time.monotonic()
+                self.request_ms=round(max(0,self.completed-self.started_counter)*1000)
+                if error:self.failures+=1
                 self.busy = False
             self.wake.set()
 

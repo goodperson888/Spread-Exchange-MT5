@@ -11,6 +11,7 @@ from pair_instruments import (native_pair, pair_info, native_valuation, native_t
 from commission_reference import fee_rate, attach as attach_commission_reference
 from mt5_session import normalize_path
 from entry_confirmation import EntryConfirmations
+from channel_evidence import safe_failure
 from liquidity_guard import assess as assess_liquidity, safe_evidence as liquidity_evidence
 
 
@@ -168,13 +169,14 @@ class Engine:
 
     def active(self): return [g for g in self.state['groups'] if g['status']!='closed']
 
-    def pause(self, reason='已暂停新开仓；已有仓位继续管理', keep_entry=False):
+    def pause(self, reason='已暂停新开仓；已有仓位继续管理', keep_entry=False, *, cause=None):
         self.entry_confirmations.reset()
         if not keep_entry: self._entry_deadlines.clear()
         self._close_confirmation_deadlines.clear()
         code=reason_code(reason)
         evidence={'time_ms':stamp(),'reason_code':code,'reason_label':REASON_LABELS[code],
                   'enabled_before':bool(self.state.get('enabled')),'keep_entry':bool(keep_entry)}
+        if cause:evidence['cause']=safe_failure(cause)
         self.state.update(enabled=False,alarm=reason,last_pause=evidence)
         self.save('pause',{'reason':reason,**evidence})
 

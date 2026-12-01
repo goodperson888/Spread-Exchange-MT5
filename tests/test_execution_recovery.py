@@ -10,6 +10,7 @@ from server import TradingRuntime
 from trading_brokers import PaperBroker
 from trading_engine import Engine, stamp
 from trading_store import Store
+from trading_config import pair_key
 from test_trading_engine import config, quote
 
 
@@ -89,6 +90,30 @@ class ExecutionRecoveryTests(unittest.TestCase):
         r.pump=Mock();r.pump.read.return_value=(None,0,None)
         r._poll()
         self.assertFalse(self.e.uncertain(g));self.assertEqual(self.b.submit.call_count,2)
+
+    def test_waiting_for_exchange_refresh_does_not_open_or_pause_an_enabled_engine(self):
+        self.c['strategy']['entry_forward_confirmation_ticks']=5
+        self.e.start(self.c)
+        q=quote(self.c)
+        self.e.entry_confirmations.observe(pair_key(self.c),self.c['strategy'],q,'forward',0)
+        self.assertEqual(self.e.entry_confirmations.snapshot(pair_key(self.c))['forward']['count'],1)
+        r=TradingRuntime.__new__(TradingRuntime);r.config=self.c;r.engine=self.e
+        r.pump=Mock();r.pump.read.return_value=(None,0,'')
+        r._poll()
+        self.b.submit.assert_not_called();self.assertTrue(self.e.state['enabled'])
+        self.assertFalse(self.e.state.get('recovery'));self.assertEqual(self.e.active(),[])
+        self.assertEqual(self.e.entry_confirmations.snapshot(pair_key(self.c))['forward']['count'],0)
+
+    def test_refresh_wait_starting_during_account_reconcile_rechecks_before_strategy(self):
+        self.c['execution']['mode']='live'
+        g,o=self.unknown_second();self.b.query.side_effect=self.recovered
+        r=TradingRuntime.__new__(TradingRuntime);r.config=self.c;r.engine=self.e;r.reconciled=False
+        r.pump=Mock();r.pump.read.side_effect=[(quote(self.c),1,''),(None,1,'')]
+        r.market_meta={};r.entry_preflight=None
+        r._auto_reconcile_flat=Mock(side_effect=lambda:setattr(r,'reconciled',True))
+        r._poll()
+        self.assertFalse(self.e.uncertain(g));self.assertEqual(self.b.submit.call_count,2)
+        self.assertEqual(g['status'],'unwinding');self.assertEqual(r.pump.read.call_count,2)
 
     def test_unreconciled_runtime_also_queries_interrupted_opening_before_close_only_guard(self):
         self.c['execution']['mode']='live'

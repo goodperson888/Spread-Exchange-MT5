@@ -25,6 +25,23 @@ def eventually(check, timeout=2):
 
 
 class BackgroundReadTests(unittest.TestCase):
+    def test_status_is_memory_only_and_records_refresh_wait_and_request_time(self):
+        entered=threading.Event();release=threading.Event();wake=threading.Event();clock=[100.]
+        def load():entered.set();release.wait(2);return {'bid':1}
+        loader=Mock(side_effect=load);source=BackgroundRead(loader,wake,'test-status')
+        self.addCleanup(source.close);self.addCleanup(release.set)
+        with patch('quote_fallback.time.monotonic',side_effect=lambda:clock[0]):
+            self.assertEqual(source.status(5)['requests'],0);loader.assert_not_called()
+            source.read(5);self.assertTrue(entered.wait(1));clock[0]=101.25
+            status=source.status(5)
+            self.assertTrue(status['in_flight']);self.assertEqual(status['elapsed_ms'],1250)
+            self.assertEqual(status['requests'],1)
+            for _ in range(10):source.status(5)
+            loader.assert_called_once();release.set();self.assertTrue(wake.wait(1))
+            status=source.status(5)
+            self.assertFalse(status['in_flight']);self.assertEqual(status['request_ms'],1250)
+            self.assertEqual(status['retry_ms'],5000)
+
     def test_slow_read_is_single_flight_and_close_discards_late_result(self):
         entered=threading.Event();release=threading.Event();finished=threading.Event();wake=threading.Event()
         def load():
@@ -68,6 +85,50 @@ class IntakeTests(unittest.TestCase):
         mock.side_effect=delayed;self.addCleanup(release.set)
         return entered,release
 
+    def test_old_rest_cache_is_a_gap_not_a_strategy_quote_and_push_recovers_without_waiting(self):
+        pump,bridge,stream,terminal,wake,events,history=self.exchange_pump()
+        pump.exchange.quote_rest_interval=5
+        at=milliseconds();bridge.quote.return_value=dict(bid=4300,ask=4300.2,time_ms=at,observed_ms=at)
+        pump.collect(background=True);original=pump.read()[0];version=pump.read()[1]
+        stale=dict(bid=4206,ask=4206.2,time_ms=at-60000,observed_ms=at-60000)
+        pump.rest_fallback.value=stale;pump.rest_fallback.completed=time.monotonic()-60
+        stream.quote.return_value=None
+        entered,release=self.block(pump.exchange.quote,dict(bid=4207,ask=4207.2,time_ms=at))
+        pump.collect(background=True);self.assertTrue(entered.wait(1))
+        self.assertIsNone(pump.read()[0]);self.assertEqual(pump.read()[1],version)
+        self.assertIs(pump.latest,original)
+        marker=pump.waiting_snapshot()
+        self.assertEqual(marker['kind'],'quote_wait');self.assertNotIn('entry',marker);self.assertNotIn('exit',marker)
+        self.assertEqual(marker['quote_health']['stage'],'waiting_exchange')
+        self.assertIn('A_STALE',marker['quote_health']['issues'])
+        self.assertGreaterEqual(marker['quote_health']['a_age_ms'],60000)
+        self.assertTrue(marker['refresh']['in_flight'])
+        sequence=events.sequence
+        for _ in range(10):pump.collect(background=True)
+        self.assertEqual(events.sequence,sequence);pump.exchange.quote.assert_called_once()
+        self.assertEqual(stale['observed_ms'],at-60000)
+        stream.quote.return_value=dict(bid=4308,ask=4308.2,time_ms=milliseconds())
+        pump.collect(background=True)
+        self.assertIsNone(pump.waiting_snapshot());self.assertEqual(pump.read()[0]['binance']['bid'],4308)
+        self.assertFalse(release.is_set());pump.exchange.quote.assert_called_once()
+        # A short wait survives the existing coalescer without another write.
+        sample=pump._take_sample();self.assertEqual(sample['gap_before'],marker)
+        self.assertNotIn('gap_before',pump.read()[0]);history.assert_not_called()
+        self.assertIsNone(pump._take_sample())
+
+    def test_initial_fallback_wait_and_completed_rest_resume_without_blocking_or_extra_read(self):
+        pump,bridge,stream,terminal,wake,events,history=self.exchange_pump();pump.exchange.quote_rest_interval=5
+        at=milliseconds();bridge.quote.return_value=dict(bid=4300,ask=4300.2,time_ms=at,observed_ms=at)
+        stream.quote.return_value=None
+        entered,release=self.block(pump.exchange.quote,dict(bid=4306,ask=4306.2,time_ms=at,received_ms=at))
+        pump.collect(background=True);self.assertTrue(entered.wait(1))
+        self.assertIsNone(pump.read()[0]);self.assertNotIn('a_age_ms',pump.waiting_snapshot()['quote_health'])
+        self.assertGreater(events.sequence,0)
+        release.set();self.assertTrue(eventually(lambda:not pump.rest_fallback.busy))
+        pump.collect(background=True)
+        self.assertTrue(pump.read()[0]['valid']);self.assertEqual(pump.read()[0]['binance_transport'],'REST 回退')
+        self.assertIsNone(pump.waiting_snapshot());pump.exchange.quote.assert_called_once()
+
     def test_exchange_push_bypasses_slow_terminal_read_and_late_poll_cannot_overwrite(self):
         pump,bridge,stream,terminal,wake,events,history=self.exchange_pump()
         entered,release=self.block(terminal.call,{'quote':dict(bid=4200,ask=4200.2,time_ms=milliseconds()-100)})
@@ -88,6 +149,7 @@ class IntakeTests(unittest.TestCase):
         pump.start();self.assertTrue(entered.wait(1))
         stream.quote.return_value=dict(bid=4306,ask=4306.2,time_ms=milliseconds())
         pump.changed.set();self.assertTrue(wake.wait(1))
+        self.assertTrue(eventually(lambda:pump.read()[0] is not None))
         self.assertEqual(pump.read()[0]['binance']['bid'],4306)
         self.assertFalse(release.is_set());pump.exchange.quote.assert_called_once()
         release.set();self.assertTrue(eventually(lambda:not pump.rest_fallback.busy))

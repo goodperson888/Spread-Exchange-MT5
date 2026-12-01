@@ -18,6 +18,7 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import build_opener, ProxyHandler, Request
 from trading_brokers import ApiError, BinanceBookTicker, Binance, websocket
 from execution_evidence import capture_receipt
+from channel_evidence import failure_evidence
 
 BASE='https://mainnet.zklighter.elliot.ai'
 _ORDER_TIMINGS=ContextVar('lighter_order_timings',default=None)
@@ -669,6 +670,8 @@ class LighterBookTicker(BinanceBookTicker):
     def __init__(self,market_id,proxy_url=''):
         super().__init__('LIGHTER',True,proxy_url);self.market_id=market_id
         self.levels={'bids':{},'asks':{}};self.offset=None;self.nonce=None
+        self.interruptions=deque(maxlen=32)
+        self._interrupted=False
 
     def handle(self,message,*,received_counter=None):
         received_counter=time.perf_counter() if received_counter is None else received_counter
@@ -699,6 +702,9 @@ class LighterBookTicker(BinanceBookTicker):
         with self.lock:
             self.levels=levels;self.offset=offset;self.nonce=nonce
             self.value=q;self.last_received_ms=now;self.connection_state='streaming';self.error=''
+            if self._interrupted:
+                self.interruptions[-1]=dict(self.interruptions[-1],recovered_ms=now)
+                self._interrupted=False
         self.ready.set()
         if self.on_quote:self.on_quote()
         return True
@@ -712,6 +718,22 @@ class LighterBookTicker(BinanceBookTicker):
         return dict(bids=tuple((float(p),float(n)) for p,n in sorted(levels['bids'].items(),reverse=True)[:100]),
                     asks=tuple((float(p),float(n)) for p,n in sorted(levels['asks'].items())[:100]),
                     received_ms=received,offset=offset)
+
+    def interruption_snapshot(self):
+        # Read only on export, never copy history into the per-quote status.
+        with self.lock:return [dict(row) for row in self.interruptions]
+
+    def _record_interruption(self,exc,region_code):
+        evidence=failure_evidence(exc,'exchange_ws')
+        # Match our own fixed validation messages, never persist raw payloads.
+        codes={'盘口序列缺失':'BOOK_SEQUENCE_MISSING','盘口序列中断，重新订阅':'BOOK_SEQUENCE_GAP',
+               '盘口数值无效':'BOOK_INVALID','盘口为空':'BOOK_EMPTY','盘口交叉':'BOOK_CROSSED',
+               '盘口时间无效':'BOOK_TIME_INVALID','订阅失败':'SUBSCRIPTION_FAILED'}
+        if type(exc) is ValueError and str(exc) in codes:
+            evidence.update(error_code=codes[str(exc)],error_kind='invalid_response')
+        if region_code==20558:evidence.update(error_code='REGION_RESTRICTED',error_kind='exchange')
+        self.interruptions.append(dict(evidence,time_ms=int(time.time()*1000)))
+        self._interrupted=True
 
     def _run(self):
         backoff=1
@@ -736,6 +758,7 @@ class LighterBookTicker(BinanceBookTicker):
                     self.value=None;self.ready.clear();self.connection_state='reconnecting';self.reconnects+=1
                     try:code=json.loads(getattr(exc,'resp_body',b'{}') or b'{}').get('code')
                     except Exception:code=None
+                    self._record_interruption(exc,code)
                     self.error=('Lighter 返回地区限制（20558），请核对平台服务范围与账户资格' if code==20558 else
                                 f'Lighter WebSocket 中断（{type(exc).__name__}），自动重新订阅')
             finally:

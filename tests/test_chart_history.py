@@ -23,6 +23,19 @@ class ChartHistoryTests(unittest.TestCase):
     def sample(self, key, at, entry=1):
         self.store.sample(dict(key=key,time_ms=at,entry=entry,exit=entry+.1,valid=True))
 
+    def test_wait_status_and_short_coalesced_wait_survive_read_only_history_reload(self):
+        gap=dict(key=self.key,time_ms=self.at+10,kind='quote_wait',valid=False,
+                 quote_health=dict(stage='waiting_exchange',issues=['A_STALE'],refresh_in_flight=True))
+        self.sample(self.key,self.at)
+        self.store.sample(gap)
+        self.store.sample(dict(key=self.key,time_ms=self.at+100,entry=2,exit=2.1,valid=True,
+                               gap_before=dict(gap,time_ms=self.at+90)))
+        rows=self.store.read_samples(self.key,self.at-1)
+        self.assertEqual(len(rows),3)
+        self.assertEqual(rows[1]['kind'],'quote_wait');self.assertNotIn('entry',rows[1])
+        self.assertEqual(rows[2]['gap_before']['time_ms'],self.at+90)
+        self.assertEqual(rows[2]['entry'],2)
+
     def test_large_expired_history_is_deleted_in_bounded_batches(self):
         old=self.at-40*86400000
         count=self.store.CLEANUP_BATCH+10

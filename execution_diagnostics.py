@@ -14,6 +14,7 @@ from commission_reference import safe_references
 from reference_diagnostics import PROCESS_REFERENCE_DIAGNOSTICS
 from liquidity_guard import safe_evidence as liquidity_evidence
 from quote_health import PROCESS_QUOTE_HEALTH
+from channel_evidence import safe_failure, safe_interruptions
 
 
 _CURRENT_CONNECTION = {}
@@ -110,6 +111,7 @@ def pause_evidence(row):
     data={**numbers(row,'time_ms'),**safe_reason(row)}
     for key in ('enabled_before','keep_entry'):
         if type(row.get(key)) is bool: data[key]=row[key]
+    if isinstance(row.get('cause'),dict):data['cause']=safe_failure(row['cause'])
     return data
 
 
@@ -376,6 +378,8 @@ def transport_snapshot(stream):
     result['error_code']=('REGION_RESTRICTED' if '20558' in error else 'CLIENT_MISSING' if '未安装' in error else
         'TIMEOUT' if 'Timeout' in error or '超时' in error else 'CONNECTION_ERROR' if error else 'NONE')
     result['exchange']='lighter' if hasattr(stream,'market_id') else 'binance'
+    history=getattr(stream,'interruption_snapshot',None)
+    if callable(history):result['interruptions']=safe_interruptions(history())
     return result
 
 
@@ -403,7 +407,7 @@ def export_report(path):
     report['exchange_fee_reference']=exchange_fee_reference.snapshot()
     report['notes'].append('exchange_fee_reference为当前连接采用的单边百分比费率及来源：verified=账户核验、manual=手填、fallback=自动读取失败后备用估算、estimate=纸面估算；error_code仅为固定分类。盘口证据中的fee_basis与费用拆分记录当次判断依据，非实际扣费。后台核验仅供后续新组，已有组费用保持锁定；不含账户、凭据、原始回执或错误原文。')
     report['notes'].append('connection为本进程最近一次交易所/MT5连接尝试，stage为当前步骤，timings为已结束步骤耗时，elapsed_ms为本机单调总耗时；失败可保留旧连接。exchange_request_budget为 Lighter 本地滚动限流计数与等待时间，不代表平台额度。runtime是数据库最后提交状态，旧暂停原因不代表本次连接错误；不含配置原文、凭据或错误原文，不增加平台查询。')
-    report['notes'].append('market_transport为导出时当前连接的内存行情通道状态、重连次数及固定错误分类；不新增平台请求，不含原始错误、代理地址或凭据，不能还原过去每次断线。')
+    report['notes'].append('market_transport为导出时当前连接的内存行情通道状态、重连次数及固定错误分类；Lighter新采集的interruptions最多保留本次行情连接最近32次异常时间、固定原因及后续首轮有效盘口恢复时间。该历史仅在内存，重启或重新连接整个组合清空；不新增平台请求，不含原始错误、代理地址或凭据，旧日志与已淘汰历史不能追补。runtime.last_pause.cause及pause事件为暂停时记录的异常来源、固定错误分类、类型及可取得的HTTP状态码，复用原有暂停事务；行情恢复不会改写该次原因，缺字段不代表没有错误。')
     report['storage']=storage_snapshot(path)
     report['notes'].append('storage为导出时数据所在磁盘的可用空间及数据库/WAL/SHM大小，单位字节；按需读取，不增加下单路径的磁盘检查，不含数据目录路径。')
     aliases={g['id']:'G'+str(i+1) for i,g in enumerate(state.get('groups',[])[-200:])}
@@ -411,7 +415,7 @@ def export_report(path):
     report['notes'].append('exit_observations为本次连接内策略实际检查过的退出条件，最多512段；原因、规则或报价有效性改变及每30秒开启新段，first/latest为该段首末证据，samples累计检查次数，min_exit_spread/max_net为段内极值，极值未必同时出现。仅用限量内存，不增加平台请求或日志提交；重启/重新连接清空。报价无效、恢复等待等提前返回不重新估值，缺少net不能当作零。规则中revision对应当时锁定版本，整篮子按加权入场与篮子净收益检查。图表记录与策略取样独立；未被策略取用的瞬时行情、导出前旧版未采集的瞬间及已淘汰段无法还原。内存与持久化快照不是原子快照，未映射组仅统计数量。')
     report['latency']=PROCESS_LATENCY.snapshot()
     report['quote_health']=PROCESS_QUOTE_HEALTH.snapshot()
-    report['notes'].append('quote_health为当前进程交易所+MT5行情接收端实际生成的无效图表报价样本，最多256段；A为交易所腿、B为MT5腿，STALE表示该腿首见报价年龄超限，LOCAL_SKEW表示双边本机接收时间差超限，FUTURE表示本机收到时间异常。first/latest记录原因、当时限制及两侧年龄；同原因与限制最多合并30秒，首末之间不保证持续无效，不代表断线时长。P为本字段内部匿名配对编号；不含账号、口令或错误原文。只用限量内存，不增加平台请求或日志提交；重新连接后清空，旧日志与未采集瞬间不能追补。')
+    report['notes'].append('quote_health为当前进程交易所+MT5行情接收端生成的无效报价及刷新等待证据，最多256段；A为交易所腿、B为MT5腿，STALE表示该腿首见报价年龄超限，LOCAL_SKEW表示双边本机接收时间差超限，FUTURE表示本机收到时间异常。stage=waiting_exchange表示未生成价差、等待新鲜交易所报价；refresh_in_flight/refresh_elapsed_ms/refresh_request_ms/refresh_retry_ms分别表示补取中、本次进行中耗时、上次完成请求耗时和重试等待，refresh_requests/failures为本次连接累计次数，refresh_error_code仅固定分类；缓存年龄不是请求耗时。wait_elapsed_ms为持续等待的单调耗时；同状态等待最多每秒采集一次，不算报价确认或策略报价延迟样本。first/latest记录原因、当时限制及两侧年龄；同原因、限制及阶段最多合并30秒，首末之间不保证持续无效，不代表断线时长。P为本字段内部匿名配对编号；不含账号、口令或错误原文。只用限量内存，不增加平台请求或日志提交；重新连接后清空，旧日志与未采集瞬间不能追补。')
     report['notes'].append('latency为当前进程内每阶段最近最多512个样本的中位数、P95、P99、最大值和最新值，重启或重新连接清空，mode区分纸面与实盘；P99少于100个样本时标记p99_low_sample，不可视为稳定结论。不增加平台查询或日志提交。strategy_cycle包含锁内整轮调度，strategy_lock_wait为调度线程取得共享锁的等待；strategy_pass为一次engine.tick，含执行与确认，decision为条件评估及估值。')
     report['notes'].append('quote_pickup为本进程发布双边报价至首次策略取用的单调时钟耗时；quote_wait及两边quote_age沿用本机接收墙钟计算，不能当作跨平台网络延迟。counters中quote_push/poll/unknown为策略首次取用的报价样本传输方式，非收包率；binance/mt5在双MT5模式分别代表A/B腿。')
     report['notes'].append('mt5_push_parse/accept/notify分别为Python读到完整一行后解析校验、缓存更新及唤醒通知耗时；不含操作系统或Socket缓冲区中读出前的排队。binance/mt5_push_to_publish及push_to_strategy为对应腿完整消息读出至组合发布及首次策略取用，复用未变化腿时包含其缓存停留；均使用Python单调时钟。Lighter公开WebSocket在JSON解析前记录收包起点，归入binance_quote_push；这些字段不能测量平台发送前等待或公网单程延迟，不参与报价有效性或连续确认判断。mt5_ea_prepare/send由EA自己的单调时钟测量，随下一条报价报告上一次成功发送，send含编码及SocketSend调用；不是经纪商到终端或跨进程传输延迟，旧EA缺少时留空。')

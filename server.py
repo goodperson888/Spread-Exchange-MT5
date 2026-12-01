@@ -29,6 +29,7 @@ from paper_engine import default_state, step as paper_step
 from trading_brokers import Binance, BinanceBookTicker, Terminal, LiveBroker, PaperBroker
 from trading_config import validate as validate_trading, plan as executable_plan, pair_key, rollover_status
 from trading_engine import Engine, valid_group_quote
+from channel_evidence import ChannelError, failure_evidence
 from trading_store import Store, storage_error_message
 from maintenance_work import MaintenanceWork
 from runtime_maintenance import MaintenanceMonitor
@@ -716,8 +717,8 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
         c=self.config
         if getattr(self,'pump',None):
             try:
-                _,_,error=self.pump.read()
-                if not error:
+                available,_,error=self.pump.read()
+                if not error and available is not None:
                     cached=self._cached_close_quote()
                     # This fast path is stricter than the normal quote-age gate.
                     # A cache read never makes an old tick fresh or extends entry's
@@ -801,9 +802,10 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
         c = self.config
         q, version, error = self.pump.read()
         if error or q is None:
+            self.engine.entry_confirmations.reset(pair_key(c))
             self.engine.reconcile_pending(c)
             self.engine.observe_exit_wait(c,q,'QUOTE_UNAVAILABLE')
-        if error: raise ValueError(error)
+        if error: raise ChannelError(error)
         if q is None: return
         self.quote = q
         self.market_meta['mt5_transport'] = self.pump.mt5_transport
@@ -823,8 +825,14 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
             # Slow account reads above must not leave the strategy using an old sample.
             q, version, error = self.pump.read()
             if error:
+                self.engine.entry_confirmations.reset(pair_key(c))
                 self.engine.observe_exit_wait(c,q,'QUOTE_UNAVAILABLE')
-                raise ValueError(error)
+                raise ChannelError(error)
+            if q is None:
+                self.engine.entry_confirmations.reset(pair_key(c))
+                self.engine.reconcile_pending(c)
+                self.engine.observe_exit_wait(c,q,'QUOTE_UNAVAILABLE')
+                return
             self.quote = q
             forward_threshold=q.get('entry_threshold',c['strategy']['entry_spread_usd'])
             if self.entry_preflight and q.get('entry', -float('inf')) >= forward_threshold - self.entry_preflight.NEAR_USD:
@@ -910,7 +918,8 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
                     # live engine that resumes opening by itself later.
                     if self.engine.state.get('enabled'):
                         try:
-                            self.engine.pause('行情或交易通道异常：' + self.last_error)
+                            self.engine.pause('行情或交易通道异常：' + self.last_error,
+                                              cause=failure_evidence(exc))
                         except Exception as pause_exc:
                             # pause disarms memory before writing. A full disk
                             # must not terminate the market/recovery worker.
@@ -1357,12 +1366,13 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
             st = copy.deepcopy(self.engine.state)
             display_config=self.pool.contexts[self.pool.chart_key].config if getattr(self,'pool',None) else self.config
             quote = (self.pump.read()[0] if getattr(self,'pump',None) else None) or self.quote
+            quote_wait=self.pump.waiting_snapshot() if isinstance(getattr(self,'pump',None),QuotePump) else None
             for group in st['groups']:
                 if group['status'] != 'closed':
                     group['exit_confirmation']=self.engine.exit_confirmations.snapshot(
                         group['id'],max_age_ms=group['parameters']['max_quote_age_ms']).get('forward',{})
                     group_quote=self._pool_group_quote(group) if getattr(self,'pool',None) else quote
-                    unverified=(not group_quote or group.get('key')!=group_quote.get('key') or not self.connected
+                    unverified=(bool(quote_wait) or not group_quote or group.get('key')!=group_quote.get('key') or not self.connected
                                 or group['status']!='open' or self.engine.uncertain(group)
                                 or group.get('external_attention') or st.get('recovery')
                                 or (self.config and self.config['execution']['mode']=='live' and not self.reconciled))
@@ -1374,6 +1384,7 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
                 'exchange_connection': copy.deepcopy(getattr(self,'exchange_connection',None)) if not native_pair(display_config or saved_config) else None,
                 'pair':pair_info(display_config or saved_config),
                 'quote': quote, 'plan': self.plan,
+                'quote_wait':quote_wait,
                 'pool':self._pool_status() if getattr(self,'pool',None) else None,
                 'state': st, 'events': self.store.events(),
                 'entry_evaluation': PROCESS_ENTRY_OBSERVATIONS.summary(pair_key(display_config)) if display_config else {},

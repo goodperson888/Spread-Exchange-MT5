@@ -8,6 +8,8 @@ import _test_runtime
 from server import TradingRuntime
 from test_trading_engine import config
 from entry_confirmation import EntryConfirmations
+from market_push import QuotePump
+from test_trading_engine import quote
 
 
 class RuntimeConfigTests(unittest.TestCase):
@@ -39,6 +41,33 @@ class RuntimeConfigTests(unittest.TestCase):
             result=runtime.snapshot()
         self.assertTrue(result['config_pending']);self.assertEqual(result['plan']['lots'],.02)
         self.assertNotIn('never-display',str(result))
+
+    def test_waiting_quote_snapshot_preserves_history_but_never_revalues_active_groups(self):
+        runtime=self.fixture();runtime.reconciled=True;runtime.quote=quote(runtime.config)
+        runtime.pump=QuotePump(runtime.config,Mock(),Mock(),Mock(),None,None,Mock(),threading.Event())
+        self.addCleanup(runtime.pump.close)
+        runtime.pump.latest=runtime.quote
+        runtime.pump.waiting=dict(kind='quote_wait',valid=False,key=runtime.quote['key'],
+                                 time_ms=runtime.quote['time_ms']+1)
+        runtime.engine.exit_confirmations=EntryConfirmations();runtime.engine.uncertain=lambda g:[]
+        runtime.engine.valuation=Mock(return_value={'net':5})
+        runtime.engine.state['groups']=[dict(id='g1',status='open',key=runtime.quote['key'],
+            parameters=copy.deepcopy(runtime.config['strategy']),valuation={'net':3}),
+            dict(id='g2',status='closed',valuation={'net':4})]
+        with patch('server.load_config',return_value=runtime.config):
+            result=runtime.snapshot()
+            self.assertEqual(result['quote'],runtime.quote)
+            self.assertEqual(result['quote_wait'],runtime.pump.waiting)
+            self.assertEqual(result['state']['groups'][0]['valuation_status'],'unverified')
+            self.assertEqual(result['state']['groups'][0]['valuation'],{'net':3})
+            self.assertEqual(result['state']['groups'][1]['valuation'],{'net':4})
+            runtime.engine.valuation.assert_not_called()
+            runtime.pump.waiting=None
+            result=runtime.snapshot()
+            self.assertIsNone(result['quote_wait'])
+            self.assertEqual(result['state']['groups'][0]['valuation_status'],'estimate')
+            self.assertEqual(result['state']['groups'][0]['valuation'],{'net':5})
+        self.assertEqual(runtime.engine.state['groups'][0]['valuation'],{'net':3})
 
     def test_risk_thresholds_apply_without_reconnecting_or_network_calls(self):
         runtime=self.fixture();saved=copy.deepcopy(runtime.config)

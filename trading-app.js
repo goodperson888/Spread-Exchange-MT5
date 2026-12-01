@@ -155,6 +155,7 @@
   const currentConnection=attempt=>Number(attempt?.started_ms)>=connectionRequestedAt;
   let chartView=null, stream=null, streamReady=false, paintPending=false, lastPaintAt=0, chartSamples=[], plotGeneration=0, latestLive=null, statusBusy=false;
   let pendingQuotes=[], paintTimer=null, paintFrame=null, plotController=null;
+  let latestWait=null;
   let historyDirty=true, historyKey=null, historyLoadedAt=0, historyRevision=0;
   let referenceHistory=null;
   function invalidateHistory(){historyDirty=true;historyRevision++;}
@@ -182,12 +183,37 @@
     else if(window.requestAnimationFrame) paintFrame=window.requestAnimationFrame(run);
     else paintTimer=setTimeout(run,16);
   }
+  function currentQuote(){
+    const key=last?.quote?.key||last?.quote_wait?.key;
+    return latestLive&&(!key||latestLive.key===key)&&latestLive.time_ms>(last?.quote?.time_ms||0)?latestLive:last?.quote;
+  }
+  function currentQuoteWait(){
+    const key=last?.quote?.key||last?.quote_wait?.key,q=currentQuote();
+    const wait=[last?.quote_wait,latestWait].filter(w=>w&&(!key||w.key===key))
+      .reduce((latest,w)=>!latest||w.time_ms>latest.time_ms?w:latest,null);
+    return last?.connected&&wait&&(!q||wait.key===q.key&&wait.time_ms>q.time_ms)?wait:null;
+  }
+  function quoteWaitText(wait,brief=false){
+    const name=legLabel(wait,'binance'),health=wait.quote_health||{},refresh=wait.refresh||{};
+    const state=refresh.in_flight?'REST 补取中':refresh.error_code==='READ_FAILED'?'REST 读取失败，等待重试':'等待 REST 刷新';
+    return `等待 ${name} 新鲜盘口 · ${state}`+(brief?'':
+      (Number.isFinite(refresh.elapsed_ms)?` ${n(refresh.elapsed_ms)} ms`:'')+
+      (Number.isFinite(refresh.retry_ms)&&refresh.retry_ms>0&&!refresh.in_flight?` ${n(refresh.retry_ms)} ms`:'')+
+      (Number.isFinite(health.a_age_ms)?` · 上次缓存年龄 ${n(health.a_age_ms)} ms（已排除）`:''));
+  }
   function streamLabel(){
     const badge=el('chart-live-status');if(!badge)return;
-    const q=latestLive||last?.quote;
+    const q=currentQuote();
+    const waiting=currentQuoteWait();
     const stale=q&&(q.valid===false||Date.now()-Math.min(q.mt5?.observed_ms||q.mt5?.time_ms||0,q.binance?.observed_ms||q.binance?.time_ms||0)>10000);
-    badge.textContent=!last?.connected?'未连接 · 图表保留历史':stale?'行情过期或双边不同步':streamReady?'图表长连接 · 收到报价即更新':'图表重连中 · 历史保留';
-    badge.classList.toggle('warning',!streamReady||stale||!last?.connected);
+    badge.textContent=!last?.connected?'未连接 · 图表保留历史':waiting?quoteWaitText(waiting,true):stale?'行情过期或双边不同步':streamReady?'图表长连接 · 收到报价即更新':'图表重连中 · 历史保留';
+    badge.classList.toggle('warning',!!waiting||!streamReady||stale||!last?.connected);
+    if(waiting)el('quote-latency').textContent=quoteWaitText(waiting);
+    else if(q){
+      const age=x=>Math.max(0,Date.now()-(x?.observed_ms||x?.time_ms||0)),sourceTime=x=>x?.source_time_ms||x?.time_ms||0;
+      const sourceGap=Math.abs(sourceTime(q.mt5)-sourceTime(q.binance));
+      el('quote-latency').textContent=`${legLabel(q,'mt5')} ${q.mt5_transport||'行情'} · ${legLabel(q,'binance')} ${q.binance_transport||'行情'} · 报价年龄：品种 B ${age(q.mt5)} ms / 品种 A ${age(q.binance)} ms · 本机收到时间差 ${Math.abs((q.mt5?.observed_ms||0)-(q.binance?.observed_ms||0))} ms · 原始时间差 ${sourceGap>=60000?'约 '+n(sourceGap/60000)+' 分钟（不代表传输延迟）':sourceGap+' ms'}${q.exchange_stream_status?.error?' · '+q.exchange_stream_status.error:''}${q.valid===false?' · '+quoteHealthText(q.quote_health,q):''}`;
+    }else el('quote-latency').textContent='等待报价';
   }
   function startStream(){
     if(document.hidden||!window.EventSource||stream)return;
@@ -201,14 +227,15 @@
         const payload=JSON.parse(event.data),key=last?.quote?.key;
         const rows=(payload.samples||[]).filter(q=>!key||q.key===key);
         if(rows.length){
+          const waiting=rows.filter(q=>q.kind==='quote_wait'&&q.valid===false).at(-1);
+          if(waiting&&(!latestWait||waiting.time_ms>=latestWait.time_ms))latestWait=waiting;
           if(latestLive&&rows[0].time_ms-latestLive.time_ms>10000)invalidateHistory();
-          latestLive=rows.at(-1);
           for(const row of rows)pendingQuotes.push(row);
           if(pendingQuotes.length>30000)pendingQuotes=pendingQuotes.slice(-30000);
-          const q=latestLive,age=x=>Math.max(0,Date.now()-(x?.observed_ms||x?.time_ms||0)),sourceTime=x=>x?.source_time_ms||x?.time_ms||0;
-          const sourceGap=Math.abs(sourceTime(q.mt5)-sourceTime(q.binance));
-          el('quote-latency').textContent=`${legLabel(q,'mt5')} ${q.mt5_transport||'行情'} · ${legLabel(q,'binance')} ${q.binance_transport||'行情'} · 报价年龄：品种 B ${age(q.mt5)} ms / 品种 A ${age(q.binance)} ms · 本机收到时间差 ${Math.abs((q.mt5?.observed_ms||0)-(q.binance?.observed_ms||0))} ms · 原始时间差 ${sourceGap>=60000?'约 '+n(sourceGap/60000)+' 分钟（不代表传输延迟）':sourceGap+' ms'}${q.exchange_stream_status?.error?' · '+q.exchange_stream_status.error:''}${q.valid===false?' · '+quoteHealthText(q.quote_health,q):''}`;
-          showQuote(q);paintSoon();
+          const quotes=rows.filter(q=>Number.isFinite(q.entry)&&Number.isFinite(q.exit));
+          if(quotes.length)latestLive=quotes.at(-1);
+          showQuote(currentQuote());
+          paintSoon();
         }
         streamLabel();
         if(payload.reset)invalidateHistory();
@@ -463,6 +490,8 @@
   }
   function showQuote(q) {
     renderFeeReference();renderEntryEvaluation();
+    const waiting=currentQuoteWait();
+    if(waiting){text('live-distance','—');text('live-opportunity',quoteWaitText(waiting,true)+'，禁止开仓');}
     const progress=last?.strategy_runtime?.entry_confirmation||{},labels=nativeLabels(q||last);
     const details=Object.entries(progress).filter(([d])=>!isNative(last)?d==='forward':(last?.strategy_runtime?.direction_mode||'forward')!==(d==='forward'?'reverse':'forward')).map(([d,r])=>`${d==='forward'?(isNative(last)?labels.sell:`卖 ${legLabel(last,'binance')}／买 MT5`):labels.buy}：${r.mode==='equal'?'等于（'+r.decimals+'位）':'达到或优于'} · 连续确认 ${r.count}/${r.required}${r.ready?'，确认通过':''}`);
     text('entry-confirmation-progress',last?.connected?details.join('；'):'连接后显示连续新报价确认进度');
@@ -473,7 +502,8 @@
       el('mt5-bid').value=q.mt5.bid;el('mt5-ask').value=q.mt5.ask;
       text('live-entry',n(q.entry));text('live-exit',n(q.exit));
       const threshold=last?.strategy_runtime?.entry_spread_usd;
-      const valid=q.valid!==false&&Date.now()-Math.min(q.mt5.observed_ms||q.mt5.time_ms,q.binance.observed_ms||q.binance.time_ms)<=Number(last?.strategy_runtime?.max_quote_age_ms||3000);
+      const valid=!waiting&&q.valid!==false&&Date.now()-Math.min(q.mt5.observed_ms||q.mt5.time_ms,q.binance.observed_ms||q.binance.time_ms)<=Number(last?.strategy_runtime?.max_quote_age_ms||3000);
+      const unavailable=waiting?quoteWaitText(waiting,true)+'，禁止开仓':'报价过期或不同步，禁止开仓';
       if(same) {
         const settings=last?.strategy_runtime||{},mode=settings.direction_mode||'forward';
         const held=(last?.state?.groups||[]).find(g=>g.status!=='closed'&&(!last?.pool||g.key===q.key));
@@ -485,12 +515,12 @@
         if(mode!=='forward'&&(!locked||locked==='reverse')&&Number.isFinite(lower))options.push({name:labels.buy,exact:settings.entry_reverse_confirmation_mode==='equal',distance:entryDistance(settings,'reverse',q.exit,lower)});
         options.sort((a,b)=>a.distance-b.distance);
         const nearest=options[0];
-        text('live-distance',nearest?n(nearest.distance)+' USD · '+nearest.name:'—');
-        text('live-opportunity',!valid?'报价过期或不同步，禁止开仓':!last?.connected?'连接后显示有效阈值':ambiguousEntry(q,!!held)?'两种买卖组合同时到价，等待报价区分':!nearest?'当前方向与持仓不符，需完成平仓并重新连接':nearest.distance===0?nearest.name+'达到阈值，仍须通过执行保护':'等待'+nearest.name+(nearest.exact?'价差按指定精度等于设定值':'价差达到阈值'));
+        text('live-distance',!waiting&&nearest?n(nearest.distance)+' USD · '+nearest.name:'—');
+        text('live-opportunity',!valid?unavailable:!last?.connected?'连接后显示有效阈值':ambiguousEntry(q,!!held)?'两种买卖组合同时到价，等待报价区分':!nearest?'当前方向与持仓不符，需完成平仓并重新连接':nearest.distance===0?nearest.name+'达到阈值，仍须通过执行保护':'等待'+nearest.name+(nearest.exact?'价差按指定精度等于设定值':'价差达到阈值'));
         return;
       }
-      text('live-distance',Number.isFinite(threshold)?n(entryDistance(last?.strategy_runtime||{},'forward',q.entry,threshold))+' USD':'—');
-      text('live-opportunity',!valid?'报价过期或不同步，禁止开仓':!Number.isFinite(threshold)?'连接后显示有效阈值':entryMatched(last?.strategy_runtime||{},'forward',q.entry,threshold)?'达到基础阈值，仍须通过执行保护':(last?.strategy_runtime?.entry_forward_confirmation_mode==='equal'?'等待价差按指定精度等于设定值':'等待价差达到基础阈值'));
+      text('live-distance',!waiting&&Number.isFinite(threshold)?n(entryDistance(last?.strategy_runtime||{},'forward',q.entry,threshold))+' USD':'—');
+      text('live-opportunity',!valid?unavailable:!Number.isFinite(threshold)?'连接后显示有效阈值':entryMatched(last?.strategy_runtime||{},'forward',q.entry,threshold)?'达到基础阈值，仍须通过执行保护':(last?.strategy_runtime?.entry_forward_confirmation_mode==='equal'?'等待价差按指定精度等于设定值':'等待价差达到基础阈值'));
     }
   }
   function updateEntryLabel() {
@@ -632,6 +662,9 @@
   function render(result) {
     riskSample=result.liquidation_risk||null;riskReceivedAt=Date.now();renderRisk();
     last=result;
+    if(result.quote&&latestWait?.key!==result.quote.key)latestWait=null;
+    if(result.quote&&latestLive?.key!==result.quote.key)latestLive=null;
+    if(result.quote_wait&&(!latestWait||result.quote_wait.time_ms>=latestWait.time_ms))latestWait=result.quote_wait;
     const connection=result.connection_attempt, connecting=connection?.state==='connecting';
     if(connectionUncertain&&currentConnection(connection)&&['connected','failed'].includes(connection?.state)) {
       actionError=connection.state==='failed'?connection.message||'双品种连接失败，请查看检查阶段。':'';
@@ -710,8 +743,13 @@
     const pause=state.last_pause;
     const currentPause=pause&&Number(pause.time_ms)>=Math.max(Number(state.boot_ms)||0,Number(state.last_start_ms)||0);
     const exchangeFailure=result.exchange_connection?.state==='failed';
-    const rawAlarm=connection?.state==='failed'?connection.message||result.last_error
-      :exchangeFailure?result.last_error||'上次重新连接未完成'
+    const connectionFailure=connection?.state==='failed'||exchangeFailure;
+    // A retained connection can continue running after a failed reconnect.
+    // Keep that attempt separate from the durable reason for a later pause.
+    const rawAlarm=result.connected&&!connecting&&currentPause&&!state.enabled?pause.reason_label||state.alarm||result.last_error
+      :connection?.state==='failed'&&!result.connected?connection.message||result.last_error
+      :exchangeFailure&&!result.connected?result.last_error||'上次重新连接未完成'
+      :connectionFailure&&/纸面行情已连接|双品种已连接|实盘连接已建立/.test(state.alarm||'')?result.last_error||''
       :(connecting||!result.connected)&&/双品种已连接/.test(state.alarm||'')?result.last_error||''
       :!result.connected?result.last_error||(state.alarm?'上次运行提示（非本次连接结果）：'+state.alarm:'')
       :state.alarm||result.last_error||(currentPause?pause.reason_label:'');
@@ -753,7 +791,10 @@
     const marginNotice=result.connected&&result.auto_values?.mt5_margin_check?.ready===false
       ? '\n'+result.auto_values.mt5_margin_check.message+'。连接已建立；先完成持仓对账，原程序仓位按原规则管理，外部仓位按接管流程登记。启动新开仓时会重新检查。' : '';
     const visibleActionError=actionError&&!(alarm&&actionError.endsWith(String(alarm)))?actionError:'';
-    const retainedConnection=exchangeFailure&&result.connected?`\n上次重新连接失败；当前仍保留${modeLabel(mode)}连接${result.plan?`、每组 MT5 ${n(result.plan.lots)} 手`:''}，新设置尚未生效。` : '';
+    const failedAttempt=exchangeFailure?result.exchange_connection:connection;
+    const failedAt=Number(failedAttempt?.started_ms)>0?`（开始于 ${new Date(Number(failedAttempt.started_ms)).toLocaleTimeString('zh-CN',{hour12:false})}）`:'';
+    const failedStage=failedAttempt?.stage_label||failedAttempt?.stage;
+    const retainedConnection=connectionFailure&&result.connected?`\n上次重新连接失败${failedAt}${failedStage?' · '+failedStage:''}；当前仍保留${modeLabel(mode)}连接${result.plan?`、每组 MT5 ${n(result.plan.lots)} 手`:''}，新设置尚未生效。` : '';
     text('trading-result', `${visibleActionError? visibleActionError+'\n' : ''}${stateText}${alarm?'：'+alarm:''}${confirmationMessage}${message}${retainedConnection}\n${next}${marginNotice}${result.plan?isNative(result)?`\n每组：品种 A ${result.plan.lots} 手 / 品种 B ${result.plan.lots} 手。`:`\n当前连接每组：MT5 ${result.plan.lots} 手 ↔ 币安 ${result.plan.qty} 盎司（${modeLabel(mode)}）。`: ''}`,Boolean(alarm||actionError||marginNotice));
     const auto=result.auto_values||{}, details=[];
     const commissions=auto.mt5_commission_reference,commissionText=[];let readyCommissions=0,totalCommissions=0;
@@ -914,7 +955,8 @@
   function renderIncome(q) {
     if(!last)return;
     const orders=last.state?.orders||[],raw=(last.state?.groups||[]).filter(recordSelection);
-    const guarded=raw.map(g=>valuationPending(g,orders)?{...g,valuation_status:'unverified'}:g);
+    const waiting=currentQuoteWait();
+    const guarded=raw.map(g=>valuationPending(g,orders)||(waiting&&g.status!=='closed'&&g.key===waiting.key)?{...g,valuation_status:'unverified'}:g);
     const groups=window.GoldPairQuotes?.markGroups?window.GoldPairQuotes.markGroups(guarded,last.quote,q):guarded;
     const active=groups.filter(g=>g.status!=='closed'),closed=groups.filter(g=>g.status==='closed');
     const sum=(items,key)=>items.reduce((total,g)=>total+Number(g.valuation?.[key]||0),0);
@@ -961,7 +1003,7 @@
     if(last)setRecordContent('orders',orderRows(last.state?.orders||[],last.state?.groups||[]));
   });
   window.addEventListener('gold-pair-activated',()=>{
-    latestLive=null;historyKey=null;referenceHistory=null;chartSamples=[];pendingQuotes=[];invalidateHistory();
+    latestLive=null;latestWait=null;historyKey=null;referenceHistory=null;chartSamples=[];pendingQuotes=[];invalidateHistory();
     if(stream){stream.close();stream=null;}startStream();status();
   });
   function showAdoptionSummary(group) {
@@ -1106,7 +1148,7 @@
       A_FUTURE:a+'本机收到时间异常',B_FUTURE:b+'本机收到时间异常',
       A_STALE:a+'报价过期',B_STALE:b+'报价过期',LOCAL_SKEW:'两侧报价不同步',UNKNOWN:'报价未通过校验'};
     const causes=[...new Set((Array.isArray(health?.issues)?health.issues:[]).map(code=>labels[code]).filter(label=>typeof label==='string'))];
-    const reason=causes.length?brief?causes[0]+(causes.length>1?'等'+causes.length+'项':''):causes.join('、'):'报价无效或过期';
+    const reason=health?.stage==='waiting_exchange'?`等待 ${a} 新鲜盘口`:causes.length?brief?causes[0]+(causes.length>1?'等'+causes.length+'项':''):causes.join('、'):'报价无效或过期';
     if(brief||!health)return reason;
     const details=[];
     if(Number.isFinite(health.a_age_ms))details.push(a+'年龄 '+n(health.a_age_ms)+' ms');
@@ -1114,6 +1156,13 @@
     if(Number.isFinite(health.max_quote_age_ms))details.push('年龄上限 '+n(health.max_quote_age_ms)+' ms');
     if(Number.isFinite(health.local_skew_ms))details.push('收到时间差 '+n(health.local_skew_ms)+' ms');
     if(Number.isFinite(health.max_clock_skew_ms))details.push('时间差上限 '+n(health.max_clock_skew_ms)+' ms');
+    if(health.stage==='waiting_exchange') {
+      if(health.refresh_in_flight)details.push('REST 补取中'+(Number.isFinite(health.refresh_elapsed_ms)?' '+n(health.refresh_elapsed_ms)+' ms':''));
+      else if(health.refresh_error_code==='READ_FAILED')details.push('REST 读取失败，等待重试');
+      if(!health.refresh_in_flight&&Number.isFinite(health.refresh_retry_ms)&&health.refresh_retry_ms>0)details.push('下次重试 '+n(health.refresh_retry_ms)+' ms 后');
+      if(Number.isFinite(health.refresh_request_ms))details.push('上次 REST 请求 '+n(health.refresh_request_ms)+' ms');
+      if(Number.isFinite(health.wait_elapsed_ms))details.push('本次等待 '+n(health.wait_elapsed_ms)+' ms');
+    }
     return reason+(details.length?'：'+details.join(' / '):'');
   }
   function drawChart(rawSamples) {
@@ -1373,6 +1422,7 @@
   function suspendPage(){
     stream?.close();stream=null;streamReady=false;
     pendingQuotes=[];
+    invalidateHistory();
     clearTimeout(paintTimer);window.cancelAnimationFrame?.(paintFrame);
     paintPending=false;paintTimer=null;paintFrame=null;
     ++plotGeneration;plotController?.abort();plotController=null;

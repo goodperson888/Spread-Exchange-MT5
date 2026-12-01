@@ -56,7 +56,7 @@ class InvalidQuoteObservations:
     def observe(self,key,evidence):
         now=evidence['checked_ms']
         signature=(evidence['issues'],evidence.get('max_quote_age_ms'),evidence.get('max_clock_skew_ms'),
-                   evidence.get('a_transport'),evidence.get('b_transport'))
+                   evidence.get('a_transport'),evidence.get('b_transport'),evidence.get('stage'))
         with self.lock:
             self.total_samples+=1;row=self.latest.get(key)
             if row is None or row['_signature']!=signature or not 0<=now-row['first_ms']<self.INTERVAL_MS:

@@ -92,6 +92,38 @@ test('long sample gaps insert a null and never synthesize executable prices',()=
  assert.ok(series.lines.every((x,i,a)=>i===0||x.time_ms>=a[i-1].time_ms));
 });
 
+test('waiting markers preserve a real gap without inventing executable prices',()=>{
+ const marker={key:'a',kind:'quote_wait',time_ms:1000,valid:false,quote_health:{
+  issues:['A_STALE'],stage:'waiting_exchange',refresh_in_flight:true,
+  refresh_error_code:'NONE',refresh_elapsed_ms:250,refresh_request_ms:90,refresh_retry_ms:0,wait_elapsed_ms:1000,
+  raw_error:'PRIVATE',refresh_token:'PRIVATE'}};
+ const rows=[q(0),marker,q(2000)],before=JSON.stringify(rows),buffer=new QuoteBuffer();
+ buffer.merge([...rows,{time_ms:3000,key:'a'}, {...marker,time_ms:4000,kind:'quote'}],0,'a');
+ assert.deepEqual(buffer.rows,rows);
+ const series=chartSeries(buffer.rows,86400000);
+ assert.deepEqual(series.samples,[rows[0],rows[2]]);
+ assert.equal(series.lines.filter(x=>x.entry===null).length,1);
+ assert.deepEqual(series.gaps[0].quote_health,{issues:['A_STALE'],stage:'waiting_exchange',
+  refresh_in_flight:true,refresh_error_code:'NONE',refresh_elapsed_ms:250,refresh_request_ms:90,
+  refresh_retry_ms:0,wait_elapsed_ms:1000});
+ assert.doesNotMatch(JSON.stringify(series.gaps),/PRIVATE/);
+ assert.equal(JSON.stringify(rows),before);
+});
+
+test('a short wait coalesced with recovery is restored once from history',()=>{
+ const gap={key:'a',kind:'quote_wait',time_ms:1000,valid:false},
+  rows=[q(0),{...q(1100),gap_before:gap}],before=JSON.stringify(rows),buffer=new ChartBuffer();
+ buffer.merge([rows[1]],0,'a');buffer.replaceHistory(rows,0,'a');
+ assert.deepEqual(buffer.rows.map(x=>x.time_ms),[0,1000,1100]);
+ assert.deepEqual(chartSeries(buffer.rows,86400000).samples.map(x=>x.time_ms),[0,1100]);
+ assert.equal(chartSeries(buffer.rows,86400000).gaps.length,1);
+ assert.equal(JSON.stringify(rows),before);
+ for(const change of [{key:'b'},{time_ms:1100},{time_ms:1200},{time_ms:NaN},{valid:true},{kind:'quote'}]) {
+  const b=new QuoteBuffer();b.merge([q(0),{...q(1100),gap_before:{...gap,...change}}],0,'a');
+  assert.deepEqual(b.rows.map(x=>x.time_ms),[0,1100]);
+ }
+});
+
 test('invalid leading middle and trailing quotes cannot appear as executable lines',()=>{
  for(const rows of [
   [{...q(0),valid:false},q(1000),q(2000)],

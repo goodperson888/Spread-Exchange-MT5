@@ -10,7 +10,8 @@ import threading
 import time
 from execution_latency import LatencyStats, PROCESS_LATENCY
 from quote_fallback import BackgroundRead
-from quote_health import annotate_invalid
+from channel_evidence import ChannelError
+from quote_health import annotate_invalid, invalid_evidence, PROCESS_QUOTE_HEALTH
 
 
 def milliseconds():
@@ -202,6 +203,10 @@ class QuotePump:
         self.mt5_freshness = mt5_freshness or TickFreshness()
         self.quote_events = quote_events
         self.pending_sample = None
+        self.pending_gap = None
+        self.waiting = None
+        self.wait_started_counter = None
+        self.wait_signature = None
         self.sample_wake = threading.Event()
         self.mt5_fallback = BackgroundRead(lambda:self._read_mt5(discard_older=True),self.changed,'pair-mt5-fallback')
         self.rest_fallback = BackgroundRead(lambda: observed_quote(self.exchange.quote(self.config['symbol'])),
@@ -216,7 +221,55 @@ class QuotePump:
         return self
 
     def read(self):
-        with self.lock: return self.latest, self.version, self.error or self.sampling_error
+        with self.lock: return (None if self.waiting else self.latest), self.version, self.error or self.sampling_error
+
+    def waiting_snapshot(self):
+        with self.lock:return dict(self.waiting) if self.waiting else None
+
+    def _sample(self,q,background):
+        if self.quote_events:self.quote_events.publish(q)
+        if background:
+            with self.lock:
+                self.pending_sample=q
+                if q.get('kind')=='quote_wait' and self.pending_gap is None:self.pending_gap=q
+            self.sample_wake.set()
+        else:self.publish(q)
+
+    def _take_sample(self):
+        with self.lock:
+            pending,gap=self.pending_sample,self.pending_gap
+            self.pending_sample=self.pending_gap=None
+        # Preserve a brief wait if recovery overtook the existing history
+        # coalescer. One existing history write, no extra disk transaction.
+        if pending is not None and gap is not None and pending.get('kind')!='quote_wait':
+            pending={**pending,'gap_before':gap}
+        return pending
+
+    def _wait_exchange(self,mt5,cached,interval,background):
+        """Publish a gap marker, never a paired price or a strategy quote."""
+        from trading_config import pair_key
+        from pair_instruments import pair_info
+        c=self.config;now=milliseconds();counter=time.monotonic()
+        refresh=self.rest_fallback.status(interval) if background else dict(in_flight=False,error_code='NONE')
+        key=pair_key(c)
+        health=invalid_evidence(dict(key=key,binance=cached or {},mt5=mt5,
+            binance_transport='REST 回退',mt5_transport=self.mt5_transport),key,c['strategy'],now)
+        health['stage']='waiting_exchange'
+        health['refresh_error_code']=refresh['error_code']
+        for field in ('in_flight','elapsed_ms','request_ms','retry_ms','requests','failures'):
+            if field in refresh:health['refresh_'+field]=refresh[field]
+        signature=(health['issues'],refresh['in_flight'],refresh['error_code'],refresh.get('requests'))
+        if self.waiting and self.wait_signature==signature and now-self.waiting['time_ms']<1000:return
+        if self.wait_started_counter is None:self.wait_started_counter=counter
+        health['wait_elapsed_ms']=round(max(0,counter-self.wait_started_counter)*1000)
+        marker=dict(kind='quote_wait',key=key,pair=pair_info(c),time_ms=max(now,self.last_stamp+1),
+                    valid=False,quote_health=health,refresh=refresh)
+        if self.stopped.is_set():return
+        with self.lock:
+            self.waiting=marker;self.wait_signature=signature;self.last_stamp=marker['time_ms']
+        PROCESS_QUOTE_HEALTH.observe(key,health)
+        self.wake_strategy.set()
+        self._sample(marker,background)
 
     def _read_mt5(self,discard_older=False):
         c=self.config
@@ -236,7 +289,7 @@ class QuotePump:
         else:
             if background:
                 mt5,error=self.mt5_fallback.read(poll)
-                if error:raise error
+                if error:raise ChannelError(error,'mt5_fallback')
                 if mt5 is None:return
             else:
                 if self.mt5_cache is None or not self.mt5_read_at or now - self.mt5_read_at >= poll:
@@ -252,16 +305,21 @@ class QuotePump:
         market = self.stream.quote(max_age_ms=age)
         if market is None:
             rest_interval=getattr(self.exchange,'quote_rest_interval',1.)
+            self.binance_transport = 'REST 回退'
             if background:
                 market,error=self.rest_fallback.read(rest_interval)
-                if error:raise error
-                if market is None:return
+                if error:
+                    self._wait_exchange(mt5,market,rest_interval,background)
+                    raise ChannelError(error,'exchange_rest')
             else:
                 if self.rest_cache is None or not self.rest_read_at or time.monotonic() - self.rest_read_at >= rest_interval:
                     self.rest_cache = observed_quote(self.exchange.quote(c['symbol']))
                     self.rest_read_at = time.monotonic()
                 market = self.rest_cache
-            self.binance_transport = 'REST 回退'
+            checked=milliseconds()
+            if market is None or not -1000<=checked-int(market.get('observed_ms',market.get('received_ms',market.get('time_ms',0))))<=age:
+                self._wait_exchange(mt5,market,rest_interval,background)
+                return
         else: self.binance_transport = 'WebSocket 盘口' if getattr(self.exchange,'name','')=='Lighter' else 'WebSocket bookTicker'
         fx = c['costs']['usdt_usd']
         observed_at = milliseconds()
@@ -271,7 +329,7 @@ class QuotePump:
         # one fresh event so the UI changes from polling to EA push immediately.
         signature = tuple((q['source_time_ms'], q.get('source_sequence'), q['bid'], q['ask']) for q in (mt5, market)) + (
             fx, self.mt5_transport, self.binance_transport)
-        if signature == self.last_signature: return
+        if signature == self.last_signature and not self.waiting: return
         from trading_config import pair_key
         from pair_instruments import pair_info
         from trading_engine import valid_quote
@@ -289,21 +347,18 @@ class QuotePump:
         with self.lock:
             LatencyStats.published(q)
             self.latest, self.version, self.error = q, self.version + 1, ''
+            self.waiting=None;self.wait_started_counter=None;self.wait_signature=None
         self.wake_strategy.set()
-        if self.quote_events:self.quote_events.publish(q)
-        if background:
-            with self.lock:self.pending_sample=q
-            self.sample_wake.set()
-        else:self.publish(q)
+        self._sample(q,background)
 
     def _samples(self):
         while not self.stopped.is_set():
             self.sample_wake.wait(.1);self.sample_wake.clear()
-            with self.lock:pending=self.pending_sample;self.pending_sample=None
+            pending=self._take_sample()
             if pending is not None:
                 try:self.publish(pending)
                 except Exception as exc:
-                    with self.lock:self.sampling_error='行情历史写入失败：'+str(exc)
+                    with self.lock:self.sampling_error=ChannelError(exc,'quote_history',prefix='行情历史写入失败：')
                     self.wake_strategy.set()
             self.stopped.wait(.1)
 
@@ -312,7 +367,7 @@ class QuotePump:
             self.changed.clear()
             try: self.collect(background=True)
             except Exception as exc:
-                with self.lock: self.error = str(exc)
+                with self.lock: self.error = ChannelError(exc)
                 self.wake_strategy.set()
             self.changed.wait(min(self.config['execution']['poll_ms'],self.config['execution'].get('mt5_quote_poll_ms',50)
                                   if self.config['mt5']['adapter']=='native' else self.config['execution']['poll_ms']) / 1000)
