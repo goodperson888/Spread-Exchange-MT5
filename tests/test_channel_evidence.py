@@ -102,8 +102,9 @@ class ChannelEvidenceTests(unittest.TestCase):
         frame=dict(type='subscribed/order_book',channel='order_book:92',
             order_book=dict(offset=1,nonce=10,bids=[dict(price='3500',size='2')],asks=[dict(price='3501',size='3')]))
         gap=dict(frame,type='update/order_book',order_book=dict(frame['order_book'],offset=2,nonce=12,begin_nonce=9))
-        first.recv.side_effect=[json.dumps(frame),json.dumps(gap)]
-        second.recv.return_value=json.dumps(frame)
+        first.readlock=threading.Lock();second.readlock=threading.Lock()
+        first.recv_data.side_effect=[(1,json.dumps(frame)),(1,json.dumps(gap))]
+        second.recv_data.return_value=(1,json.dumps(frame))
         def accepted():
             if stream.reconnects:stream.stop_event.set()
         stream.on_quote=accepted
@@ -112,6 +113,9 @@ class ChannelEvidenceTests(unittest.TestCase):
         history=transport_snapshot(stream)['interruptions']
         self.assertEqual(len(history),1)
         self.assertEqual(history[0]['error_code'],'BOOK_SEQUENCE_GAP')
+        context=history[0]['context']
+        self.assertEqual(context['phase'],'book');self.assertEqual(context['expected_nonce'],10)
+        self.assertEqual(context['begin_nonce'],9);self.assertEqual(context['received_nonce'],12)
         self.assertGreaterEqual(history[0]['recovered_ms'],history[0]['time_ms'])
         self.assertEqual(stream.status()['state'],'streaming');self.assertEqual(stream.status()['error'],'')
         self.assertEqual(stream.reconnects,1);self.assertIsNotNone(stream.quote())

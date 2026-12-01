@@ -1,6 +1,7 @@
 """Instrument existing SDK/WS calls without requests, payload capture or retries."""
 import asyncio
 import json
+import threading
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock,Mock,patch
@@ -113,14 +114,14 @@ class PublicReceiveTimingTests(unittest.TestCase):
         stream=LighterBookTicker(92);clock=[10.];socket=Mock()
         frame=dict(type='subscribed/order_book',channel='order_book:92',timestamp=1000,
             order_book=dict(offset=1,nonce=10,bids=[dict(price='3500',size='2')],asks=[dict(price='3501',size='3')]))
-        socket.recv.return_value=json.dumps(frame)
+        socket.readlock=threading.Lock();socket.recv_data.return_value=(1,json.dumps(frame))
         original=json.loads
         def decode(raw):clock[0]+=.005;return original(raw)
         stream.on_quote=stream.stop_event.set
         with patch('lighter_broker.websocket',Mock(create_connection=Mock(return_value=socket))), \
              patch('lighter_broker.json.loads',side_effect=decode), \
              patch('lighter_broker.time.perf_counter',side_effect=lambda:clock[0]):stream._run()
-        socket.recv.assert_called_once();socket.close.assert_called_once()
+        socket.recv_data.assert_called_once_with();socket.recv.assert_not_called();socket.close.assert_called_once()
         self.assertEqual(stream.value['_push_received_perf_counter'],10)
         self.assertEqual(stream.value['time_ms'],1000)
         self.assertEqual(stream.value['source_sequence'],'1:10')

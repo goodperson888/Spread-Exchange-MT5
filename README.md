@@ -383,6 +383,8 @@ EA 1.01 在下一条报价附带上一次成功发送的准备／发送耗时；
 
 通道异常仍会暂停新开仓，有效报价恢复后须手动启动；正常等待后台补取不等于通道异常。暂停提示使用本次暂停原因，失败的重新连接单独显示其时间和阶段。新采集的 `runtime.last_pause.cause` 及暂停事件记录异常来源、固定错误分类、异常类型和可取得的 HTTP 状态码，复用原有暂停事务；行情恢复不会覆盖这份证据。交易所 × MT5 模式保留交易所 REST 与 MT5 回退的原异常分类。Lighter 的 `market_transport.interruptions` 额外保存本次行情连接最近 32 次断开原因和后续首次有效盘口的恢复时间，用于区分超时、连接中断及盘口序列校验失败；该历史仅在内存，重连整个组合或重启会清空。不会导出错误原文或新增请求、逐报价日志及磁盘提交；旧日志无法追补。
 
+Lighter 断开记录的 `context` 只在异常时整理：连接／订阅／接收／解码／盘口处理阶段、消息 opcode、载荷类型与长度、是否为空、固定内容形态、JSON 错误位置、关闭码与关闭原因长度、上次消息／有效盘口距今多久、重连等待及当前连接内计数。序列校验失败另含预期与收到的 nonce／offset。字节载荷长度以字节计，文本载荷以字符计；固定内容形态仅检查前 128 个单位，例如以 `<` 开头只标记 `markup_like`，不据此认定代理或平台返回 HTML。没有原始载荷、内容前缀、关闭原因原文、地址、账户或凭据。接收使用同一库的 `recv_data()` 保留 opcode、原读锁、控制帧及分片组装；关闭帧记为 `REMOTE_CLOSE`，与空数据消息 `EMPTY_MESSAGE` 和格式错误分开。正常接收仅更新局部计数和时间引用，沿用最近 32 次内存记录与原有退避／REST 回退，不新增请求、逐行情日志或磁盘提交；这些信息用于缩小故障范围，关闭码本身不能证明由平台还是代理引起。
+
 ## 实现依据
 
 - Binance USDⓈ-M `bookTicker` WebSocket：https://developers.binance.com/docs/derivatives/usds-margined-futures/websocket-market-streams/Individual-Symbol-Book-Ticker-Streams

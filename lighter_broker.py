@@ -18,7 +18,7 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import build_opener, ProxyHandler, Request
 from trading_brokers import ApiError, BinanceBookTicker, Binance, websocket
 from execution_evidence import capture_receipt
-from channel_evidence import failure_evidence
+from channel_evidence import failure_evidence, stream_message_evidence, safe_stream_context
 
 BASE='https://mainnet.zklighter.elliot.ai'
 _ORDER_TIMINGS=ContextVar('lighter_order_timings',default=None)
@@ -723,7 +723,7 @@ class LighterBookTicker(BinanceBookTicker):
         # Read only on export, never copy history into the per-quote status.
         with self.lock:return [dict(row) for row in self.interruptions]
 
-    def _record_interruption(self,exc,region_code):
+    def _record_interruption(self,exc,region_code,context=None):
         evidence=failure_evidence(exc,'exchange_ws')
         # Match our own fixed validation messages, never persist raw payloads.
         codes={'盘口序列缺失':'BOOK_SEQUENCE_MISSING','盘口序列中断，重新订阅':'BOOK_SEQUENCE_GAP',
@@ -732,6 +732,7 @@ class LighterBookTicker(BinanceBookTicker):
         if type(exc) is ValueError and str(exc) in codes:
             evidence.update(error_code=codes[str(exc)],error_kind='invalid_response')
         if region_code==20558:evidence.update(error_code='REGION_RESTRICTED',error_kind='exchange')
+        if context:evidence['context']=safe_stream_context(context)
         self.interruptions.append(dict(evidence,time_ms=int(time.time()*1000)))
         self._interrupted=True
 
@@ -739,26 +740,62 @@ class LighterBookTicker(BinanceBookTicker):
         backoff=1
         while not self.stop_event.is_set():
             ws=None
+            phase='connect';opcode=raw=message=None
+            started=time.perf_counter();last_message=last_book=message_gap=None
+            connect_ms=subscribe_ms=None;data_messages=book_messages=app_pings=0
             try:
                 self.connection_state='connecting';self.offset=None;self.nonce=None
                 options=dict(timeout=5,enable_multithread=True)
                 if self.proxy_url:
                     p=urlsplit(self.proxy_url);options.update(http_proxy_host=p.hostname,http_proxy_port=p.port,proxy_type='http')
                 ws=websocket.create_connection('wss://mainnet.zklighter.elliot.ai/stream',**options)
+                connect_ms=round((time.perf_counter()-started)*1000,3)
                 with self.lock:self.socket=ws;self.connection_state='subscribed'
+                phase='subscribe';subscribe_started=time.perf_counter()
                 ws.send(json.dumps(dict(type='subscribe',channel=f'order_book/{self.market_id}')));ws.settimeout(30)
+                subscribe_ms=round((time.perf_counter()-subscribe_started)*1000,3)
                 while not self.stop_event.is_set():
-                    raw=ws.recv();received_counter=time.perf_counter()
-                    message=json.loads(raw)
-                    if message.get('type')=='ping':ws.send(json.dumps(dict(type='pong')));continue
+                    phase='receive';opcode=raw=message=message_gap=None
+                    # Preserve recv()'s read lock and the library's existing
+                    # ping/pong and fragmentation handling, retaining opcode.
+                    with ws.readlock:opcode,raw=ws.recv_data()
+                    received_counter=time.perf_counter()
+                    message_gap=(received_counter-last_message)*1000 if last_message is not None else None
+                    last_message=received_counter
+                    if opcode==8:raise ApiError('REMOTE_CLOSE','Lighter WebSocket 收到关闭帧',kind='network')
+                    if opcode not in (1,2):raise ApiError('UNEXPECTED_FRAME','Lighter WebSocket 消息类型异常',kind='invalid_response')
+                    data_messages+=1;phase='decode'
+                    if isinstance(raw,(str,bytes,bytearray)) and not raw:
+                        raise ApiError('EMPTY_MESSAGE','Lighter WebSocket 收到空消息',kind='invalid_response')
+                    decoded=raw.decode('utf-8') if opcode==1 and isinstance(raw,bytes) else raw
+                    message=json.loads(decoded)
+                    phase='validate_message'
+                    if not isinstance(message,dict):raise ApiError('MESSAGE_NOT_OBJECT','Lighter WebSocket 消息结构异常',kind='invalid_response')
+                    if message.get('type')=='ping':
+                        app_pings+=1;phase='heartbeat';ws.send(json.dumps(dict(type='pong')));continue
                     if message.get('error') or message.get('type')=='error':raise ValueError('订阅失败')
-                    if self.handle(message,received_counter=received_counter):backoff=1
+                    phase='book'
+                    if self.handle(message,received_counter=received_counter):
+                        backoff=1;book_messages+=1;last_book=received_counter
             except Exception as exc:
+                now=time.perf_counter()
+                context=stream_message_evidence(exc,phase,opcode,raw,message)
+                context.update(connect_ms=connect_ms,subscribe_ms=subscribe_ms,
+                    connection_elapsed_ms=round((now-started)*1000,3),retry_delay_ms=backoff*1000,
+                    connection_number=self.reconnects+1,data_messages=data_messages,
+                    book_messages=book_messages,app_pings=app_pings,
+                    socket_connected=getattr(ws,'connected',None),message_gap_ms=message_gap)
+                if last_message is not None:context['since_last_message_ms']=round((now-last_message)*1000,3)
+                if last_book is not None:context['since_last_book_ms']=round((now-last_book)*1000,3)
+                if phase=='book' and isinstance(message,dict) and isinstance(message.get('order_book'),dict):
+                    book=message['order_book']
+                    context.update(expected_nonce=self.nonce,received_nonce=book.get('nonce'),
+                        begin_nonce=book.get('begin_nonce'),expected_offset=self.offset,received_offset=book.get('offset'))
                 with self.lock:
                     self.value=None;self.ready.clear();self.connection_state='reconnecting';self.reconnects+=1
                     try:code=json.loads(getattr(exc,'resp_body',b'{}') or b'{}').get('code')
                     except Exception:code=None
-                    self._record_interruption(exc,code)
+                    if not self.stop_event.is_set():self._record_interruption(exc,code,context)
                     self.error=('Lighter 返回地区限制（20558），请核对平台服务范围与账户资格' if code==20558 else
                                 f'Lighter WebSocket 中断（{type(exc).__name__}），自动重新订阅')
             finally:

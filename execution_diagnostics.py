@@ -407,7 +407,7 @@ def export_report(path):
     report['exchange_fee_reference']=exchange_fee_reference.snapshot()
     report['notes'].append('exchange_fee_reference为当前连接采用的单边百分比费率及来源：verified=账户核验、manual=手填、fallback=自动读取失败后备用估算、estimate=纸面估算；error_code仅为固定分类。盘口证据中的fee_basis与费用拆分记录当次判断依据，非实际扣费。后台核验仅供后续新组，已有组费用保持锁定；不含账户、凭据、原始回执或错误原文。')
     report['notes'].append('connection为本进程最近一次交易所/MT5连接尝试，stage为当前步骤，timings为已结束步骤耗时，elapsed_ms为本机单调总耗时；失败可保留旧连接。exchange_request_budget为 Lighter 本地滚动限流计数与等待时间，不代表平台额度。runtime是数据库最后提交状态，旧暂停原因不代表本次连接错误；不含配置原文、凭据或错误原文，不增加平台查询。')
-    report['notes'].append('market_transport为导出时当前连接的内存行情通道状态、重连次数及固定错误分类；Lighter新采集的interruptions最多保留本次行情连接最近32次异常时间、固定原因及后续首轮有效盘口恢复时间。该历史仅在内存，重启或重新连接整个组合清空；不新增平台请求，不含原始错误、代理地址或凭据，旧日志与已淘汰历史不能追补。runtime.last_pause.cause及pause事件为暂停时记录的异常来源、固定错误分类、类型及可取得的HTTP状态码，复用原有暂停事务；行情恢复不会改写该次原因，缺字段不代表没有错误。')
+    report['notes'].append('market_transport为导出时当前连接的内存行情通道状态、重连次数及固定错误分类；Lighter新采集的interruptions最多保留本次行情连接最近32次异常时间、固定原因及后续首轮有效盘口恢复时间。context仅在异常时记录接收阶段、消息类型与长度、是否为空、固定内容形态、解析错误位置、关闭码与原因长度、连接及上次消息/盘口时间间隔和序列校验数值；字节载荷以字节计、文本以字符计，无原文或前缀，形态不证明故障来源。REMOTE_CLOSE为收到关闭帧，EMPTY_MESSAGE为空数据消息；关闭码不能单独确定平台或代理故障。data_messages/book_messages/app_pings为本次socket连接的数据消息/有效盘口/应用心跳数，不统计库内消费的协议ping，不是连续报价确认次数。该历史仅在内存，重启或重新连接整个组合清空；不新增平台请求，不含原始错误、代理地址或凭据，旧日志与已淘汰历史不能追补。runtime.last_pause.cause及pause事件为暂停时记录的异常来源、固定错误分类、类型及可取得的HTTP状态码，复用原有暂停事务；行情恢复不会改写该次原因，缺字段不代表没有错误。')
     report['storage']=storage_snapshot(path)
     report['notes'].append('storage为导出时数据所在磁盘的可用空间及数据库/WAL/SHM大小，单位字节；按需读取，不增加下单路径的磁盘检查，不含数据目录路径。')
     aliases={g['id']:'G'+str(i+1) for i,g in enumerate(state.get('groups',[])[-200:])}
