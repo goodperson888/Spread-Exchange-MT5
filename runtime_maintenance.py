@@ -234,6 +234,7 @@ class MaintenanceMonitor:
                         for order in orders:
                             for key in ('fee', 'fee_verified', 'swap'):
                                 if key in by_id[order['id']]['result']: order['result'][key] = by_id[order['id']]['result'][key]
+                            if order['result'].get('fee_verified') is True:order['result'].pop('fee_pending_reason',None)
                         group['valuation'] = r.engine.valuation(group, r.quote)
                     r.engine.save(result['event'], result['data'])
                 except Exception:

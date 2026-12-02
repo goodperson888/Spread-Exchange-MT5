@@ -270,7 +270,7 @@ class ExternalCloseTests(unittest.TestCase):
         self.assertIn('稍后重试',self.r.external_close_status['message'])
         self.assertFalse(self.e.state['enabled']);self.assertFalse(self.r.reconciled)
 
-    def test_lighter_partial_program_close_then_manual_flat_uses_real_history(self):
+    def lighter_partial_manual_flat(self,fee_changes=None):
         from lighter_broker import Lighter
         self.c['pair']=dict(type='exchange_mt5',exchange='lighter',short_symbol='XAU')
         self.c['symbol']='XAU';self.c['lighter']=dict(account_index=123)
@@ -289,6 +289,9 @@ class ExternalCloseTests(unittest.TestCase):
                 bid_id=102,size='1.7338',price='4303',timestamp=(self.at-1000)//1000),
             dict(base,trade_id=3,ask_account_id=42,bid_account_id=123,is_maker_ask=True,
                 bid_id=103,size='.2662',price='4304',timestamp=self.at//1000)]
+        if fee_changes:
+            rows=[dict(row,**fee_changes) for row in rows]
+            self.g['costs']['binance_taker_percent']=.05
         session=Mock();session.call.side_effect=lambda value:value;session.pages.return_value=rows
         client.sdk=Mock(return_value=session)
         self.client.trade_history.side_effect=client.trade_history
@@ -306,6 +309,65 @@ class ExternalCloseTests(unittest.TestCase):
         self.assertEqual(self.store.load()['groups'][0]['status'],'closed')
         session.pages.assert_called_once()
         self.broker.submit.assert_not_called();self.client.submit.assert_not_called();self.client.cancel.assert_not_called()
+        return client,rows,recovered
+
+    def test_lighter_partial_program_close_then_manual_flat_uses_real_history(self):
+        self.lighter_partial_manual_flat()
+
+    def test_lighter_missing_fee_fields_do_not_block_proven_flat_positions(self):
+        client,rows,recovered=self.lighter_partial_manual_flat(dict(taker_fee=None,integrator_taker_fee=None))
+        self.assertNotIn('fee',recovered['result']);self.assertFalse(recovered['result']['fee_verified'])
+        self.assertEqual(recovered['result']['fee_pending_reason'],'FEE_FIELDS_MISSING')
+        self.assertFalse(self.g['valuation']['fees_verified']);self.assertTrue(self.g['valuation']['estimated'])
+        self.assertGreater(self.g['valuation']['fees'],0)
+        report=build_report(self.e.state,self.store.events())
+        result=next(o['result'] for o in report['orders'] if o['source']=='external' and o['leg']=='binance')
+        self.assertEqual(result['fee_pending_reason'],'FEE_FIELDS_MISSING');self.assertNotIn('fee',result)
+
+    def test_lighter_unknown_fee_units_do_not_block_proven_flat_positions_or_claim_zero(self):
+        _,_,recovered=self.lighter_partial_manual_flat(dict(taker_fee=5))
+        self.assertNotIn('fee',recovered['result']);self.assertFalse(recovered['result']['fee_verified'])
+        self.assertEqual(recovered['result']['fee_pending_reason'],'FEE_UNITS_UNVERIFIED')
+        self.assertFalse(self.g.get('costs_verified',False));self.assertGreater(self.g['valuation']['fees'],0)
+
+    def test_missing_lighter_fees_do_not_relax_position_quantity_proof(self):
+        self.c['pair']=dict(type='exchange_mt5',exchange='lighter')
+        self.g['key']=pair_key(self.c)
+        for row in self.fills:row.update(commission=None,commission_status='missing',commissionAsset='USDC')
+        self.fills[1]['qty']='1.9'
+        self.monitor.step()
+        self.assertFalse(any(o['leg']=='binance' for o in self.external()))
+        self.assertFalse(self.r.reconciled);self.assertTrue(self.e.state['recovery']);self.assertFalse(self.e.state['enabled'])
+        self.assertIn('Lighter平仓历史与剩余持仓尚未一致',self.r.external_close_status['message'])
+        self.broker.submit.assert_not_called();self.client.submit.assert_not_called()
+
+    def test_invalid_fill_number_identifies_field_without_duplicate_errors(self):
+        self.fills[1]['price']='NaN'
+        self.monitor.step()
+        self.assertEqual(self.r.external_close_status['message'].count('无效币安成交价格'),1)
+        self.assertFalse(self.r.reconciled);self.assertFalse(self.e.state['enabled'])
+
+    def test_lighter_pending_manual_fee_retries_exact_fills_without_changing_flatness(self):
+        client,rows,recovered=self.lighter_partial_manual_flat(dict(taker_fee=None))
+        self.r.binance=self.client;self.r.terminal=self.terminal;self.client.income.return_value=[]
+        self.client.trades.side_effect=lambda symbol,ticket:[r for r in client.normalized_trades(symbol,rows) if r['orderId']==ticket]
+        self.r._verify_closed_costs()
+        self.assertFalse(self.g.get('costs_verified',False));self.assertEqual(self.g['status'],'closed')
+        self.assertTrue(self.r.reconciled);self.assertFalse(self.e.state['recovery'])
+        known=[dict(row,taker_fee=0,integrator_taker_fee=0) for row in rows]
+        normal=client.normalized_trades(self.g['symbol'],known)
+        for change in (dict(id='foreign-fill'),dict(orderId='foreign-order'),dict(qty='.1'),
+                       dict(price='4305'),dict(side='SELL'),dict(symbol='OTHER')):
+            self.client.trades.side_effect=lambda symbol,ticket,change=change:[
+                dict(r,**change) if ticket=='103' else r for r in normal if r['orderId']==ticket]
+            self.g['cost_check_ms']=0;self.r._verify_closed_costs()
+            self.assertFalse(self.g.get('costs_verified',False));self.assertNotIn('fee',recovered['result'])
+        self.client.trades.side_effect=lambda symbol,ticket:[r for r in normal if r['orderId']==ticket]
+        self.g['cost_check_ms']=0;self.r._verify_closed_costs()
+        self.assertTrue(self.g['costs_verified']);self.assertEqual(recovered['result']['fee'],0)
+        self.assertTrue(recovered['result']['fee_verified']);self.assertNotIn('fee_pending_reason',recovered['result'])
+        self.assertEqual(self.g['status'],'closed');self.assertFalse(self.e.state['enabled'])
+        self.broker.submit.assert_not_called();self.client.submit.assert_not_called()
 
     def test_wrong_mt5_account_or_open_order_never_backfills(self):
         self.mt5['account']['account']='different'

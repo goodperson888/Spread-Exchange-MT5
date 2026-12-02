@@ -647,6 +647,8 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
                     self.reconciled = True
                 message = ('平台外部平仓记录已回补；新开仓保持暂停' if completed else
                            '已回补可确认成交；仍有剩余仓位或待确认记录，请持仓对账后处理')
+                if completed and any(o['result'].get('fee_pending_reason') for o in new):
+                    message += '；成交已核对，部分手续费待核验，收益暂按锁定费率估算'
                 if armed: message='平台确认强平，已安排受影响组保护性平仓；新开仓保持暂停'
                 if not new and not any(g.get('external_close') for g in active):
                     message = '尚无可安全回补的完整成交；保留原记录，等待平台历史或人工对账'

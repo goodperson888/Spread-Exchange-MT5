@@ -2,11 +2,38 @@
 import math
 import time
 from trading_config import pair_key
+from opening_costs import number as cost_number
 
 def now_ms(): return int(time.time()*1000)
 
 
 class MaintenanceWork:
+    def _external_exchange_costs(self, order):
+        """Re-read fees only for the already attributed exact external fills."""
+        saved=order['result'];ticket=str(saved.get('ticket') or '')
+        expected=order.get('external_deal_ids')
+        if not ticket or not isinstance(expected,list) or not expected or len(set(expected))!=len(expected):
+            raise ValueError('外部成交费用归属尚未确认')
+        fills=self.binance.trades(order['symbol'],ticket)
+        if not isinstance(fills,list) or len(fills)!=len(expected):
+            raise ValueError('外部成交费用记录尚未完整返回')
+        ids=set();qty=0.;notional=0.
+        for row in fills:
+            if (str(row.get('orderId'))!=ticket or row.get('symbol')!=order['symbol']
+                    or row.get('side')!='BUY' or row.get('positionSide') not in ('BOTH','SHORT')
+                    or row.get('id') is None or not row.get('commissionAsset')):
+                raise ValueError('外部成交费用归属不符')
+            key=str(row['id'])
+            if key in ids: raise ValueError('外部成交费用记录重复')
+            ids.add(key)
+            amount=cost_number(row['qty']);price=cost_number(row['price']);cost_number(row['commission'])
+            if amount<=0 or price<=0:raise ValueError('外部成交费用数值无效')
+            qty+=amount;notional+=amount*price
+        if (ids!={str(key) for key in expected} or abs(qty-cost_number(saved['qty']))>1e-7
+                or abs(notional/qty-cost_number(saved['price']))>1e-7):
+            raise ValueError('外部成交费用与已回补成交不符')
+        return cost_number(self.binance.commissions_usdt(fills))
+
     def _native_order_costs(self, order):
         result=self.terminal.call('query',order=order)
         saved=order['result']
@@ -110,11 +137,13 @@ class MaintenanceWork:
                     if order['leg'] != 'binance' or order['result'].get('qty',0)<=0:
                         continue
                     if order.get('source')=='external':
-                        # Already read and position-validated by the independent
-                        # observer; no additional history on the execution lane.
-                        if not order.get('external_deal_ids') or not math.isfinite(order['result']['fee']):
+                        if not order.get('external_deal_ids'):
                             raise ValueError('外部成交费用记录待核验')
-                        fees[order['id']] = order['result']['fee']
+                        fee=order['result'].get('fee')
+                        # Reuse known actual fees. Missing fees retry on this
+                        # isolated background lane, never during execution.
+                        fees[order['id']]=(fee if isinstance(fee,(int,float)) and not isinstance(fee,bool)
+                            and math.isfinite(fee) else self._external_exchange_costs(order))
                         continue
                     if not order['result'].get('ticket'):
                         raise ValueError('币安成交订单号尚未确认')
@@ -173,6 +202,7 @@ class MaintenanceWork:
                 for order_id, fee in fees.items():
                     by_id[order_id]['result']['fee'] = fee
                     by_id[order_id]['result']['fee_verified'] = True
+                    by_id[order_id]['result'].pop('fee_pending_reason',None)
                     if order_id in swaps: by_id[order_id]['result']['swap']=swaps[order_id]
                 group['mt5_swap_usd'] = mt_swap
                 group['binance_funding_usd'] = funding * group['costs']['usdt_usd']

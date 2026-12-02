@@ -237,6 +237,8 @@ def result_evidence(result):
     if cause: data['close_cause']=cause
     if type(result.get('valid')) is bool: data['valid']=result['valid']
     if type(result.get('fee_verified')) is bool: data['fee_verified']=result['fee_verified']
+    if result.get('fee_pending_reason') in ('FEE_FIELDS_MISSING','FEE_UNITS_UNVERIFIED'):
+        data['fee_pending_reason']=result['fee_pending_reason']
     if result.get('confirmation_source') in ('private_cache','private_push','rest','cancel_terminal'):
         data['confirmation_source']=result['confirmation_source']
     for key in ('ticket','deal','position','position_identifier'):

@@ -173,6 +173,15 @@ class MaintenanceTests(unittest.TestCase):
         self.assertTrue(self.g['costs_verified'])
         self.assertNotEqual(self.g['valuation']['net'], 12345)
 
+    def test_confirmed_fees_clear_pending_reason_on_primary_state_and_disk(self):
+        order=self.e.state['orders'][0]
+        order['result']['fee_pending_reason']='FEE_FIELDS_MISSING'
+        self.assertTrue(self.monitor.step('costs'))
+        self.assertTrue(self.g['costs_verified']);self.assertTrue(order['result']['fee_verified'])
+        self.assertNotIn('fee_pending_reason',order['result'])
+        saved=self.store.load()['orders'][0]['result']
+        self.assertTrue(saved['fee_verified']);self.assertNotIn('fee_pending_reason',saved)
+
     def test_history_failure_preserves_estimates_and_sets_retry_time(self):
         before = copy.deepcopy(self.e.state['orders']); valuation = copy.deepcopy(self.g['valuation'])
         self.history.call.return_value = []

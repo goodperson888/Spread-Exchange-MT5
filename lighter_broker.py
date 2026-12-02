@@ -619,6 +619,7 @@ class Lighter:
             integrator=r.get('integrator_maker_fee' if maker else 'integrator_taker_fee')
             # Never turn absent or unknown fee units into a verified zero.
             known=fee is not None and decimal(fee)==0 and integrator is not None and decimal(integrator)==0
+            fee_status='verified' if known else 'missing' if fee is None or integrator is None else 'unverified'
             # Trade.timestamp is Unix seconds in the official schema. The
             # history window and backfilled orders use milliseconds locally.
             timestamp=decimal(r['timestamp'])
@@ -626,7 +627,7 @@ class Lighter:
             at=int(timestamp*1000 if timestamp<100000000000 else timestamp)
             result.append(dict(id=tid,orderId=str(r['ask_id'] if sell else r['bid_id']),symbol=symbol,
                 qty=float(decimal(r['size'])),price=float(decimal(r['price'])),side='SELL' if sell else 'BUY',
-                buyer=buy,positionSide='BOTH',time=at,commission=0. if known else None,
+                buyer=buy,positionSide='BOTH',time=at,commission=0. if known else None,commission_status=fee_status,
                 commissionAsset='USDC',realizedPnl=float(r.get('ask_account_pnl' if sell else 'bid_account_pnl',0))))
         return result
 

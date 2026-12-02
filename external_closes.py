@@ -16,11 +16,11 @@ import opening_costs
 import close_cause
 
 
-def number(value):
-    if isinstance(value, bool): raise ValueError('无效成交数值')
+def number(value, field='成交数值'):
+    if isinstance(value, bool): raise ValueError('无效'+field)
     try: value = float(value)
-    except (ValueError,TypeError,OverflowError): raise ValueError('无效成交数值') from None
-    if not math.isfinite(value): raise ValueError('无效成交数值')
+    except (ValueError,TypeError,OverflowError): raise ValueError('无效'+field) from None
+    if not math.isfinite(value): raise ValueError('无效'+field)
     return value
 
 
@@ -131,8 +131,11 @@ def external_order(group, leg, rows, qty, price, fee, order_id, at, position=Non
     key = json.dumps([group['key'],leg,order_id,ids],ensure_ascii=False)
     if group.get('_endpoint_identity'):
         key=json.dumps([key,group['_endpoint_identity']],ensure_ascii=False)
-    result = dict(status='done',qty=qty,price=price,ticket=str(order_id),fee=fee,
+    result = dict(status='done',qty=qty,price=price,ticket=str(order_id),
                   platform_time_ms=at,reconcile_time_ms=int(time.time()*1000))
+    if fee is not None: result['fee']=fee
+    else: result.update(fee_verified=False,fee_pending_reason=(
+        'FEE_FIELDS_MISSING' if any(r.get('commission_status')=='missing' for r in rows) else 'FEE_UNITS_UNVERIFIED'))
     if leg=='mt5': result.update(position=position,position_identifier=identifier,swap=swap,close_cause=close_cause.mt5_cause(rows))
     return dict(id='external-'+hashlib.sha256(key.encode()).hexdigest()[:24],group=group['id'],
                 leg=leg,action='close',symbol=group['symbol'] if leg=='binance' else group['mt5_symbol'],
@@ -225,11 +228,16 @@ def binance_backfill(state, config, group, mode, actual, fills, commission):
     own = [o for o in state['orders'] if o['group']==group['id'] and o['leg']=='binance' and o['result'].get('qty',0)>0]
     if len({str(x['id']) for x in fills})!=len(fills): raise ValueError('重复币安成交记录')
     used = set(); signed = 0.
+    lighter=config.get('pair',{}).get('exchange')=='lighter'
     for f in fills:
         if f.get('symbol')!=group['symbol'] or f.get('positionSide')!=('SHORT' if mode=='hedge' else 'BOTH'):
             raise ValueError('币安成交方向或品种不符')
-        qty = number(f['qty']); price = number(f['price'])
-        number(f['commission'])
+        qty = number(f['qty'],'币安成交数量'); price = number(f['price'],'币安成交价格')
+        # A missing/unsupported Lighter fee does not invalidate an otherwise
+        # exact fill. Keep the saved fee estimate until maintenance verifies it.
+        pending_fee=(lighter and f.get('commission') is None
+                     and f.get('commission_status') in ('missing','unverified'))
+        if not pending_fee: number(f.get('commission'),'币安成交手续费')
         if not f.get('commissionAsset'): raise ValueError('币安成交手续费币种缺失')
         if qty<=0 or price<=0 or f.get('side') not in ('BUY','SELL'): raise ValueError('币安成交字段无效')
         signed += qty if f['side']=='SELL' else -qty
@@ -254,9 +262,10 @@ def binance_backfill(state, config, group, mode, actual, fills, commission):
         qty = sum(number(f['qty']) for f in rows)
         at = max(int(number(f['time'])) for f in rows)
         if at<group['opened_ms']-60000: raise ValueError('币安平仓成交时间无效')
+        fee=None if any(f.get('commission') is None for f in rows) else number(commission(rows),'币安成交手续费')
         result.append(external_order(group,'binance',rows,qty,
                                      sum(number(f['qty'])*number(f['price']) for f in rows)/qty,
-                                     number(commission(rows)),oid,at))
+                                     fee,oid,at))
     return result
 
 
@@ -485,7 +494,7 @@ class ExternalCloseMonitor:
             if config.get('pair',{}).get('exchange')=='lighter':
                 errors=[message.replace('币安','Lighter') for message in errors]
             self.history_errors=list(dict.fromkeys(errors))
-            self.runtime._external_publish(self,token,'backfill',proposals,errors,mt5_snapshot=latest,history_probe=history_probe,
+            self.runtime._external_publish(self,token,'backfill',proposals,self.history_errors,mt5_snapshot=latest,history_probe=history_probe,
                 exposure_proof=dict(mode=mode,positions=again,open_orders=pending,checked_monotonic=checked_monotonic))
         except (ValueError,KeyError,TypeError,OverflowError):
             self.runtime._external_publish(self,token,'blocked',[],[])
