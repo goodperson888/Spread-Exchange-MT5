@@ -13,6 +13,7 @@ from mt5_session import normalize_path
 from entry_confirmation import EntryConfirmations
 from channel_evidence import safe_failure
 from liquidity_guard import assess as assess_liquidity, safe_evidence as liquidity_evidence
+from close_quantities import legal_reduction
 
 
 def stamp(): return int(time.time()*1000)
@@ -276,6 +277,14 @@ class Engine:
         side=q[leg]; sell=order_sells(g,leg,action)
         reference=side['bid' if sell else 'ask']
         remaining=self.amounts(g) if action=='close' else None
+        adjustment=None
+        rules=getattr(self,'mt5_close_rules',None)
+        if (action=='close' and leg=='mt5' and g.get('pair',{}).get('type')!='mt5_mt5'
+                and not g.get('imported') and isinstance(rules,dict) and rules.get('symbol')==g['mt5_symbol']):
+            legal=legal_reduction(qty,remaining['mt5'],rules['minimum'],rules['step'])
+            if abs(legal-qty)>1e-8:
+                adjustment=dict(requested=qty,adjusted=legal,minimum=rules['minimum'],step=rules['step'])
+            qty=legal
         residual=(action=='close' and g.get('status')=='closing'
                   and abs(remaining['mt5']-remaining['binance'])>1e-8)
         protective=g.get('status')=='unwinding' or residual
@@ -292,6 +301,7 @@ class Engine:
                fx=q.get('usdt_usd',g['costs']['usdt_usd']),
                created_ms=stamp(),result={'status':'unknown','qty':0,'price':0})
         o['slippage_mode']='protective' if protective else 'normal'
+        if adjustment:o['quantity_adjustment']=adjustment
         o['dispatch_mode']='serial'
         if action=='open' and (leg=='mt5' or g.get('pair',{}).get('type')=='mt5_mt5'):
             o['defer_position_lookup']=True

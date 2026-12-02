@@ -84,7 +84,7 @@ def reason_code(reason):
 PLATFORM_STATUSES = {'NEW','PARTIALLY_FILLED','FILLED','CANCELED','PENDING_CANCEL',
                      'REJECTED','EXPIRED','EXPIRED_IN_MATCH'}
 ERROR_CODES = {'NETWORK','TIMEOUT','INVALID_RESPONSE','DEPTH_INSUFFICIENT','DEPTH_CHECK_FAILED',
-               'DISPATCH_NOT_STARTED','STALE_EXECUTION_QUOTE','MT5_SLIPPAGE_PRECHECK'}
+               'DISPATCH_NOT_STARTED','STALE_EXECUTION_QUOTE','MT5_SLIPPAGE_PRECHECK','MT5_ORDER_PRECHECK'}
 ERROR_KINDS = {'timeout','network','exchange','invalid_response','local_validation','unknown'}
 MT5_STAGES = {'positions_unavailable','identity_unresolved','deals_missing','pending_unavailable',
               'order_pending','order_history_missing','order_identity_mismatch','order_not_terminal',

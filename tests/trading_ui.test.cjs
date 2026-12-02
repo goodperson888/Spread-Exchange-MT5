@@ -4,6 +4,25 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 
+test('Lighter close capacity and pending funding stay explicit beside manual close',async()=>{
+ const group={id:'g-funding',status:'open',mode:'live',qty:1,lots:.01,contract:100,
+   pair:{type:'exchange_mt5',exchange:'lighter'},parameters:{},costs:{},
+   valuation:{net:-.1,binance_funding:0,mt5_swap:0,remaining:{mt5:1,binance:1}},
+   close_liquidity_preview:{state:'insufficient',available:.6,allowed:.48,requested:1,
+     max_usage_percent:80,slippage_usd:.5,ready:false}};
+ const f=pageFixture(false,{'/api/trading/reconcile':()=>({connected:true,pair:group.pair,state:{groups:[group],orders:[]}})});
+ await f.el('trading-reconcile').onclick();
+ let html=f.el('groups').innerHTML;
+ assert.match(html,/资金费 待核对/);assert.match(html,/滑点内可买回 0.6 XAU/);
+ assert.match(html,/覆盖不足/);assert.match(html,/data-close="g-funding"/);
+ assert.doesNotMatch(html,/资金费 \+0.00 USD/);
+ group.funding_status={state:'verified',checked_ms:Date.now()};group.valuation.binance_funding=.51;
+ group.close_liquidity_preview={state:'unavailable'};
+ await f.el('trading-reconcile').onclick();html=f.el('groups').innerHTML;
+ assert.match(html,/资金费 \+0.51 USD/);assert.match(html,/平仓盘口待更新/);
+ assert.doesNotMatch(html,/滑点内可买回 0.6 XAU|资金费 待核对/);
+});
+
 test('disconnected status labels an old pause separately from current connection errors',async()=>{
  const snapshot={connected:false,state:{enabled:false,groups:[],orders:[],alarm:'Lighter 查询额度暂不足'},capabilities:{mode:'live'}};
  const f=pageFixture(false,{'/api/trading/status':()=>snapshot});await f.refresh();

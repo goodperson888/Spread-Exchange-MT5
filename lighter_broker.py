@@ -619,9 +619,14 @@ class Lighter:
             integrator=r.get('integrator_maker_fee' if maker else 'integrator_taker_fee')
             # Never turn absent or unknown fee units into a verified zero.
             known=fee is not None and decimal(fee)==0 and integrator is not None and decimal(integrator)==0
+            # Trade.timestamp is Unix seconds in the official schema. The
+            # history window and backfilled orders use milliseconds locally.
+            timestamp=decimal(r['timestamp'])
+            if timestamp<0:raise ValueError('Lighter 成交时间无效')
+            at=int(timestamp*1000 if timestamp<100000000000 else timestamp)
             result.append(dict(id=tid,orderId=str(r['ask_id'] if sell else r['bid_id']),symbol=symbol,
                 qty=float(decimal(r['size'])),price=float(decimal(r['price'])),side='SELL' if sell else 'BUY',
-                buyer=buy,positionSide='BOTH',time=int(r['timestamp']),commission=0. if known else None,
+                buyer=buy,positionSide='BOTH',time=at,commission=0. if known else None,
                 commissionAsset='USDC',realizedPnl=float(r.get('ask_account_pnl' if sell else 'bid_account_pnl',0))))
         return result
 
@@ -644,13 +649,20 @@ class Lighter:
         return sum(float(r['commission']) for r in fills)
 
     def income(self,symbol,start,end):
-        session=self.sdk();rows=session.call(session.pages('position_funding',dict(market_ids=[self.spec(symbol)['market_id']],
-            start_timestamp=int(start),end_timestamp=int(end),limit=100),'position_fundings'))
+        market=self.spec(symbol)['market_id']
+        # PositionFunding timestamps are Unix seconds; the application uses ms.
+        # Query a covering seconds window and filter exact boundaries locally.
+        session=self.sdk();rows=session.call(session.pages('position_funding',dict(market_ids=[market],side='short',
+            start_timestamp=int(start)//1000,end_timestamp=int(end)//1000+1,limit=100),'position_fundings'))
         result=[]
         for r in rows:
-            if r.get('market_id')!=self.spec(symbol)['market_id']:raise ValueError('Lighter 资金费市场不匹配')
+            if r.get('market_id')!=market:raise ValueError('Lighter 资金费市场不匹配')
+            timestamp=decimal(r['timestamp'])
+            if timestamp<0:raise ValueError('Lighter 资金费时间无效')
+            at=int(timestamp*1000 if timestamp<100000000000 else timestamp)
             # Official field is signed change, not a funding rate estimate.
-            result.append(dict(incomeType='FUNDING_FEE',time=int(r['timestamp']),income=float(decimal(r['change'])),asset='USDC'))
+            amount=float(decimal(r['change']))
+            if start<=at<=end:result.append(dict(incomeType='FUNDING_FEE',time=at,income=amount,asset='USDC'))
         return result
 
     def force_orders(self,symbol,start,end):

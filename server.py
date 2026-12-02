@@ -393,6 +393,10 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
             self.engine.exit_confirmations.clear()
             self.engine.quote_provider = self._execution_quote
             self.engine.close_quote_provider = self._cached_close_quote
+            mt_spec=snapshot['spec']
+            self.engine.mt5_close_rules=dict(symbol=config['mt5']['symbol'],
+                minimum=mt_spec['volume_min']*mt_spec['contract_size_oz'],
+                step=mt_spec['volume_step']*mt_spec['contract_size_oz'])
             self.engine.depth_provider = getattr(new_stream,'depth_snapshot',None)
             self.engine.fee_reference_provider = lambda: self.market_meta.get('exchange_fee_reference', {})
             if exchange_venues.venue(config)=='lighter':
@@ -1367,6 +1371,11 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
             display_config=self.pool.contexts[self.pool.chart_key].config if getattr(self,'pool',None) else self.config
             quote = (self.pump.read()[0] if getattr(self,'pump',None) else None) or self.quote
             quote_wait=self.pump.waiting_snapshot() if isinstance(getattr(self,'pump',None),QuotePump) else None
+            depth_provider=getattr(self.engine,'depth_provider',None)
+            close_book=None
+            if depth_provider and any(g['status']!='closed' and g.get('pair',{}).get('exchange')=='lighter' for g in st['groups']):
+                try:close_book=depth_provider()
+                except Exception:pass
             for group in st['groups']:
                 if group['status'] != 'closed':
                     group['exit_confirmation']=self.engine.exit_confirmations.snapshot(
@@ -1378,6 +1387,12 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
                                 or (self.config and self.config['execution']['mode']=='live' and not self.reconciled))
                     group['valuation_status']='unverified' if unverified else 'estimate'
                     if not unverified:group['valuation'] = self.engine.valuation(group, group_quote)
+                    if group.get('pair',{}).get('exchange')=='lighter':
+                        from liquidity_guard import close_preview
+                        group['close_liquidity_preview']=close_preview(group,group_quote,close_book,
+                            self.engine.amounts(group),now_ms(),valid=bool(self.connected and self.reconciled and
+                                not quote_wait and not st.get('recovery') and group_quote and
+                                group.get('key')==group_quote.get('key') and not self.engine.uncertain(group)))
             return {
                 'connected': self.connected, 'last_error': self.last_error,
                 'connection_attempt': self._connection_status(),

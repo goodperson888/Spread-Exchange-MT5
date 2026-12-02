@@ -22,6 +22,13 @@ def evidence(state, ids):
                 orders=[o for o in state['orders'] if o['group'] in ids])
 
 
+def funding_pending(state, ids):
+    for group in state['groups']:
+        if group['id'] in ids:
+            previous=group.get('funding_status',{})
+            group['funding_status']={**previous,'state':'pending','attempted_ms':int(time.time()*1000)}
+
+
 class MaintenanceMonitor:
     def __init__(self, runtime, client, terminal_factory):
         self.runtime, self.client, self.terminal_factory = runtime, client, terminal_factory
@@ -166,6 +173,7 @@ class MaintenanceMonitor:
                 if kind in ('costs', 'funding') and peers(state)!=capture['peers']: return False
                 if kind!='account' and any(g['status']!='open' or r.engine.uncertain(g) for g in r.engine.active()): return False
             if result.get('error'):
+                if kind=='funding':funding_pending(state,capture['ids'])
                 if kind=='fee':
                     r.market_meta['exchange_fee_reference'] = exchange_fee_reference.register(result['fee'])
                     r.market_meta['binance_fee_warning'] = 'Lighter 自动费率待重试；当前采用备用估算，请按实际账户费率核对'
@@ -194,6 +202,7 @@ class MaintenanceMonitor:
                 if not all(isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
                            for value in values.values()): warning = True
                 if warning:
+                    funding_pending(state,capture['ids'])
                     r.market_meta['carry_warning'] = '实盘资金费更新待重试；暂用上次核对值'
                 else:
                     by_id = {g['id']:g for g in state['groups']}
@@ -201,6 +210,8 @@ class MaintenanceMonitor:
                         group = by_id[gid]
                         group['live_binance_funding_usd'] = value
                         group['live_carry_usd'] = group.get('live_mt5_swap_usd', 0)+value
+                        source=next(g for g in result['state']['groups'] if g['id']==gid)
+                        group['funding_status']=source.get('funding_status',{})
                     r.market_meta.pop('carry_warning', None)
                     r._last_carry_refresh = time.monotonic()
             else:

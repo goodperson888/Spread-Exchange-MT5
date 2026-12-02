@@ -60,6 +60,8 @@ class MaintenanceWork:
                         group['live_binance_funding_usd']+=float(item.get('income',0))*group['qty']/total*self.config['costs']['usdt_usd']
             for group in active:
                 group['live_carry_usd']=group.get('live_mt5_swap_usd',0)+group.get('live_binance_funding_usd',0)
+                group['funding_status']=dict(state='verified',checked_ms=end,attempted_ms=end,
+                    from_ms=start,to_ms=end,records=len(rows))
             self._last_carry_refresh=time.monotonic();self.market_meta.pop('carry_warning',None)
         except Exception as exc:
             self.market_meta['carry_warning']='实盘持仓费更新待重试：'+str(exc)

@@ -322,6 +322,7 @@ class ExternalCloseMonitor:
         self.terminal = None; self.stopped = threading.Event()
         self.wake_event=threading.Event();self.retry_requested=threading.Event()
         self.history_token = None; self.history_retry_at = 0.; self.history_attempts = 0
+        self.history_errors = []
         self.fee_retry_at = {}
         if start: self.start()
 
@@ -387,11 +388,11 @@ class ExternalCloseMonitor:
                 return
             if not self.runtime._external_publish(self,token,'detected',[],[],mt5_snapshot=mt5): return
             if self.history_token!=token:
-                self.history_token=token;self.history_attempts=0;self.history_retry_at=0.
+                self.history_token=token;self.history_attempts=0;self.history_retry_at=0.;self.history_errors=[]
             if self.retry_requested.is_set():
                 self.retry_requested.clear();self.history_retry_at=0.
             if time.monotonic()<self.history_retry_at:
-                self.runtime._external_publish(self,token,'pending',[],['成交历史或归属待确认，后台稍后重试；交易保持暂停'])
+                self.runtime._external_publish(self,token,'pending',[],self.history_errors+['后台稍后重试；交易保持暂停'])
                 return
             start = min(g['opened_ms'] for g in state['groups'] if g['status']!='closed')-60000
             openings = [dict(order_ticket=o['result'].get('ticket'),
@@ -481,6 +482,9 @@ class ExternalCloseMonitor:
                 self.history_attempts+=1
             else:
                 self.history_retry_at=0.;self.history_attempts=0
+            if config.get('pair',{}).get('exchange')=='lighter':
+                errors=[message.replace('币安','Lighter') for message in errors]
+            self.history_errors=list(dict.fromkeys(errors))
             self.runtime._external_publish(self,token,'backfill',proposals,errors,mt5_snapshot=latest,history_probe=history_probe,
                 exposure_proof=dict(mode=mode,positions=again,open_orders=pending,checked_monotonic=checked_monotonic))
         except (ValueError,KeyError,TypeError,OverflowError):

@@ -107,3 +107,19 @@ def assess(book,q,qty,strategy,action,now,*,threshold=None,costs=None,contract=1
         out.update(ready=True,code='LIQUIDITY_READY');return out
     except (KeyError,TypeError,ValueError,OverflowError,ZeroDivisionError):
         out.update(ready=False,code='LIQUIDITY_UNAVAILABLE');return out
+
+
+def close_preview(group, quote, book, remaining, now, *,valid=True):
+    """Display-only calculation on the current local book; never fetch or trade."""
+    qty=remaining['binance']
+    if qty<=1e-8:return dict(state='flat',requested=0)
+    if not valid:return dict(state='unavailable',requested=qty)
+    strategy=dict(group['parameters'])
+    protective=group.get('status')=='unwinding' or abs(remaining['mt5']-qty)>1e-8
+    budget=strategy.get('unwind_slippage_usd',strategy['max_slippage_usd']) if protective else strategy['max_slippage_usd']
+    strategy['max_slippage_usd']=budget
+    result=assess(book,quote,qty,strategy,'close',now,costs=group['costs'])
+    if result['code']=='LIQUIDITY_UNAVAILABLE':return dict(state='unavailable',requested=qty)
+    result.update(state='ready' if result['ready'] else 'insufficient',slippage_usd=budget,
+                  allowed=result['available']*strategy.get('liquidity_max_usage_percent',80)/100)
+    return result

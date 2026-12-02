@@ -246,18 +246,25 @@ class MaintenanceTests(unittest.TestCase):
         self.run_blocked('funding', self.client.income, lambda:opened.update(live_mt5_swap_usd=-.25))
         self.assertAlmostEqual(opened['live_binance_funding_usd'], 1)
         self.assertAlmostEqual(opened['live_carry_usd'], .75)
+        self.assertEqual(opened['funding_status']['state'],'verified')
+        self.assertGreaterEqual(opened['funding_status']['checked_ms'],opened['opened_ms'])
+        value=self.e.valuation(opened,quote(self.c))
+        self.assertAlmostEqual(value['net_before_rebate'],value['gross']-value['fees']-value['estimated_exit_fee']+.75)
 
     def test_invalid_funding_retains_previous_value(self):
         self.e.state['last_open_ms'] = 0
         self.e.start(self.c); self.e.tick(self.c, self.plan, quote(self.c))
         opened = self.e.active()[0]
         opened.update(live_binance_funding_usd=.7, live_carry_usd=.5)
+        opened['funding_status']=dict(state='verified',checked_ms=123)
         self.g['closed_ms'] = opened['opened_ms']-1
         self.client.income.return_value = [dict(incomeType='FUNDING_FEE', time=opened['opened_ms'], income='nan')]
         self.assertTrue(self.monitor.step('funding'))
         self.assertEqual(opened['live_binance_funding_usd'], .7)
         self.assertEqual(opened['live_carry_usd'], .5)
         self.assertIn('carry_warning', self.r.market_meta)
+        self.assertEqual(opened['funding_status']['state'],'pending')
+        self.assertEqual(opened['funding_status']['checked_ms'],123)
 
     def test_invalid_account_swap_cannot_corrupt_live_state(self):
         self.factory.side_effect = [self.account]

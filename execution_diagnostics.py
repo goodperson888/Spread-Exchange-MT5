@@ -171,6 +171,7 @@ def build_report(state, events):
         'close_attempts为各平台实际平仓请求次数，retry_limit为每个平台的请求上限；等待报价或查询原订单不占次数。订单close_attempt和slippage_mode记录该次请求计数及普通/保护滑点。close_protection记录发现单边剩余敞口的本机时间和数量，close_halt保留达到重试上限时的平台及剩余数量；后续外部平仓不会抹去这些证据。旧版整轮计数不能还原为每个平台请求次数。',
         'dispatch_mode=parallel表示双边开仓或已配平程序组平仓的两腿意图在一个事务中持久化，再并发调用适配器；同一组close_batch标识同批平仓请求。serial表示串行开仓或逐笔减仓。dispatch_queue_ms为意图全部落盘至该线程调用的单调耗时，last_dispatch_gap_ms为最近一批两个适配器调用的本机时间间隔，不是同时成交保证。未发出的本地拦截记录submitted=false，不计实际请求耗时；线程创建失败须手动重试，报价在落盘后过期则等待新报价。',
         '原生MT5平仓成功回执缺价格、原订单短暂待处理时最多提供300ms本机核对期，期间平仓组继续阻止开新仓；超时或部分成交仍暂停，不恢复已暂停的程序。cost_verification_stage为已平仓后台费用核验的固定步骤分类；缺失或待核验不能视为实际费用为零。',
+        'funding_status为后台资金费同步状态：verified表示本次完整查询已返回，不代表整个交易组费用已核验；pending保留上次金额和成功时间。from_ms/to_ms为查询时段，records为该次查询返回记录数。valuation.binance_funding/mt5_swap/carry为收益采用的持仓费拆分。quantity_adjustment为MT5平仓按已核验最小手数及步长调整的数量，单位沿用该订单；只减本组已有仓位，复用下单意图事务，不增加执行前平台查询。',
         'receipt为已有平台回执的白名单字段与原字段类型；missing、null、零值和无法解析分别保留。币安values含avgPrice、cumQuote、executedQty及平台时间，price_source说明归一化价格来源；MT5含直接order_send回执，precheck_receipt单列order_check结果，即使同次调用已由历史确认也保留原回执。编号仅保留有无，不导出请求回显、账户、注释和错误原文。',
         'validation_issues为本机校验失败的固定分类；reconcile.first_cancel/last_cancel记录首次及最近一次撤单调用返回与耗时，returned仅代表调用正常返回，不证明撤单成功；撤单后核验原订单，Lighter已通过完整校验的终态可直接复用，confirmation_source=cancel_terminal时query_ms仅为复用处理耗时，未再查询平台。ack_received_ms为MT5原生下单调用返回的本机时间，早于可能的历史补查。所有新增采集复用已有调用和日志提交，不增加查询；平台原始时间不用于推断时区或本机延迟。',
     ])
@@ -237,7 +238,10 @@ def build_report(state, events):
         row['costs']=numbers(g.get('costs',{}),'usdt_usd binance_rebate_percent mt5_rebate_percent mt5_short_rebate_percent mt5_short_commission_per_lot_side mt5_commission_per_lot_side')
         for key in ('mt5_fee_auto','mt5_short_fee_auto'):
             if type(g.get('costs',{}).get(key)) is bool: row['costs'][key]=g['costs'][key]
-        row['valuation']=numbers(g.get('valuation',{}),'pnl_schema_version binance_pnl_usdt mt5_pnl_usd valuation_fx gross fees estimated_exit_fee net_before_rebate estimated_rebate estimated_rebate_binance estimated_rebate_mt5 net')
+        row['valuation']=numbers(g.get('valuation',{}),'pnl_schema_version binance_pnl_usdt mt5_pnl_usd valuation_fx gross fees estimated_exit_fee net_before_rebate estimated_rebate estimated_rebate_binance estimated_rebate_mt5 net binance_funding mt5_swap carry')
+        if isinstance(g.get('funding_status'),dict):
+            row['funding_status']={**numbers(g['funding_status'],'checked_ms attempted_ms from_ms to_ms records'),
+                                  'state':choice(g['funding_status'],'state',('verified','pending'))}
         if isinstance(g.get('exit_decision'),dict):
             decision=g['exit_decision']
             row['exit_decision']=numbers(decision,'signal_spread entry_spread contraction target_contraction target_spread min_net_profit estimated_net estimated_net_before_rebate estimated_gross estimated_exit_fee estimated_rebate valuation_fx basket_estimated_net')
@@ -274,6 +278,8 @@ def build_report(state, events):
                        **numbers(result,'qty price fee fee_verified_ms swap request_ms response_received_ms fill_time_ms reconcile_time_ms platform_time_ms retcode ack_volume ack_price')}
         row['result'].update(result_evidence(result))
         if isinstance(o.get('initial_result'),dict): row['initial_result']=result_evidence(o['initial_result'])
+        if isinstance(o.get('quantity_adjustment'),dict):
+            row['quantity_adjustment']=numbers(o['quantity_adjustment'],'requested adjusted minimum step')
         row['quote_context']={leg:numbers(o.get('quote_context',{}).get(leg,{}),
             'bid ask bid_qty ask_qty time_ms observed_ms source_time_ms') for leg in ('binance','mt5')}
         row['reconcile']=numbers(o.get('reconcile',{}),'attempts started_ms next_ms cancel_attempts')

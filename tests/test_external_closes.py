@@ -262,6 +262,51 @@ class ExternalCloseTests(unittest.TestCase):
         self.assertEqual(sum(c.args[0]=='external_history' for c in self.terminal.call.call_args_list),native_count)
         self.assertIn('稍后重试',self.r.external_close_status['message'])
 
+    def test_history_backoff_keeps_specific_recovery_reason_visible(self):
+        self.deals=[];self.fills=[];self.monitor.step()
+        self.assertIn('MT5 原开仓成交历史尚未完整返回',self.r.external_close_status['message'])
+        self.monitor.step()
+        self.assertIn('MT5 原开仓成交历史尚未完整返回',self.r.external_close_status['message'])
+        self.assertIn('稍后重试',self.r.external_close_status['message'])
+        self.assertFalse(self.e.state['enabled']);self.assertFalse(self.r.reconciled)
+
+    def test_lighter_partial_program_close_then_manual_flat_uses_real_history(self):
+        from lighter_broker import Lighter
+        self.c['pair']=dict(type='exchange_mt5',exchange='lighter',short_symbol='XAU')
+        self.c['symbol']='XAU';self.c['lighter']=dict(account_index=123)
+        self.g.update(key=pair_key(self.c),symbol='XAU',pair=copy.deepcopy(self.c['pair']))
+        self.bo['symbol']='XAU'
+        program=copy.deepcopy(self.bo)
+        program.update(id='partial-program-close',action='close',requested=2)
+        program['result'].update(qty=1.7338,price=4303,ticket='102')
+        self.e.state['orders'].append(program)
+        client=Lighter(dict(account_index=123));client.spec=Mock(return_value=dict(market_id=92))
+        base=dict(market_id=92,ask_account_id=123,bid_account_id=42,is_maker_ask=False,
+            ask_id=101,bid_id=1,size='2',price=str(self.bo['result']['price']),
+            timestamp=(self.g['opened_ms']+1)//1000,taker_fee=0,integrator_taker_fee=0)
+        rows=[dict(base,trade_id=1),
+            dict(base,trade_id=2,ask_account_id=42,bid_account_id=123,is_maker_ask=True,
+                bid_id=102,size='1.7338',price='4303',timestamp=(self.at-1000)//1000),
+            dict(base,trade_id=3,ask_account_id=42,bid_account_id=123,is_maker_ask=True,
+                bid_id=103,size='.2662',price='4304',timestamp=self.at//1000)]
+        session=Mock();session.call.side_effect=lambda value:value;session.pages.return_value=rows
+        client.sdk=Mock(return_value=session)
+        self.client.trade_history.side_effect=client.trade_history
+        self.client.commissions_usdt.side_effect=client.commissions_usdt
+        self.e.state.update(enabled=False,recovery=True);self.r.reconciled=False
+        self.g['status']='attention'
+        self.monitor.step()
+        self.assertEqual(self.g['status'],'closed');self.assertTrue(self.r.reconciled)
+        self.assertEqual(self.e.amounts(self.g),dict(binance=0,mt5=0))
+        self.assertFalse(self.e.state['enabled']);self.assertFalse(self.e.state['recovery'])
+        recovered=next(o for o in self.external() if o['leg']=='binance')
+        self.assertAlmostEqual(recovered['result']['qty'],.2662)
+        self.assertEqual(recovered['result']['price'],4304)
+        self.assertEqual(recovered['result']['platform_time_ms'],self.at//1000*1000)
+        self.assertEqual(self.store.load()['groups'][0]['status'],'closed')
+        session.pages.assert_called_once()
+        self.broker.submit.assert_not_called();self.client.submit.assert_not_called();self.client.cancel.assert_not_called()
+
     def test_wrong_mt5_account_or_open_order_never_backfills(self):
         self.mt5['account']['account']='different'
         self.monitor.step();self.assertEqual(self.external(),[]);self.assertFalse(self.e.state['enabled'])

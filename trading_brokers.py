@@ -1060,7 +1060,9 @@ def worker_main():
                         check=mt.order_check(req)
                         timings['order_check_ms']=round((time.monotonic()-check_started)*1000,3)
                         if not check or check.retcode!=0:
-                            data=dict(status='done',qty=0,price=0,submitted=False,error='MT5 订单预检查未通过')
+                            data=dict(status='done',qty=0,price=0,submitted=False,error='MT5 订单预检查未通过',
+                                error_code='MT5_ORDER_PRECHECK',error_kind='local_validation')
+                            if check is not None:data['retcode']=check.retcode
                         else:
                             send_started=time.monotonic();result=mt.order_send(req)
                             timings['order_send_ms']=round((time.monotonic()-send_started)*1000,3)
