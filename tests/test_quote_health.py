@@ -110,5 +110,22 @@ class QuoteHealthTests(unittest.TestCase):
         self.assertEqual(result['mode'],'paper');self.assertEqual(result['episodes'],[])
         self.assertEqual(result['total_samples'],0);self.assertEqual(result['total_episodes'],0)
 
+    def test_recovery_closes_gap_and_preserves_nested_evidence_without_cross_gap_merging(self):
+        observations=InvalidQuoteObservations();e=self.evidence(self.quote(96000,100000))
+        e['exchange_stream']=dict(state='streaming',since_last_book_ms=4000,book_messages=12)
+        observations.observe('first',e)
+        recovery=dict(checked_ms=self.now+500,a_transport='rest_poll',exchange_stream=dict(book_messages=12))
+        observations.recover('first',recovery)
+        e['exchange_stream']['book_messages']=999;recovery['exchange_stream']['book_messages']=999
+        result=observations.snapshot();first=result['episodes'][0]
+        self.assertEqual(first['first']['exchange_stream']['book_messages'],12)
+        self.assertEqual(first['recovered_ms'],self.now+500)
+        self.assertEqual(first['recovery']['exchange_stream']['book_messages'],12)
+        first['latest']['exchange_stream']['book_messages']=888
+        self.assertEqual(observations.snapshot()['episodes'][0]['latest']['exchange_stream']['book_messages'],12)
+        observations.observe('first',dict(e,checked_ms=self.now+1000))
+        self.assertEqual(observations.snapshot()['total_episodes'],2)
+        self.assertNotIn('recovered_ms',observations.snapshot()['episodes'][1])
+
 
 if __name__=='__main__':unittest.main()

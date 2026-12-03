@@ -1,10 +1,11 @@
 """One in-flight read per source; a slow fallback never owns quote intake."""
 import threading
 import time
+from channel_evidence import failure_evidence, safe_failure
 
 
 class BackgroundRead:
-    def __init__(self, load, wake, name, retry_seconds=1):
+    def __init__(self, load, wake, name, retry_seconds=1, *, source='quote_intake'):
         self.load, self.wake, self.name = load, wake, name
         self.retry_seconds = retry_seconds
         self.lock = threading.Lock()
@@ -17,6 +18,8 @@ class BackgroundRead:
         self.started_counter = None
         self.request_ms = None
         self.requests = self.failures = 0
+        self.source=source
+        self.started_ms=self.completed_ms=None
 
     def read(self, interval):
         """Return a completed observation, scheduling at most one new read."""
@@ -26,6 +29,7 @@ class BackgroundRead:
                     (self.completed is None or time.monotonic()-self.completed >= delay)):
                 self.busy = True
                 self.started_counter = time.monotonic()
+                self.started_ms=int(time.time()*1000)
                 self.requests += 1
                 if self.thread is None:
                     self.thread = threading.Thread(target=self._loop, name=self.name, daemon=True)
@@ -47,6 +51,12 @@ class BackgroundRead:
             if self.busy and self.started_counter is not None:
                 result['elapsed_ms']=round(max(0,now-self.started_counter)*1000)
             if self.request_ms is not None:result['request_ms']=self.request_ms
+            if self.started_ms is not None:result['started_ms']=self.started_ms
+            if self.completed_ms is not None:result['completed_ms']=self.completed_ms
+            if self.error:
+                result['failure']=failure_evidence(self.error,self.source)
+                cause=safe_failure(getattr(self.error,'request_failure',None))
+                if cause:result['cause']=cause
             return result
 
     def _loop(self):
@@ -61,6 +71,7 @@ class BackgroundRead:
                 if self.stopped.is_set(): return
                 self.value, self.error = value, error
                 self.completed = time.monotonic()
+                self.completed_ms=int(time.time()*1000)
                 self.request_ms=round(max(0,self.completed-self.started_counter)*1000)
                 if error:self.failures+=1
                 self.busy = False

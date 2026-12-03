@@ -144,6 +144,23 @@ class LighterStreamDiagnosticsTests(unittest.TestCase):
         evidence=transport_snapshot(stream)['heartbeat']
         self.assertEqual(evidence['client_pings'],6);self.assertEqual(evidence['control_pongs'],6)
         self.assertAlmostEqual(evidence['heartbeat_rtt_ms'],10)
+        with patch('lighter_broker.time.perf_counter',return_value=135.06):activity=transport_snapshot(stream)['activity']
+        self.assertEqual(activity['book_messages'],1);self.assertEqual(activity['data_messages'],1)
+        self.assertEqual(activity['client_pings'],6);self.assertEqual(activity['last_message_type'],'control_pong')
+        self.assertEqual(activity['since_last_book_ms'],135060)
+        self.assertLess(activity['pong_age_ms'],20000)
+        self.assertEqual(stream.value['received_ms'],1000000)  # Heartbeats never renew a quote.
+
+    def test_book_activity_measures_real_recovery_gap_and_does_not_export_private_content(self):
+        stream=LighterBookTicker(92);first=snapshot()
+        with patch('lighter_broker.time.time',return_value=1796303493):stream.handle(first,received_counter=100)
+        update=snapshot();update['type']='update/order_book'
+        update['order_book'].update(offset=2,nonce=11,begin_nonce=10)
+        stream.handle(update,received_counter=103.5)
+        with patch('lighter_broker.time.perf_counter',return_value=104):activity=transport_snapshot(stream)['activity']
+        self.assertEqual(activity['book_messages'],2);self.assertEqual(activity['book_gap_ms'],3500)
+        self.assertEqual(activity['max_book_gap_ms'],3500);self.assertEqual(activity['since_last_book_ms'],500)
+        self.assertGreater(activity['last_book_ms'],1e12)
 
     def test_missing_or_unmatched_pong_reconnects_even_while_book_messages_continue(self):
         for unmatched in (False,True):

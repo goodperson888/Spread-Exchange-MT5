@@ -2,7 +2,7 @@
 import io
 import json
 import unittest
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from unittest.mock import Mock, patch
 
 import _test_runtime
@@ -67,6 +67,22 @@ class LighterPublicTests(unittest.TestCase):
         client=self.broker();client.opener.open.side_effect=rejected(403,['private-message'])
         with self.assertRaises(ApiError) as caught:client.public('/api/v1/orderBooks')
         self.assertIn('合约规格接口读取失败（HTTP 403）',str(caught.exception))
+
+    def test_public_failure_keeps_typed_timeout_dns_tls_and_http_causes_without_raw_errors(self):
+        import socket
+        import ssl
+        from channel_evidence import safe_failure
+        for error,kind,typ in [(URLError(TimeoutError('PRIVATE proxy')), 'TIMEOUT','TimeoutError'),
+            (URLError(socket.gaierror('PRIVATE hostname')), 'NETWORK','gaierror'),
+            (URLError(ssl.SSLCertVerificationError('PRIVATE certificate')), 'NETWORK','SSLCertVerificationError'),
+            (rejected(503,dict(message='PRIVATE')),503,'HTTPError')]:
+            with self.subTest(typ=typ):
+                client=self.broker();client.opener.open.side_effect=error
+                with self.assertRaises(ApiError) as caught:client.public('/api/v1/orderBookOrders')
+                cause=caught.exception.request_failure
+                self.assertEqual(cause['error_code'],kind);self.assertEqual(cause['exception_type'],typ)
+                self.assertEqual(safe_failure(cause),cause)
+                self.assertNotIn('PRIVATE',json.dumps(cause));self.assertNotIn('private.example',json.dumps(cause))
 
     def test_actual_usdc_usd_book_is_used_without_account_or_signer(self):
         client=self.broker();client.opener.open.return_value=response(ticker())

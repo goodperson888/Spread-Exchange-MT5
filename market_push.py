@@ -11,7 +11,7 @@ import time
 from execution_latency import LatencyStats, PROCESS_LATENCY
 from quote_fallback import BackgroundRead
 from channel_evidence import ChannelError
-from quote_health import annotate_invalid, invalid_evidence, PROCESS_QUOTE_HEALTH
+from quote_health import annotate_invalid, invalid_evidence, gap_context, PROCESS_QUOTE_HEALTH
 
 
 def milliseconds():
@@ -207,10 +207,12 @@ class QuotePump:
         self.waiting = None
         self.wait_started_counter = None
         self.wait_signature = None
+        self.health_pending = False
+        self.refresh_trigger = None
         self.sample_wake = threading.Event()
-        self.mt5_fallback = BackgroundRead(lambda:self._read_mt5(discard_older=True),self.changed,'pair-mt5-fallback')
+        self.mt5_fallback = BackgroundRead(lambda:self._read_mt5(discard_older=True),self.changed,'pair-mt5-fallback',source='mt5_fallback')
         self.rest_fallback = BackgroundRead(lambda: observed_quote(self.exchange.quote(self.config['symbol'])),
-                                            self.changed,'pair-rest-fallback')
+                                            self.changed,'pair-rest-fallback',source='exchange_rest')
 
     def start(self):
         self.stream.on_quote = self.changed.set
@@ -255,9 +257,7 @@ class QuotePump:
         health=invalid_evidence(dict(key=key,binance=cached or {},mt5=mt5,
             binance_transport='REST 回退',mt5_transport=self.mt5_transport),key,c['strategy'],now)
         health['stage']='waiting_exchange'
-        health['refresh_error_code']=refresh['error_code']
-        for field in ('in_flight','elapsed_ms','request_ms','retry_ms','requests','failures'):
-            if field in refresh:health['refresh_'+field]=refresh[field]
+        health.update(gap_context(self.stream,refresh,role='rest_cache',trigger=self.refresh_trigger))
         signature=(health['issues'],refresh['in_flight'],refresh['error_code'],refresh.get('requests'))
         if self.waiting and self.wait_signature==signature and now-self.waiting['time_ms']<1000:return
         if self.wait_started_counter is None:self.wait_started_counter=counter
@@ -268,6 +268,7 @@ class QuotePump:
         with self.lock:
             self.waiting=marker;self.wait_signature=signature;self.last_stamp=marker['time_ms']
         PROCESS_QUOTE_HEALTH.observe(key,health)
+        self.health_pending=True
         self.wake_strategy.set()
         self._sample(marker,background)
 
@@ -303,8 +304,10 @@ class QuotePump:
         if mt5 is None:return
         # Read exchange AFTER any blocking terminal read, never pair a fresh MT5 tick with an old cached exchange tick.
         market = self.stream.quote(max_age_ms=age)
+        rest_interval=getattr(self.exchange,'quote_rest_interval',1.)
+        if not isinstance(rest_interval,(int,float)):rest_interval=1.
         if market is None:
-            rest_interval=getattr(self.exchange,'quote_rest_interval',1.)
+            self.refresh_trigger='WS_UNAVAILABLE'
             self.binance_transport = 'REST 回退'
             if background:
                 market,error=self.rest_fallback.read(rest_interval)
@@ -320,7 +323,23 @@ class QuotePump:
             if market is None or not -1000<=checked-int(market.get('observed_ms',market.get('received_ms',market.get('time_ms',0))))<=age:
                 self._wait_exchange(mt5,market,rest_interval,background)
                 return
-        else: self.binance_transport = 'WebSocket 盘口' if getattr(self.exchange,'name','')=='Lighter' else 'WebSocket bookTicker'
+        else:
+            self.binance_transport = 'WebSocket 盘口' if getattr(self.exchange,'name','')=='Lighter' else 'WebSocket bookTicker'
+            market=observed_quote(market)
+            checked=milliseconds();a_at=market['observed_ms'];b_at=mt5['observed_ms']
+            skew=c['strategy']['max_clock_skew_ms']
+            remaining=min(age-(checked-a_at),skew-abs(a_at-b_at))
+            headroom=min(500,age/4,skew/4)
+            # Prepare one throttled background read before the older exchange
+            # leg fails alignment. Never wait here or replace a usable WS book.
+            if background and a_at<b_at and -1000<=checked-b_at<=age and remaining<=headroom:
+                self.refresh_trigger='AGE_HEADROOM' if age-(checked-a_at)<=skew-abs(a_at-b_at) else 'ALIGNMENT_HEADROOM'
+                cached,_error=self.rest_fallback.read(rest_interval)
+                if remaining<0 and cached is not None:
+                    from trading_config import pair_key
+                    from trading_engine import valid_quote
+                    if valid_quote(dict(key=pair_key(c),binance=cached,mt5=mt5),c,now=checked):
+                        market=cached;self.binance_transport='REST 回退'
         fx = c['costs']['usdt_usd']
         observed_at = milliseconds()
         market = observed_quote(market, observed_at)
@@ -339,7 +358,15 @@ class QuotePump:
                  exchange_stream_status=self.stream.status() if hasattr(self.stream,'status') else {})
         checked=milliseconds()
         q['valid'] = valid_quote(q,c,now=checked)
-        annotate_invalid(q,q['key'],c['strategy'],checked)
+        annotate_invalid(q,q['key'],c['strategy'],checked,context=lambda:gap_context(
+            self.stream,self.rest_fallback.status(rest_interval),trigger=self.refresh_trigger))
+        if not q['valid']:self.health_pending=True
+        elif self.health_pending:
+            recovery=dict(checked_ms=checked,a_transport='rest_poll' if self.binance_transport=='REST 回退' else 'ws_push',
+                          a_age_ms=checked-market['observed_ms'],b_age_ms=checked-mt5['observed_ms'])
+            recovery.update(gap_context(self.stream,self.rest_fallback.status(rest_interval),trigger=self.refresh_trigger))
+            PROCESS_QUOTE_HEALTH.recover(q['key'],recovery)
+            self.health_pending=False
         # Keep raw sample IDs unique without rounding the display/strategy to seconds.
         q['time_ms'] = max(q['time_ms'], self.last_stamp + 1)
         self.last_stamp = q['time_ms']; self.last_signature = signature

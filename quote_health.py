@@ -1,8 +1,10 @@
 """Bounded evidence for rejected chart samples; never changes trade eligibility."""
 from collections import OrderedDict,deque
+from copy import deepcopy
 import math
 import threading
 import time
+from channel_evidence import safe_failure, stream_evidence
 
 
 def finite(value):
@@ -56,7 +58,12 @@ class InvalidQuoteObservations:
     def observe(self,key,evidence):
         now=evidence['checked_ms']
         signature=(evidence['issues'],evidence.get('max_quote_age_ms'),evidence.get('max_clock_skew_ms'),
-                   evidence.get('a_transport'),evidence.get('b_transport'),evidence.get('stage'))
+                   evidence.get('a_transport'),evidence.get('b_transport'),evidence.get('stage'),
+                   evidence.get('refresh_failure',{}).get('error_code'),
+                   evidence.get('refresh_failure',{}).get('http_status'),
+                   evidence.get('refresh_cause',{}).get('exception_type'),
+                   evidence.get('exchange_stream',{}).get('state'),
+                   evidence.get('exchange_stream',{}).get('connection_number'))
         with self.lock:
             self.total_samples+=1;row=self.latest.get(key)
             if row is None or row['_signature']!=signature or not 0<=now-row['first_ms']<self.INTERVAL_MS:
@@ -64,27 +71,48 @@ class InvalidQuoteObservations:
                     old=self.rows[0]
                     if self.latest.get(old['_key']) is old:self.latest.pop(old['_key'],None)
                 self.total_episodes+=1
-                row=dict(_key=key,_signature=signature,first_ms=now,first=dict(evidence),samples=0)
+                row=dict(_key=key,_signature=signature,first_ms=now,first=deepcopy(evidence),samples=0)
                 self.rows.append(row);self.latest[key]=row
                 while len(self.latest)>self.LIMIT:self.latest.popitem(last=False)
-            row.update(last_ms=now,latest=dict(evidence),samples=row['samples']+1)
+            row.update(last_ms=now,latest=deepcopy(evidence),samples=row['samples']+1)
+
+    def recover(self,key,evidence):
+        """Close only an observed gap; later gaps must not merge across recovery."""
+        with self.lock:
+            row=self.latest.pop(key,None)
+            if row is not None:
+                row.update(recovered_ms=evidence['checked_ms'],recovery=deepcopy(evidence))
 
     def snapshot(self):
         with self.lock:
             aliases={};rows=[]
             for row in self.rows:
-                rows.append(dict(pair=aliases.setdefault(row['_key'],'P'+str(len(aliases)+1)),
+                data=dict(pair=aliases.setdefault(row['_key'],'P'+str(len(aliases)+1)),
                     first_ms=row['first_ms'],last_ms=row['last_ms'],samples=row['samples'],
-                    first=dict(row['first']),latest=dict(row['latest'])))
-            return dict(schema_version=1,mode=self.mode,started_ms=self.started_ms,episode_limit=self.LIMIT,
+                    first=deepcopy(row['first']),latest=deepcopy(row['latest']))
+                if 'recovered_ms' in row:data.update(recovered_ms=row['recovered_ms'],recovery=deepcopy(row['recovery']))
+                rows.append(data)
+            return dict(schema_version=2,mode=self.mode,started_ms=self.started_ms,episode_limit=self.LIMIT,
                         total_samples=self.total_samples,total_episodes=self.total_episodes,episodes=rows)
 
 
 PROCESS_QUOTE_HEALTH=InvalidQuoteObservations()
 
 
-def annotate_invalid(quote,key,limits,now):
+def gap_context(stream,refresh,*,role='selected_quote',trigger=None):
+    result=dict(exchange_stream=stream_evidence(stream),a_quote_role=role)
+    if trigger in ('AGE_HEADROOM','ALIGNMENT_HEADROOM','WS_UNAVAILABLE'):result['refresh_trigger']=trigger
+    for field in ('in_flight','elapsed_ms','request_ms','retry_ms','requests','failures','started_ms','completed_ms','error_code'):
+        if field in refresh:result['refresh_'+field]=refresh[field]
+    for field in ('failure','cause'):
+        clean=safe_failure(refresh.get(field))
+        if clean:result['refresh_'+field]=clean
+    return result
+
+
+def annotate_invalid(quote,key,limits,now,context=None):
     if quote.get('valid') is not False:return
     evidence=invalid_evidence(quote,key,limits,now)
+    if context is not None:evidence.update(context())
     quote['quote_health']=evidence
     PROCESS_QUOTE_HEALTH.observe(key,evidence)

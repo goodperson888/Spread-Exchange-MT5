@@ -95,10 +95,32 @@
       for(const field of ['checked_ms','a_age_ms','b_age_ms','local_skew_ms','max_quote_age_ms','max_clock_skew_ms'])
         if(Number.isFinite(raw[field]))clean[field]=raw[field];
       if(raw.stage==='waiting_exchange')clean.stage=raw.stage;
+      if(['rest_cache','selected_quote'].includes(raw.a_quote_role))clean.a_quote_role=raw.a_quote_role;
+      if(['AGE_HEADROOM','ALIGNMENT_HEADROOM','WS_UNAVAILABLE'].includes(raw.refresh_trigger))clean.refresh_trigger=raw.refresh_trigger;
       if(['NONE','READ_FAILED'].includes(raw.refresh_error_code))clean.refresh_error_code=raw.refresh_error_code;
       for(const field of ['refresh_elapsed_ms','refresh_request_ms','refresh_retry_ms','wait_elapsed_ms'])
         if(Number.isFinite(raw[field])&&raw[field]>=0)clean[field]=raw[field];
       if(typeof raw.refresh_in_flight==='boolean')clean.refresh_in_flight=raw.refresh_in_flight;
+      const stream=raw.exchange_stream;
+      if(stream&&typeof stream==='object') {
+        const selected={};
+        if(['idle','connecting','subscribed','streaming','reconnecting','unavailable','closed'].includes(stream.state))selected.state=stream.state;
+        if(['direct','proxy'].includes(stream.route))selected.route=stream.route;
+        for(const field of ['reconnects','connection_number','data_messages','book_messages','app_pings',
+          'client_pings','control_pongs','since_last_message_ms','since_last_book_ms','pong_age_ms',
+          'pending_ping_ms','heartbeat_rtt_ms','book_gap_ms','max_book_gap_ms','decode_ms','book_apply_ms'])
+          if(Number.isFinite(stream[field])&&stream[field]>=0)selected[field]=stream[field];
+        if(Object.keys(selected).length)clean.exchange_stream=selected;
+      }
+      for(const field of ['refresh_failure','refresh_cause']) {
+        const failure=raw[field];if(!failure||typeof failure!=='object')continue;
+        const selected={};
+        if(['UNKNOWN','NETWORK','TIMEOUT','INVALID_RESPONSE','LIGHTER_PUBLIC','LIGHTER_RATE_LIMIT','LIGHTER_REGION'].includes(failure.error_code))selected.error_code=failure.error_code;
+        if(Number.isInteger(failure.http_status)&&failure.http_status>=100&&failure.http_status<=599)selected.http_status=failure.http_status;
+        if(['TimeoutError','URLError','HTTPError','ApiError','gaierror','SSLError','SSLCertVerificationError',
+          'ConnectionError','ConnectionResetError','ConnectionRefusedError','OSError','ValueError','JSONDecodeError','OTHER'].includes(failure.exception_type))selected.exception_type=failure.exception_type;
+        if(Object.keys(selected).length)clean[field]=selected;
+      }
       return clean;
     };
     const finishInvalid=end=>{
@@ -171,7 +193,39 @@
     }
     return lines;
   }
-  const api={QuoteBuffer,ChartBuffer,renderPoints,chartSeries,referenceSeries,sameChartMarket,markGroups};
+  // Display-only bounds for the visible time slice. Interpolate only the two
+  // viewport edges of an existing line segment; nulls still break real gaps.
+  function chartAxisScale(series,view,selected={}) {
+    let low=Infinity,high=-Infinity;
+    const edges=[view.start,view.end];
+    const add=value=>{low=Math.min(low,value);high=Math.max(high,value);};
+    for(const item of series) {
+      if(selected[item.name]===false)continue;
+      let previous=null;
+      for(const row of item.data) {
+        const point=Array.isArray(row)?row:row?.value;
+        const time=point?.[0],value=point?.[1];
+        if(!Number.isFinite(time)||!Number.isFinite(value)){previous=null;continue;}
+        if(time>=view.start&&time<=view.end)add(value);
+        if(item.line!==false&&previous&&time>previous[0]) {
+          for(const edge of edges)if(previous[0]<edge&&edge<time)
+            add(previous[1]+(value-previous[1])*(edge-previous[0])/(time-previous[0]));
+        }
+        previous=point;
+      }
+    }
+    if(!Number.isFinite(low)||!Number.isFinite(high))return null;
+    const span=high-low;
+    const padding=Math.max(Number.EPSILON*Math.max(1,Math.abs(low),Math.abs(high))*8,
+      span>0?span*.08:Math.max(.0005,Math.abs(low)*.000001));
+    const rough=Math.max((span+2*padding)/5,1e-12),power=10**Math.floor(Math.log10(rough));
+    const factor=[1,2,2.5,5,10].find(x=>x*power>=rough),interval=factor*power;
+    const precision=Math.max(0,-Math.floor(Math.log10(interval))+(factor===2.5?1:0));
+    const round=value=>Number(value.toFixed(Math.min(14,precision+2)));
+    return {min:round(Math.floor((low-padding)/interval)*interval),
+      max:round(Math.ceil((high+padding)/interval)*interval),interval,precision};
+  }
+  const api={QuoteBuffer,ChartBuffer,renderPoints,chartSeries,referenceSeries,sameChartMarket,markGroups,chartAxisScale};
   if(typeof module!=='undefined')module.exports=api;
   else root.GoldPairQuotes=api;
 })(typeof window!=='undefined'?window:globalThis);

@@ -35,6 +35,12 @@ test('disconnected status labels an old pause separately from current connection
 // Execute the actual button handlers without contacting any trading account.
 function pageFixture(reconcileFails = false, handlers = {}) {
   const elements = new Map(), calls = [], charts=[], streams=[], listeners={}, windowListeners={};
+  const chartHandlers={},surfaceHandlers={},chartActions=[],paintCallbacks=new Map();let chartOption=null,paintId=0;
+  const chartTimes=()=>{
+    const {min,max}=chartOption.xAxis,zoom=chartOption.dataZoom[0];
+    return [min+(max-min)*zoom.start/100,min+(max-min)*zoom.end/100];
+  };
+  const timeToX=time=>{const [start,end]=chartTimes();return (time-start)/(end-start)*1000;};
   const intervals=[];let testNow=Date.now();
   const addListener=(handlers,name,fn)=>{const previous=handlers[name];handlers[name]=previous?event=>{previous(event);fn(event);}:fn;};
   class TestDate extends Date {static now(){return testNow;}}
@@ -84,8 +90,13 @@ function pageFixture(reconcileFails = false, handlers = {}) {
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../trading-app.js'), 'utf8'), {
     document:doc, window:{innerWidth:1280,innerHeight:900,addEventListener(name,fn){addListener(windowListeners,name,fn);},EventSource:FakeStream,GoldPairQuotes:require('../quote-stream.js')},
     loaded:false, saveConfig:async()=>{}, AbortController,
-    Date:TestDate,setTimeout(){}, clearTimeout(){}, setInterval(fn,ms){intervals.push({fn,ms});},
-    echarts:{init:()=>({getOption:()=>({}), resize(){},setOption(option){charts.push(option);}})},
+    Date:TestDate,setTimeout(fn,ms){const id=++paintId;if(ms<=200)paintCallbacks.set(id,fn);return id;},
+    clearTimeout(id){paintCallbacks.delete(id);},setInterval(fn,ms){intervals.push({fn,ms});},
+    echarts:{init:()=>({getOption:()=>chartOption?{...chartOption,xAxis:[chartOption.xAxis],legend:[chartOption.legend]}:{},
+      on(name,fn){chartHandlers[name]=fn;},getZr:()=>({on(name,fn){surfaceHandlers[name]=fn;}}),
+      containPixel:(_,point)=>point[0]>=0&&point[0]<=1000&&point[1]>=0&&point[1]<=320,
+      convertToPixel:(_,time)=>timeToX(time),convertFromPixel:(_,x)=>{const [start,end]=chartTimes();return start+(end-start)*x/1000;},
+      dispatchAction(action){chartActions.push(action);},resize(){},setOption(option){chartOption=option;charts.push(option);if(!handlers.deferChartRender)chartHandlers.rendered?.();}})},
     fetch:async (url, options) => {
       calls.push({url, ...options});
       const action = url.split('/').at(-1);
@@ -106,7 +117,13 @@ function pageFixture(reconcileFails = false, handlers = {}) {
       return {ok:status===200, json:async()=>body};
     }
   });
-  return {el, calls, charts, streams, doc, listeners,windowListeners,
+  return {el, calls, charts, streams, doc, listeners,windowListeners,chartActions,
+    hoverChart(time,y=120){const x=timeToX(time);surfaceHandlers.mousemove?.({offsetX:x,offsetY:y});return x;},
+    moveChart(x,y){surfaceHandlers.mousemove?.({offsetX:x,offsetY:y});},
+    leaveChart(){surfaceHandlers.globalout?.();},renderChart(){chartHandlers.rendered?.();},
+    zoomChart(start,end){for(const zoom of chartOption.dataZoom)Object.assign(zoom,{start,end});chartHandlers.datazoom?.();},
+    selectSeries(name,selected){chartOption.legend.selected={...chartOption.legend.selected,[name]:selected};chartHandlers.legendselectchanged?.();},
+    paint(){const callbacks=[...paintCallbacks.values()];paintCallbacks.clear();for(const fn of callbacks)fn();},
     async refresh(){for(const interval of intervals)if(interval.ms===3000)await interval.fn();await flushUI();},
     now:()=>testNow,ageRisk(ms){testNow+=ms;for(const interval of intervals)if(interval.ms===1000)interval.fn();}};
 }
@@ -539,6 +556,26 @@ test('snapshot refresh wait masks current profit and recovers without SSE or a b
  assert.ok(f.calls.every(c=>c.method==='GET'));
 });
 
+test('gray tooltip distinguishes old REST cache from live socket gap and concrete failure',async()=>{
+ const snapshot=monitoredSnapshot(),now=snapshot.quote.time_ms;snapshot.quote.pair={exchange:'lighter'};
+ const health={issues:['A_STALE','LOCAL_SKEW'],stage:'waiting_exchange',a_quote_role:'rest_cache',a_age_ms:60000,
+  exchange_stream:{state:'streaming',route:'proxy',since_last_book_ms:3200,pong_age_ms:1000},
+  refresh_failure:{error_code:'LIGHTER_PUBLIC',http_status:503},
+  refresh_cause:{error_code:'TIMEOUT',exception_type:'TimeoutError'}};
+ const gap={kind:'quote_wait',key:'a',pair:{exchange:'lighter'},time_ms:now+10,valid:false,
+  refresh:{in_flight:true},quote_health:health};
+ snapshot.quote_wait=gap;
+ const f=pageFixture(false,{'/api/trading/status':()=>snapshot,
+  '/api/trading/chart?minutes=0':()=>({samples:[snapshot.quote,gap,{...snapshot.quote,time_ms:now+20}]})});
+ await f.refresh();f.listeners.visibilitychange();await flushUI();
+ f.streams.at(-1).emit({reset:true,samples:[snapshot.quote,gap,{...snapshot.quote,time_ms:now+20}]});await flushUI();
+ const tooltip=f.charts.at(-1).tooltip.formatter([{axisValue:now+10,seriesName:'入场',value:[now+10,null]}]);
+ assert.match(tooltip,/REST 缓存年龄 60,000 ms（不代表断线时长）/);
+ assert.match(tooltip,/长连接在线（经代理）.*距上次 WS 盘口 3,200 ms.*距上次心跳响应 1,000 ms/);
+ assert.match(tooltip,/上次 REST 失败：HTTP 503/);
+ assert.ok(f.calls.every(c=>c.method==='GET'));
+});
+
 test('return from a hidden page restores a brief stored wait and its REST timing',async()=>{
  const snapshot=monitoredSnapshot(),now=snapshot.quote.time_ms;snapshot.quote.pair={exchange:'lighter'};
  let rows=[snapshot.quote];
@@ -717,6 +754,116 @@ test('exchange pair keeps inherited positive entry threshold visible above negat
  snapshot.strategy_runtime.entry_spread_usd=0;await f.refresh();chart=f.charts.at(-1);
  assert.equal(chart.series.find(s=>s.id==='entry').markLine.data[0].yAxis,0);
  assert.ok(chart.yAxis.max({min:-8.3,max:-7.7})>0);
+ assert.ok(f.calls.every(c=>c.method==='GET'));
+});
+
+test('chart zoom refines the visible price scale and tooltip, then restores full thresholds',async()=>{
+ const now=Date.now(),snapshot=monitoredSnapshot(now);
+ snapshot.strategy_runtime.entry_spread_usd=8.5;
+ const samples=Array.from({length:61},(_,i)=>({...snapshot.quote,time_ms:now-(60-i)*60000,
+  entry:i===10?99:2+i*.00001,exit:i===10?100:2.00002+i*.00001}));
+ const f=pageFixture(false,{'/api/trading/status':()=>snapshot,
+  '/api/trading/chart?minutes=60':()=>({samples})});
+ f.el('chart-window').value='60';await f.refresh();
+ assert.ok(f.charts.at(-1).yAxis.max({min:2,max:100})>100);
+ const calls=f.calls.length;f.zoomChart(90,100);f.paint();
+ let option=f.charts.at(-1),axis=option.yAxis;
+ assert.ok(axis.min({min:2,max:100})>2.0004);
+ assert.ok(axis.max({min:2,max:100})<2.001);
+ assert.ok(axis.interval<=.00005);
+ assert.notEqual(axis.axisLabel.formatter(2.00054,0),axis.axisLabel.formatter(2.00056,1));
+ assert.match(option.tooltip.formatter([{value:[now,2.0006],seriesName:'入场'}]),/2\.0006/);
+ assert.match(f.el('chart-scale-status').textContent,/刻度间隔.*8\.500.*图外上方/);
+ assert.equal(option.series[0].markLine.data[0].yAxis,8.5);
+ assert.equal(f.calls.length,calls);
+ // Ordinary repaint keeps both the viewport and its fine scale.
+ f.el('chart-dynamic-lines').onchange();option=f.charts.at(-1);
+ assert.equal(option.dataZoom[0].start,90);assert.ok(option.yAxis.max({min:2,max:100})<2.001);
+ await f.el('chart-latest').onclick();option=f.charts.at(-1);
+ assert.equal(option.dataZoom[0].start,0);assert.equal(option.dataZoom[0].end,100);
+ assert.ok(option.yAxis.max({min:2,max:100})>100);
+ assert.equal(option.yAxis.interval,undefined);
+ assert.doesNotMatch(f.el('chart-scale-status').textContent,/图外上方/);
+ assert.equal(snapshot.strategy_runtime.entry_spread_usd,8.5);
+ assert.ok(f.calls.every(c=>c.method==='GET'));
+});
+
+test('chart hover retains its inspected time and popup location through live repaints',async()=>{
+ const now=Date.now(),snapshot=monitoredSnapshot(now);
+ const samples=[{...snapshot.quote,time_ms:now-2000},{...snapshot.quote}];
+ const f=pageFixture(false,{'/api/trading/status':()=>snapshot,
+  '/api/trading/chart?minutes=60':()=>({samples})});
+ f.el('chart-window').value='60';await f.refresh();
+ const at=now-2000,calls=f.calls.length,originalX=f.hoverChart(at);
+ assert.equal(f.calls.length,calls);
+ f.ageRisk(4000);snapshot.quote={...snapshot.quote,time_ms:f.now(),entry:4,exit:4.1};
+ samples.push(snapshot.quote);await f.refresh();f.paint();
+ const show=f.chartActions.filter(a=>a.type==='showTip').at(-1);
+ assert.ok(show);assert.ok(show.x<originalX);
+ assert.ok(Math.abs((show.x/1000*3600000+f.charts.at(-1).xAxis.min)-at)<1);
+ assert.deepEqual(Array.from(show.position),[originalX+12,132]);
+ f.hoverChart(f.now(),140);f.el('chart-dynamic-lines').onchange();
+ assert.ok(f.chartActions.filter(a=>a.type==='showTip').at(-1).x>show.x);
+ assert.equal(f.chartActions.filter(a=>a.type==='showTip').at(-1).y,140);
+ f.leaveChart();const count=f.chartActions.filter(a=>a.type==='showTip').length;
+ f.el('chart-dynamic-lines').onchange();
+ assert.equal(f.chartActions.filter(a=>a.type==='showTip').length,count);
+ assert.ok(f.chartActions.some(a=>a.type==='hideTip'));
+ assert.ok(f.calls.every(c=>c.method==='GET'));
+});
+
+test('a pending chart repaint cannot reopen a tooltip after exit, zoom or context changes',async()=>{
+ const now=Date.now(),snapshot=monitoredSnapshot(now);
+ const f=pageFixture(false,{deferChartRender:true,'/api/trading/status':()=>snapshot,
+  '/api/trading/chart?minutes=60':()=>({samples:[snapshot.quote]})});
+ f.el('chart-window').value='60';await f.refresh();
+ for(const leave of [()=>f.leaveChart(),()=>f.moveChart(20,-10),()=>f.zoomChart(90,100),
+  ()=>f.windowListeners.resize(),()=>f.windowListeners['gold-workspace-changed']()]){
+  f.hoverChart(now);f.el('chart-dynamic-lines').onchange();leave();f.renderChart();
+  assert.equal(f.chartActions.filter(a=>a.type==='showTip').length,0);
+ }
+ f.hoverChart(now);f.el('chart-dynamic-lines').onchange();snapshot.quote.key='other-market';
+ await f.refresh();f.renderChart();
+ assert.equal(f.chartActions.filter(a=>a.type==='showTip').length,0);
+ f.hoverChart(now);f.el('chart-dynamic-lines').onchange();f.doc.hidden=true;f.listeners.visibilitychange();f.renderChart();
+ assert.equal(f.chartActions.filter(a=>a.type==='showTip').length,0);
+ assert.ok(f.calls.every(c=>c.method==='GET'));
+});
+
+test('legend visibility immediately rescales a zoom without resurrecting hidden lines',async()=>{
+ const now=Date.now(),snapshot=monitoredSnapshot(now);
+ const samples=[now-2000,now-1000,now].map((time_ms,i)=>({...snapshot.quote,time_ms,entry:-.00002+i*.00002,exit:10+i}));
+ const f=pageFixture(false,{'/api/trading/status':()=>snapshot,
+  '/api/trading/chart?minutes=60':()=>({samples})});
+ f.el('chart-window').value='60';await f.refresh();f.zoomChart(99,100);f.paint();
+ let option=f.charts.at(-1);assert.ok(option.yAxis.max({})>10);
+ const name=option.series.find(s=>s.id==='exit').name,calls=f.calls.length;
+ f.selectSeries(name,false);f.paint();option=f.charts.at(-1);
+ assert.ok(option.yAxis.max({})<.0001);assert.ok(option.yAxis.min({})>-.0001);
+ assert.equal(option.legend.selected[name],false);
+ assert.notEqual(option.yAxis.axisLabel.formatter(-.00002),option.yAxis.axisLabel.formatter(.00002));
+ assert.doesNotMatch(option.yAxis.axisLabel.formatter(-0),/^-/);
+ assert.doesNotMatch(option.yAxis.axisLabel.formatter(-1e-12),/^-/);
+ f.el('chart-dynamic-lines').onchange();assert.equal(f.charts.at(-1).legend.selected[name],false);
+ assert.equal(f.calls.length,calls);
+});
+
+test('zoomed native band uses its absolute edges and leaves invalid slices empty',async()=>{
+ const snapshot=nativeChartSnapshot(),now=snapshot.quote.time_ms;
+ const samples=[now-2000,now-1000,now].map((time_ms,i)=>({...snapshot.quote,time_ms,
+  entry:-7.90005+i*.00001,exit:-7.89995+i*.00001}));
+ const f=pageFixture(false,{'/api/trading/status':()=>snapshot,
+  '/api/trading/chart?minutes=60':()=>({samples})});
+ f.el('chart-window').value='60';await f.refresh();f.zoomChart(99,100);f.paint();
+ let option=f.charts.at(-1);
+ assert.ok(option.yAxis.min({})< -7.90005);assert.ok(option.yAxis.max({})> -7.89993);
+ assert.ok(option.yAxis.min({})> -7.901&&option.yAxis.max({})< -7.899);
+ assert.match(option.tooltip.formatter([{seriesId:'midpoint',value:[now,-7.89998]}]),/-7\.90003/);
+ // No nearby point or interpolation may fill a viewport with no samples.
+ f.zoomChart(10,20);f.paint();option=f.charts.at(-1);
+ assert.equal(option.yAxis.min({}),0);assert.equal(option.yAxis.max({}),1);
+ assert.match(f.el('chart-scale-status').textContent,/暂无可见曲线数据/);
+ assert.deepEqual(Array.from(option.series.find(s=>s.id==='band-base').data,p=>p[1]),samples.map(s=>s.entry));
  assert.ok(f.calls.every(c=>c.method==='GET'));
 });
 

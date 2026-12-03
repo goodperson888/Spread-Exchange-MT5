@@ -57,6 +57,46 @@ class DiagnosticsTests(unittest.TestCase):
                 self.assertNotIn('PRIVATE',json.dumps(report,allow_nan=False))
             finally:store.close()
 
+    def test_gap_exports_socket_activity_real_failure_and_recovery_without_cached_age_confusion(self):
+        from unittest.mock import Mock,patch
+        from market_push import QuotePump
+        from quote_health import PROCESS_QUOTE_HEALTH
+        from test_trading_engine import config
+        from trading_brokers import ApiError
+        PROCESS_QUOTE_HEALTH.reset('live');self.addCleanup(PROCESS_QUOTE_HEALTH.reset,'unknown')
+        c=config();c['mt5']['adapter']='native';at=1796303493661
+        stream=Mock();stream.status.return_value=dict(state='streaming',route='proxy',reconnects=0,error='PRIVATE')
+        stream.activity_snapshot.return_value=dict(book_messages=20,data_messages=21,
+            since_last_book_ms=3200,pong_age_ms=1000,decode_ms=.05,book_apply_ms=.1,token='PRIVATE')
+        bridge=Mock();bridge.quote.return_value=dict(bid=100,ask=101,time_ms=at,observed_ms=at)
+        pump=QuotePump(c,Mock(),stream,Mock(),bridge,None,Mock(),threading.Event())
+        self.addCleanup(pump.close)
+        error=ApiError('LIGHTER_PUBLIC','PRIVATE query',http_status=503)
+        error.request_failure=dict(source='exchange_rest',error_code='TIMEOUT',error_kind='timeout',exception_type='TimeoutError')
+        pump.rest_fallback.error=error;pump.rest_fallback.busy=True
+        pump.rest_fallback.requests=2;pump.rest_fallback.failures=1;pump.rest_fallback.request_ms=5100
+        with patch('market_push.milliseconds',return_value=at):
+            pump._wait_exchange(bridge.quote.return_value,dict(bid=98,ask=99,observed_ms=at-60000),5,True)
+        stream.quote.return_value=dict(bid=104,ask=105,time_ms=at+100,received_ms=at+100)
+        bridge.quote.return_value.update(time_ms=at+100,observed_ms=at+100)
+        stream.activity_snapshot.return_value.update(since_last_book_ms=0,book_messages=21)
+        with patch('market_push.milliseconds',return_value=at+100):pump.collect(background=True)
+        with tempfile.TemporaryDirectory() as directory:
+            store=Store(Path(directory)/'state.db')
+            try:
+                store.commit(dict(groups=[],orders=[]),'boot',{})
+                report=export_report(store.path);row=report['quote_health']['episodes'][0]
+                evidence=row['latest']
+                self.assertEqual(evidence['a_quote_role'],'rest_cache');self.assertEqual(evidence['a_age_ms'],60000)
+                self.assertEqual(evidence['exchange_stream']['since_last_book_ms'],3200)
+                self.assertEqual(evidence['exchange_stream']['pong_age_ms'],1000)
+                self.assertEqual(evidence['refresh_failure']['http_status'],503)
+                self.assertEqual(evidence['refresh_cause']['exception_type'],'TimeoutError')
+                self.assertEqual(row['recovered_ms'],at+100);self.assertEqual(row['recovery']['a_transport'],'ws_push')
+                self.assertNotIn('PRIVATE',json.dumps(report,allow_nan=False))
+                pump.exchange.quote.assert_not_called()
+            finally:store.close()
+
     def test_private_order_transport_and_stage_metrics_are_allowlisted(self):
         from types import SimpleNamespace
         from execution_diagnostics import register_order_transport,order_transport_snapshot

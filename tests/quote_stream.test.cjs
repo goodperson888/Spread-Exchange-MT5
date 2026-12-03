@@ -1,7 +1,31 @@
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
-const {QuoteBuffer,ChartBuffer,renderPoints,chartSeries,referenceSeries,sameChartMarket,markGroups}=require('../quote-stream.js');
+const {QuoteBuffer,ChartBuffer,renderPoints,chartSeries,referenceSeries,sameChartMarket,markGroups,chartAxisScale}=require('../quote-stream.js');
 const q=(t,entry=1,key='a')=>({time_ms:t,entry,exit:entry+.2,key});
+test('zoom axis follows visible line segments without reaching across missing quotes',()=>{
+ const rows=[[0,-100],[100,-.00004],[200,.00004],[300,100]],before=JSON.stringify(rows);
+ const scale=chartAxisScale([{name:'spread',data:rows}],{start:125,end:175});
+ assert.ok(scale.min<-.00002&&scale.min>-.0001);
+ assert.ok(scale.max>.00002&&scale.max<.0001);
+ assert.ok(scale.interval<=.00002);assert.ok(scale.precision>=5);
+ assert.equal(JSON.stringify(rows),before);
+ const broken=[{name:'spread',data:[[0,2],[100,null],[200,3]]}];
+ assert.equal(chartAxisScale(broken,{start:110,end:190}),null);
+ assert.equal(chartAxisScale([{name:'trade',line:false,data:[[0,2],[200,3]]}],{start:50,end:150}),null);
+});
+test('zoom axis excludes hidden lines and stays finite for constant and empty slices',()=>{
+ const series=[{name:'spread',data:[[0,-7.90001],[100,-7.89999]]},
+  {name:'reference',data:[[0,100],[100,200]]}];
+ const scale=chartAxisScale(series,{start:0,end:100},{reference:false});
+ assert.ok(scale.min< -7.90001);assert.ok(scale.max> -7.89999&&scale.max< -7.89);
+ for(const value of [-100,0,100]){
+  const flat=chartAxisScale([{name:'flat',data:[[1,value]]}],{start:0,end:2});
+  assert.ok(Number.isFinite(flat.min)&&Number.isFinite(flat.max)&&flat.min<value&&flat.max>value);
+  assert.ok(flat.interval>0);
+ }
+ assert.equal(chartAxisScale(series,{start:101,end:102},{reference:false}),null);
+ assert.equal(chartAxisScale(series,{start:0,end:100},{spread:false,reference:false}),null);
+});
 test('reference lines preserve gaps, yield to local quotes and never change executable samples',()=>{
  const reference={interval_ms:60000,samples:[{time_ms:60000,spread:10},{time_ms:120000,spread:11},{time_ms:240000,spread:12}]};
  const local=[q(120100,2)],before=JSON.stringify(local);
@@ -122,6 +146,22 @@ test('a short wait coalesced with recovery is restored once from history',()=>{
   const b=new QuoteBuffer();b.merge([q(0),{...q(1100),gap_before:{...gap,...change}}],0,'a');
   assert.deepEqual(b.rows.map(x=>x.time_ms),[0,1100]);
  }
+});
+
+test('gray gaps retain allowlisted socket and HTTP cause evidence without raw responses',()=>{
+ const marker={key:'a',kind:'quote_wait',time_ms:1000,valid:false,quote_health:{
+  issues:['A_STALE'],stage:'waiting_exchange',a_quote_role:'rest_cache',a_age_ms:60000,
+  refresh_trigger:'ALIGNMENT_HEADROOM',exchange_stream:{state:'streaming',route:'proxy',
+   since_last_book_ms:3200,pong_age_ms:1000,book_messages:20,token:'PRIVATE'},
+  refresh_failure:{error_code:'LIGHTER_PUBLIC',http_status:503,exception_type:'ApiError',raw:'PRIVATE'},
+  refresh_cause:{error_code:'TIMEOUT',exception_type:'TimeoutError',url:'PRIVATE'}}};
+ const health=chartSeries([q(0),marker,q(2000)],86400000).gaps[0].quote_health;
+ assert.equal(health.a_quote_role,'rest_cache');assert.equal(health.exchange_stream.since_last_book_ms,3200);
+ assert.equal(health.exchange_stream.pong_age_ms,1000);assert.equal(health.refresh_failure.http_status,503);
+ assert.equal(health.refresh_cause.exception_type,'TimeoutError');assert.doesNotMatch(JSON.stringify(health),/PRIVATE/);
+ marker.quote_health.refresh_cause={http_status:900,exception_type:'PRIVATE',error_code:'PRIVATE'};
+ const filtered=chartSeries([q(0),marker,q(2000)],86400000).gaps[0].quote_health;
+ assert.equal(filtered.refresh_cause,undefined);
 });
 
 test('invalid leading middle and trailing quotes cannot appear as executable lines',()=>{

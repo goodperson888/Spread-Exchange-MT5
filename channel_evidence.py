@@ -14,7 +14,7 @@ TYPES={'TimeoutError','ConnectionError','ConnectionResetError','ConnectionRefuse
        'KeyError','JSONDecodeError','OperationalError','RuntimeError',
        'WebSocketTimeoutException','WebSocketConnectionClosedException',
        'WebSocketBadStatusException','WebSocketException','WebSocketProtocolException',
-       'WebSocketPayloadException','UnicodeDecodeError','SSLError','SSLCertVerificationError','OTHER'}
+       'WebSocketPayloadException','UnicodeDecodeError','SSLError','SSLCertVerificationError','gaierror','OTHER'}
 
 STREAM_ENUMS={
     'phase':{'connect','subscribe','receive','decode','validate_message','heartbeat','book'},
@@ -23,6 +23,7 @@ STREAM_ENUMS={
     'message_type':{'ping','pong','subscribed/order_book','update/order_book','error','other','missing'},
     'json_type':{'object','array','string','number','boolean','null','other'},
     'close_reason_category':{'timeout','shutdown','other'},
+    'last_message_type':{'book_snapshot','book_update','application_ping','control_ping','control_pong','other'},
 }
 STREAM_COUNTS=('payload_length','close_reason_length','json_error_position','json_error_line',
     'json_error_column','decode_error_start','decode_error_end','connection_number',
@@ -30,7 +31,9 @@ STREAM_COUNTS=('payload_length','close_reason_length','json_error_position','jso
     'expected_offset','received_offset')
 STREAM_TIMINGS=('connect_ms','subscribe_ms','connection_elapsed_ms','since_last_message_ms',
     'since_last_book_ms','message_gap_ms','retry_delay_ms','ping_interval_ms','ping_timeout_ms',
-    'last_ping_ms','last_pong_ms','pending_ping_ms','heartbeat_rtt_ms')
+    'last_ping_ms','last_pong_ms','pending_ping_ms','heartbeat_rtt_ms',
+    'connected_ms','last_message_ms','last_book_ms','book_gap_ms','max_book_gap_ms',
+    'max_message_gap_ms','decode_ms','book_apply_ms','pong_age_ms')
 
 
 def safe_stream_context(row):
@@ -44,7 +47,8 @@ def safe_stream_context(row):
         if type(value) is int and 0<=value<2**64:result[key]=value
     for key in STREAM_TIMINGS:
         value=row.get(key)
-        if type(value) in (int,float) and 0<=value<=1e12 and math.isfinite(value):result[key]=value
+        ceiling=2**53-1 if key in ('connected_ms','last_message_ms','last_book_ms','last_ping_ms','last_pong_ms') else 1e12
+        if type(value) in (int,float) and 0<=value<=ceiling and math.isfinite(value):result[key]=value
     if type(row.get('opcode')) is int and row['opcode'] in (0,1,2,8,9,10):result['opcode']=row['opcode']
     if type(row.get('close_code')) is int and 0<=row['close_code']<65536:result['close_code']=row['close_code']
     for key in ('payload_empty','socket_connected'):
@@ -111,6 +115,35 @@ def failure_evidence(error,source='runtime'):
     row.setdefault('error_code','UNKNOWN');row.setdefault('error_kind','unknown')
     row.setdefault('exception_type','OTHER')
     return row
+
+
+def request_cause(error,source='exchange_rest'):
+    """Keep the typed urllib cause, never a URL, response body or error text."""
+    reason=getattr(error,'reason',None)
+    if isinstance(reason,BaseException):error=reason
+    result=failure_evidence(error,source)
+    if isinstance(error,(ValueError,TypeError)):
+        result.update(error_code='INVALID_RESPONSE',error_kind='invalid_response')
+    if isinstance(error,OSError) and result['error_code']=='UNKNOWN':
+        result.update(error_code='NETWORK',error_kind='network')
+    # DNS and TLS subclasses need their own fixed types rather than OTHER.
+    name=type(error).__name__
+    if name in ('gaierror','SSLError','SSLCertVerificationError'):
+        result.update(exception_type=name,error_code='NETWORK',error_kind='network')
+    return result
+
+
+def stream_evidence(stream):
+    """Allowlisted socket activity at the actual gap, without platform reads."""
+    sample=stream.status() if callable(getattr(stream,'status',None)) else {}
+    if not isinstance(sample,dict):sample={}
+    activity=getattr(stream,'activity_snapshot',None)
+    result=safe_stream_context(activity()) if callable(activity) else {}
+    for key,allowed in (('state',{'idle','connecting','subscribed','streaming','reconnecting','unavailable','closed'}),
+                        ('route',{'proxy','direct'})):
+        if isinstance(sample.get(key),str) and sample[key] in allowed:result[key]=sample[key]
+    if type(sample.get('reconnects')) is int and sample['reconnects']>=0:result['reconnects']=sample['reconnects']
+    return result
 
 
 class ChannelError(ValueError):

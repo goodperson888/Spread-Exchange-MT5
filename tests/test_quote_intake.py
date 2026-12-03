@@ -85,6 +85,62 @@ class IntakeTests(unittest.TestCase):
         mock.side_effect=delayed;self.addCleanup(release.set)
         return entered,release
 
+    def test_alignment_prefetch_is_early_single_flight_and_never_replaces_usable_ws(self):
+        pump,bridge,stream,terminal,wake,events,history=self.exchange_pump()
+        pump.config['strategy'].update(max_quote_age_ms=3000,max_clock_skew_ms=2000)
+        pump.exchange.quote_rest_interval=5;at=milliseconds()
+        bridge.quote.return_value=dict(bid=4300,ask=4300.2,time_ms=at,observed_ms=at)
+        stream.quote.return_value=dict(bid=4306,ask=4306.2,time_ms=at-1600,received_ms=at-1600)
+        entered,release=self.block(pump.exchange.quote,dict(bid=4307,ask=4307.2,time_ms=at,received_ms=at))
+        with patch('market_push.milliseconds',return_value=at):
+            pump.collect(background=True);self.assertTrue(entered.wait(1))
+            self.assertTrue(pump.read()[0]['valid']);self.assertEqual(pump.read()[0]['binance']['bid'],4306)
+            for _ in range(10):pump.collect(background=True)
+        pump.exchange.quote.assert_called_once();self.assertFalse(release.is_set())
+        release.set();self.assertTrue(eventually(lambda:not pump.rest_fallback.busy))
+        with patch('market_push.milliseconds',return_value=at):pump.collect(background=True)
+        self.assertEqual(pump.read()[0]['binance']['bid'],4306)
+        self.assertEqual(pump.refresh_trigger,'ALIGNMENT_HEADROOM')
+        # WS is still younger than the age limit, but has failed alignment.
+        bridge.quote.return_value.update(time_ms=at+700,observed_ms=at+700)
+        with patch('market_push.milliseconds',return_value=at+700):pump.collect(background=True)
+        self.assertTrue(pump.read()[0]['valid']);self.assertEqual(pump.read()[0]['binance']['bid'],4307)
+        self.assertEqual(pump.read()[0]['binance_transport'],'REST 回退')
+        pump.exchange.quote.assert_called_once();terminal.call.assert_not_called();history.assert_not_called()
+        # A new WS update takes precedence over the already completed REST.
+        stream.quote.return_value=dict(bid=4308,ask=4308.2,time_ms=at+700,received_ms=at+700)
+        with patch('market_push.milliseconds',return_value=at+700):pump.collect(background=True)
+        self.assertEqual(pump.read()[0]['binance']['bid'],4308)
+
+    def test_prefetch_failure_does_not_invalidate_ws_and_old_cache_is_not_used(self):
+        from trading_brokers import ApiError
+        pump,bridge,stream,terminal,wake,events,history=self.exchange_pump()
+        pump.config['strategy'].update(max_quote_age_ms=3000,max_clock_skew_ms=2000)
+        pump.exchange.quote_rest_interval=5;at=milliseconds()
+        bridge.quote.return_value=dict(bid=4300,ask=4300.2,time_ms=at,observed_ms=at)
+        stream.quote.return_value=dict(bid=4306,ask=4306.2,time_ms=at-1600,received_ms=at-1600)
+        pump.exchange.quote.side_effect=ApiError('LIGHTER_RATE_LIMIT','PRIVATE')
+        with patch('market_push.milliseconds',return_value=at):pump.collect(background=True)
+        self.assertTrue(eventually(lambda:not pump.rest_fallback.busy))
+        with patch('market_push.milliseconds',return_value=at):pump.collect(background=True)
+        self.assertTrue(pump.read()[0]['valid']);self.assertEqual(pump.read()[2],'')
+        pump.rest_fallback.value=dict(bid=4200,ask=4201,time_ms=at-60000,observed_ms=at-60000)
+        bridge.quote.return_value.update(time_ms=at+700,observed_ms=at+700)
+        with patch('market_push.milliseconds',return_value=at+700):pump.collect(background=True)
+        q=pump.read()[0];self.assertFalse(q['valid']);self.assertEqual(q['binance']['bid'],4306)
+        self.assertEqual(q['quote_health']['refresh_failure']['error_code'],'LIGHTER_RATE_LIMIT')
+        self.assertEqual(q['quote_health']['refresh_requests'],1);pump.exchange.quote.assert_called_once()
+
+    def test_mt5_alignment_failure_and_fresh_ws_never_trigger_exchange_prefetch(self):
+        pump,bridge,stream,terminal,wake,events,history=self.exchange_pump()
+        at=milliseconds();pump.exchange.quote_rest_interval=5
+        bridge.quote.return_value=dict(bid=4300,ask=4300.2,time_ms=at,observed_ms=at)
+        stream.quote.return_value=dict(bid=4306,ask=4306.2,time_ms=at,received_ms=at)
+        with patch('market_push.milliseconds',return_value=at):pump.collect(background=True)
+        stream.quote.return_value.update(time_ms=at+2500,received_ms=at+2500)
+        with patch('market_push.milliseconds',return_value=at+2500):pump.collect(background=True)
+        self.assertFalse(pump.read()[0]['valid']);pump.exchange.quote.assert_not_called()
+
     def test_old_rest_cache_is_a_gap_not_a_strategy_quote_and_push_recovers_without_waiting(self):
         pump,bridge,stream,terminal,wake,events,history=self.exchange_pump()
         pump.exchange.quote_rest_interval=5
