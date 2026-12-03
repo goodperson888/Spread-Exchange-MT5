@@ -121,7 +121,7 @@ class PublicReceiveTimingTests(unittest.TestCase):
         with patch('lighter_broker.websocket',Mock(create_connection=Mock(return_value=socket))), \
              patch('lighter_broker.json.loads',side_effect=decode), \
              patch('lighter_broker.time.perf_counter',side_effect=lambda:clock[0]):stream._run()
-        socket.recv_data.assert_called_once_with();socket.recv.assert_not_called();socket.close.assert_called_once()
+        socket.recv_data.assert_called_once_with(control_frame=True);socket.recv.assert_not_called();socket.close.assert_called_once()
         self.assertEqual(stream.value['_push_received_perf_counter'],10)
         self.assertEqual(stream.value['time_ms'],1000)
         self.assertEqual(stream.value['source_sequence'],'1:10')

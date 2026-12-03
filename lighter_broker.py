@@ -685,6 +685,10 @@ class LighterBookTicker(BinanceBookTicker):
         self.levels={'bids':{},'asks':{}};self.offset=None;self.nonce=None
         self.interruptions=deque(maxlen=32)
         self._interrupted=False
+        self.heartbeat={}
+
+    def heartbeat_snapshot(self):
+        with self.lock:return dict(self.heartbeat)
 
     def handle(self,message,*,received_counter=None):
         received_counter=time.perf_counter() if received_counter is None else received_counter
@@ -756,6 +760,8 @@ class LighterBookTicker(BinanceBookTicker):
             phase='connect';opcode=raw=message=None
             started=time.perf_counter();last_message=last_book=message_gap=None
             connect_ms=subscribe_ms=None;data_messages=book_messages=app_pings=0
+            client_pings=control_pings=control_pongs=0;pending_ping=None;ping_sent=None
+            heartbeat=dict(ping_interval_ms=20000,ping_timeout_ms=20000,client_pings=0,control_pings=0,control_pongs=0)
             try:
                 self.connection_state='connecting';self.offset=None;self.nonce=None
                 options=dict(timeout=5,enable_multithread=True)
@@ -765,17 +771,45 @@ class LighterBookTicker(BinanceBookTicker):
                 connect_ms=round((time.perf_counter()-started)*1000,3)
                 with self.lock:self.socket=ws;self.connection_state='subscribed'
                 phase='subscribe';subscribe_started=time.perf_counter()
-                ws.send(json.dumps(dict(type='subscribe',channel=f'order_book/{self.market_id}')));ws.settimeout(30)
+                ws.send(json.dumps(dict(type='subscribe',channel=f'order_book/{self.market_id}')));ws.settimeout(5)
                 subscribe_ms=round((time.perf_counter()-subscribe_started)*1000,3)
+                subscribed=last_ping=time.perf_counter()
+                with self.lock:self.heartbeat=dict(heartbeat)
                 while not self.stop_event.is_set():
+                    opcode=raw=message=message_gap=None
+                    # The low-level WS client has no automatic client keepalive.
+                    # Use control frames; acknowledgements never renew book age.
+                    phase='heartbeat';now=time.perf_counter()
+                    if pending_ping is not None and now-ping_sent>=20:
+                        raise ApiError('HEARTBEAT_TIMEOUT','Lighter WebSocket 保活响应超时',kind='timeout')
+                    if pending_ping is None and now-last_ping>=20:
+                        pending_ping=('gp'+str(client_pings+1)).encode('ascii')
+                        ws.ping(pending_ping);client_pings+=1;ping_sent=last_ping=time.perf_counter()
+                        heartbeat.update(client_pings=client_pings,last_ping_ms=int(time.time()*1000))
+                        with self.lock:self.heartbeat=dict(heartbeat)
                     phase='receive';opcode=raw=message=message_gap=None
                     # Preserve recv()'s read lock and the library's existing
                     # ping/pong and fragmentation handling, retaining opcode.
-                    with ws.readlock:opcode,raw=ws.recv_data()
+                    try:
+                        with ws.readlock:opcode,raw=ws.recv_data(control_frame=True)
+                    except websocket.WebSocketTimeoutException:
+                        if time.perf_counter()-(last_message if last_message is not None else subscribed)>=30:raise
+                        continue
                     received_counter=time.perf_counter()
                     message_gap=(received_counter-last_message)*1000 if last_message is not None else None
                     last_message=received_counter
                     if opcode==8:raise ApiError('REMOTE_CLOSE','Lighter WebSocket 收到关闭帧',kind='network')
+                    if opcode in (9,10):
+                        if opcode==9:control_pings+=1
+                        else:
+                            control_pongs+=1
+                            if pending_ping is not None and raw==pending_ping:
+                                heartbeat.update(last_pong_ms=int(time.time()*1000),
+                                    heartbeat_rtt_ms=round((received_counter-ping_sent)*1000,3))
+                                pending_ping=None
+                        heartbeat.update(control_pings=control_pings,control_pongs=control_pongs)
+                        with self.lock:self.heartbeat=dict(heartbeat)
+                        continue
                     if opcode not in (1,2):raise ApiError('UNEXPECTED_FRAME','Lighter WebSocket 消息类型异常',kind='invalid_response')
                     data_messages+=1;phase='decode'
                     if isinstance(raw,(str,bytes,bytearray)) and not raw:
@@ -797,7 +831,9 @@ class LighterBookTicker(BinanceBookTicker):
                     connection_elapsed_ms=round((now-started)*1000,3),retry_delay_ms=backoff*1000,
                     connection_number=self.reconnects+1,data_messages=data_messages,
                     book_messages=book_messages,app_pings=app_pings,
+                    **heartbeat,
                     socket_connected=getattr(ws,'connected',None),message_gap_ms=message_gap)
+                if pending_ping is not None:context['pending_ping_ms']=round((now-ping_sent)*1000,3)
                 if last_message is not None:context['since_last_message_ms']=round((now-last_message)*1000,3)
                 if last_book is not None:context['since_last_book_ms']=round((now-last_book)*1000,3)
                 if phase=='book' and isinstance(message,dict) and isinstance(message.get('order_book'),dict):

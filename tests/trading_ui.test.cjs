@@ -694,6 +694,32 @@ test('chart shades missing samples and disconnects invalid quotes',async()=>{
  assert.ok(line.markArea.data.some(x=>x[0].name==='报价无效或过期'));
 });
 
+test('exchange pair keeps inherited positive entry threshold visible above negative spreads and updates on switch',async()=>{
+ const now=Date.now(),snapshot=monitoredSnapshot(now);
+ snapshot.pair={id:'new-lighter',type:'exchange_mt5',exchange:'lighter'};
+ snapshot.quote={...snapshot.quote,pair:snapshot.pair,entry:-8.3,exit:-7.7};
+ snapshot.strategy_runtime.entry_spread_usd=8.5;
+ const f=pageFixture(false,{'/api/trading/status':()=>snapshot,
+  '/api/trading/chart?minutes=60':()=>({samples:[snapshot.quote]})});
+ f.el('chart-window').value='60';await f.refresh();
+ let chart=f.charts.at(-1),line=chart.series.find(s=>s.id==='entry');
+ assert.deepEqual(Array.from(line.markLine.data,m=>m.yAxis),[8.5]);
+ assert.ok(chart.yAxis.max({min:-8.3,max:-7.7})>8.5);
+ assert.ok(chart.yAxis.min({min:-8.3,max:-7.7})< -8.3);
+ // A trigger area ends at the plot edge, rather than reversing into negative prices.
+ assert.equal(line.markArea.data.find(m=>m[0].name==='开仓触发区')[1].yAxis,Infinity);
+ assert.equal(snapshot.strategy_runtime.entry_spread_usd,8.5);
+ snapshot.pair={...snapshot.pair,id:'other-lighter'};snapshot.quote={...snapshot.quote,pair:snapshot.pair};
+ snapshot.strategy_runtime.entry_spread_usd=-7.5;await f.refresh();chart=f.charts.at(-1);
+ assert.deepEqual(Array.from(chart.series.find(s=>s.id==='entry').markLine.data,m=>m.yAxis),[-7.5]);
+ assert.ok(chart.yAxis.max({min:-8.3,max:-7.7})> -7.5);
+ assert.ok(chart.yAxis.max({min:-8.3,max:-7.7})<0);
+ snapshot.strategy_runtime.entry_spread_usd=0;await f.refresh();chart=f.charts.at(-1);
+ assert.equal(chart.series.find(s=>s.id==='entry').markLine.data[0].yAxis,0);
+ assert.ok(chart.yAxis.max({min:-8.3,max:-7.7})>0);
+ assert.ok(f.calls.every(c=>c.method==='GET'));
+});
+
 test('grey intervals identify Lighter and show recorded ages and limits without accepting raw text',async()=>{
  const now=Date.now(),snapshot=monitoredSnapshot(now);snapshot.quote.pair={exchange:'lighter'};
  const rows=[{...snapshot.quote,time_ms:now-2000},{...snapshot.quote,time_ms:now-1000,valid:false,
@@ -705,6 +731,7 @@ test('grey intervals identify Lighter and show recorded ages and limits without 
  await f.el('trading-reconcile').onclick();
  const chart=f.charts.at(-1),line=chart.series[0],message=f.el('chart-gaps').textContent;
  assert.ok(line.markArea.data.some(x=>/Lighter报价过期/.test(x[0].name)));
+ assert.ok(line.markArea.data.filter(x=>x[0].xAxis!==undefined).every(x=>x[0].label.show===false));
  assert.match(message,/Lighter报价过期、两侧报价不同步.*Lighter年龄 4,200 ms.*MT5年龄 100 ms.*年龄上限 3,000 ms.*收到时间差 4,100 ms.*时间差上限 2,000 ms/);
  const tooltip=chart.tooltip.formatter([{axisValue:now-1000,seriesName:'入场<img src=x>',value:[now-1000,null]}]);
  assert.match(tooltip,/区间内存在：Lighter报价过期.*最近无效采样/);

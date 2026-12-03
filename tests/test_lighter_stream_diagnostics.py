@@ -20,7 +20,7 @@ class LighterStreamDiagnosticsTests(unittest.TestCase):
     def socket(self,frames):
         ws=websocket.WebSocket(enable_multithread=True);ws.connected=True
         def closed(*args,**kwargs):ws.connected=False
-        ws.send=Mock();ws.pong=Mock();ws.close=Mock();ws.settimeout=Mock()
+        ws.send=Mock();ws.ping=Mock();ws.pong=Mock();ws.close=Mock();ws.settimeout=Mock()
         ws.send_close=Mock(side_effect=closed)
         source=iter(frames)
         def receive():
@@ -119,6 +119,56 @@ class LighterStreamDiagnosticsTests(unittest.TestCase):
         self.assertEqual(ws.send.call_count,2)
         self.assertEqual(json.loads(ws.send.call_args.args[0]),{'type':'pong'})
         self.assertEqual(row['context']['app_pings'],1);self.assertEqual(row['context']['book_messages'],0)
+
+    def test_idle_socket_keeps_alive_past_two_minutes_without_refreshing_book_or_notifying_strategy(self):
+        clock=[0.];stream=LighterBookTicker(92);ws=self.socket([]);responded=0
+        notifications=Mock();stream.on_quote=notifications
+        def receive():
+            nonlocal responded
+            if ws.recv_frame.call_count==1:
+                return websocket.ABNF.create_frame(json.dumps(snapshot()),1)
+            if ws.ping.call_count>responded:
+                responded=ws.ping.call_count;clock[0]+=.01
+                return websocket.ABNF.create_frame(ws.ping.call_args.args[0],10)
+            clock[0]+=5
+            if clock[0]>=135:stream.stop_event.set()
+            raise websocket.WebSocketTimeoutException('PRIVATE')
+        ws.recv_frame=Mock(side_effect=receive)
+        with patch('lighter_broker.websocket.create_connection',return_value=ws), \
+             patch('lighter_broker.time.perf_counter',side_effect=lambda:clock[0]), \
+             patch('lighter_broker.time.time',side_effect=lambda:1000+clock[0]):stream._run()
+        self.assertEqual(stream.reconnects,0);self.assertEqual(stream.interruption_snapshot(),[])
+        self.assertEqual(ws.ping.call_count,6);self.assertEqual(responded,6)
+        notifications.assert_called_once();self.assertEqual(stream.value['received_ms'],1000000)
+        self.assertEqual(stream.value['source_sequence'],'1:10');self.assertIsNone(stream.quote(max_age_ms=3000))
+        evidence=transport_snapshot(stream)['heartbeat']
+        self.assertEqual(evidence['client_pings'],6);self.assertEqual(evidence['control_pongs'],6)
+        self.assertAlmostEqual(evidence['heartbeat_rtt_ms'],10)
+
+    def test_missing_or_unmatched_pong_reconnects_even_while_book_messages_continue(self):
+        for unmatched in (False,True):
+            with self.subTest(unmatched=unmatched):
+                clock=[0.];stream=LighterBookTicker(92);ws=self.socket([]);nonce=9
+                def receive():
+                    nonlocal nonce
+                    clock[0]+=5;nonce+=1
+                    if unmatched and nonce==15:return websocket.ABNF.create_frame(b'PRIVATE wrong pong',10)
+                    row=snapshot();row['order_book'].update(offset=nonce,nonce=nonce)
+                    return websocket.ABNF.create_frame(json.dumps(row),1)
+                ws.recv_frame=Mock(side_effect=receive)
+                with patch('lighter_broker.websocket.create_connection',return_value=ws), \
+                     patch('lighter_broker.time.perf_counter',side_effect=lambda:clock[0]), \
+                     patch.object(stream.stop_event,'wait',return_value=True):stream._run()
+                self.assertEqual(stream.reconnects,1);self.assertIsNone(stream.quote())
+                row=transport_snapshot(stream)['interruptions'][0]
+                self.assertEqual(row['error_code'],'HEARTBEAT_TIMEOUT');self.assertEqual(row['context']['phase'],'heartbeat')
+                self.assertEqual(row['context']['client_pings'],1);self.assertGreater(row['context']['book_messages'],1)
+                self.assertGreaterEqual(row['context']['pending_ping_ms'],20000)
+                self.assertNotIn('payload_length',row['context']);self.assertNotIn('PRIVATE',json.dumps(row))
+
+    def test_close_reason_exports_only_fixed_timeout_category(self):
+        row,_,_=self.failed([(8,(1000).to_bytes(2,'big')+b'PRIVATE read timeout')])
+        self.assertEqual(row['context']['close_reason_category'],'timeout')
 
     def test_fragmented_text_is_still_assembled_before_json_decode(self):
         stream=LighterBookTicker(92);wire=json.dumps(snapshot()).encode()

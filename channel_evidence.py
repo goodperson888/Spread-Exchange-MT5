@@ -7,7 +7,7 @@ CODES={'UNKNOWN','NETWORK','TIMEOUT','INVALID_RESPONSE','STORAGE_FULL','LIGHTER_
        'LIGHTER_RATE_LIMIT','LIGHTER_REGION','FX_PUBLIC','BOOK_SEQUENCE_MISSING',
        'BOOK_SEQUENCE_GAP','BOOK_INVALID','BOOK_EMPTY','BOOK_CROSSED','BOOK_TIME_INVALID',
        'SUBSCRIPTION_FAILED','REGION_RESTRICTED','REMOTE_CLOSE','EMPTY_MESSAGE',
-       'UNEXPECTED_FRAME','MESSAGE_NOT_OBJECT'}
+       'UNEXPECTED_FRAME','MESSAGE_NOT_OBJECT','HEARTBEAT_TIMEOUT'}
 KINDS={'timeout','network','exchange','invalid_response','local_validation','storage','unknown'}
 TYPES={'TimeoutError','ConnectionError','ConnectionResetError','ConnectionRefusedError',
        'BrokenPipeError','OSError','URLError','HTTPError','ApiError','ValueError','TypeError',
@@ -22,13 +22,15 @@ STREAM_ENUMS={
     'payload_shape':{'empty','whitespace_prefix','object_like','array_like','markup_like','other'},
     'message_type':{'ping','pong','subscribed/order_book','update/order_book','error','other','missing'},
     'json_type':{'object','array','string','number','boolean','null','other'},
+    'close_reason_category':{'timeout','shutdown','other'},
 }
 STREAM_COUNTS=('payload_length','close_reason_length','json_error_position','json_error_line',
     'json_error_column','decode_error_start','decode_error_end','connection_number',
-    'data_messages','book_messages','app_pings','expected_nonce','received_nonce','begin_nonce',
+    'data_messages','book_messages','app_pings','client_pings','control_pings','control_pongs','expected_nonce','received_nonce','begin_nonce',
     'expected_offset','received_offset')
 STREAM_TIMINGS=('connect_ms','subscribe_ms','connection_elapsed_ms','since_last_message_ms',
-    'since_last_book_ms','message_gap_ms','retry_delay_ms')
+    'since_last_book_ms','message_gap_ms','retry_delay_ms','ping_interval_ms','ping_timeout_ms',
+    'last_ping_ms','last_pong_ms','pending_ping_ms','heartbeat_rtt_ms')
 
 
 def safe_stream_context(row):
@@ -63,6 +65,9 @@ def stream_message_evidence(error,phase,opcode,payload,message):
             'markup_like' if head in ('<',b'<') else 'other')
         if opcode==8 and isinstance(payload,(bytes,bytearray)) and len(payload)>=2:
             result.update(close_code=int.from_bytes(payload[:2],'big'),close_reason_length=len(payload)-2)
+            reason=bytes(payload[2:130]).lower()
+            result['close_reason_category']=('timeout' if b'timeout' in reason or b'timed out' in reason else
+                'shutdown' if b'shutdown' in reason else 'other')
     if phase not in ('connect','subscribe','receive','decode'):
         result['json_type']={dict:'object',list:'array',str:'string',int:'number',float:'number',
                              bool:'boolean',type(None):'null'}.get(type(message),'other')
