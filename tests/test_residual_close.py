@@ -187,10 +187,15 @@ class ResidualCloseTests(unittest.TestCase):
 
     def test_unknown_partial_native_fill_does_not_keep_grace_permission(self):
         self.b.mt5_unknown=self.b.native_ack=True
-        self.e.tick(self.c,self.p,self.signal)
-        pending=self.e.uncertain(self.g)[0];pending['reconcile']['next_ms']=0
-        self.b.query=lambda o:dict(status='unknown',qty=.5,price=4300,ticket='500')
-        self.e.reconcile_pending(self.c)
+        # Windows journal writes can pass the 100 ms query deadline before
+        # tick returns. Keep time fixed until the partial reply is installed.
+        with patch('trading_engine.time.time',return_value=self.signal['time_ms']/1000), \
+             patch('trading_engine.time.monotonic',return_value=100):
+            self.e.tick(self.c,self.p,self.signal)
+            pending=self.e.uncertain(self.g)[0];pending['reconcile']['next_ms']=0
+            self.assertTrue(self.e.state['enabled'])
+            self.b.query=lambda o:dict(status='unknown',qty=.5,price=4300,ticket='500')
+            self.e.reconcile_pending(self.c)
         self.assertFalse(self.e.state['enabled']);self.assertEqual(len(self.closes()),2)
 
 
