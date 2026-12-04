@@ -17,7 +17,7 @@ def short_symbol(config):
 
 
 def reverse_pair(group):
-    return native_pair(group) and group.get('direction')=='reverse'
+    return group.get('direction')=='reverse'
 
 
 def native_thresholds(config, quote):
@@ -56,7 +56,7 @@ def direction_quote(quote,group):
 
 def entry_ambiguous(config,quote,active=(),*,thresholds=None):
     """Flat auto pairs must not arbitrarily choose between two reached sides."""
-    if not native_pair(config) or config['strategy'].get('direction_mode','forward')!='auto' or active or not quote:
+    if config['strategy'].get('direction_mode','forward')!='auto' or active or not quote:
         return False
     upper,lower=thresholds if thresholds is not None else native_thresholds(config,quote)
     from entry_confirmation import reached
@@ -65,7 +65,6 @@ def entry_ambiguous(config,quote,active=(),*,thresholds=None):
 
 def entry_direction(config,quote,active=(),*,thresholds=None):
     """Choose only an allowed, reached direction; open groups lock the pair."""
-    if not native_pair(config): return 'forward'
     if entry_ambiguous(config,quote,active,thresholds=thresholds): return None
     s=config['strategy'];mode=s.get('direction_mode','forward')
     upper, lower=thresholds if thresholds is not None else native_thresholds(config,quote)

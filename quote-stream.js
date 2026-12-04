@@ -101,6 +101,16 @@
       for(const field of ['refresh_elapsed_ms','refresh_request_ms','refresh_retry_ms','wait_elapsed_ms'])
         if(Number.isFinite(raw[field])&&raw[field]>=0)clean[field]=raw[field];
       if(typeof raw.refresh_in_flight==='boolean')clean.refresh_in_flight=raw.refresh_in_flight;
+      const policy=raw.refresh_policy;
+      if(policy&&typeof policy==='object') {
+        const selected={};
+        if(['NORMAL','RECOVERY','RECOVERY_PRIORITY','BACKOFF','RESERVE'].includes(policy.reason))selected.reason=policy.reason;
+        for(const field of ['allowed','needed','urgent'])
+          if(typeof policy[field]==='boolean')selected[field]=policy[field];
+        for(const field of ['lead_ms','interval_ms','budget_used','budget_read_limit','reserved_reads','budget_backoff_ms'])
+          if(Number.isFinite(policy[field])&&policy[field]>=0&&policy[field]<=1e12)selected[field]=policy[field];
+        if(Object.keys(selected).length)clean.refresh_policy=selected;
+      }
       const stream=raw.exchange_stream;
       if(stream&&typeof stream==='object') {
         const selected={};
@@ -164,13 +174,16 @@
       }
       const fx=q.usdt_usd??c.usdt_usd, oldFx=basis.usdt_usd??c.usdt_usd;
       const decomposed=Number.isFinite(v.binance_pnl_usdt)&&Number.isFinite(v.mt5_pnl_usd);
-      const binancePnl=decomposed?v.binance_pnl_usdt-b*(q.binance.ask-basis.binance.ask):undefined;
-      const mt5Pnl=decomposed?v.mt5_pnl_usd+m*(q.mt5.bid-basis.mt5.bid):undefined;
+      const backwards=g.direction==='reverse';
+      const exchangeMove=backwards?b*(q.binance.bid-basis.binance.bid):-b*(q.binance.ask-basis.binance.ask);
+      const mt5Move=backwards?-m*(q.mt5.ask-basis.mt5.ask):m*(q.mt5.bid-basis.mt5.bid);
+      const binancePnl=decomposed?v.binance_pnl_usdt+exchangeMove:undefined;
+      const mt5Pnl=decomposed?v.mt5_pnl_usd+mt5Move:undefined;
       // Older snapshots lack the PnL split; project price moves at their saved
       // FX until the next server snapshot, without revaluing contract notional.
-      const gross=decomposed?binancePnl*fx+mt5Pnl:v.gross-b*(q.binance.ask-basis.binance.ask)*oldFx+m*(q.mt5.bid-basis.mt5.bid);
-      const exitBinance=b*q.binance.ask*fx*c.binance_taker_percent/100;
-      const exitMt5=m/g.contract*c.mt5_commission_per_lot_side;
+      const gross=decomposed?binancePnl*fx+mt5Pnl:v.gross+exchangeMove*oldFx+mt5Move;
+      const exitBinance=b*q.binance[backwards?'bid':'ask']*fx*c.binance_taker_percent/100;
+      const exitMt5=m/g.contract*(Number.isFinite(g.commission_estimates?.mt5_close)?g.commission_estimates.mt5_close:c.mt5_commission_per_lot_side);
       const exit=exitBinance+exitMt5;
       if(![gross,exit,v.fees,v.carry].every(Number.isFinite))return g;
       const rebateBinance=(Number(v.rebate_fee_base_binance||0)+Math.max(0,exitBinance))*Number(c.binance_rebate_percent||0)/100;

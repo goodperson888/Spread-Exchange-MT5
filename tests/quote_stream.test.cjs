@@ -1,6 +1,17 @@
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const {QuoteBuffer,ChartBuffer,renderPoints,chartSeries,referenceSeries,sameChartMarket,markGroups,chartAxisScale}=require('../quote-stream.js');
+
+test('exchange long and MT5 short mark to closing bid and ask with the locked close commission',()=>{
+ const basis={key:'long',time_ms:1000,usdt_usd:1,binance:{bid:90,ask:90.1},mt5:{bid:99.9,ask:100}};
+ const latest={...basis,time_ms:1250,binance:{bid:94,ask:94.1}};
+ const group={key:'long',status:'open',direction:'reverse',contract:100,pair:{type:'exchange_mt5'},
+  commission_estimates:{mt5_close:6},costs:{usdt_usd:1,binance_taker_percent:0,mt5_commission_per_lot_side:100},
+  valuation:{binance_pnl_usdt:-.1,mt5_pnl_usd:-.1,gross:-.2,fees:.04,carry:0,remaining:{binance:1,mt5:1}}};
+ const value=markGroups([group],basis,latest)[0].valuation;
+ assert.ok(Math.abs(value.gross-3.8)<1e-8);assert.equal(value.estimated_exit_fee_mt5,.06);
+ assert.ok(Math.abs(value.net-3.7)<1e-8);
+});
 const q=(t,entry=1,key='a')=>({time_ms:t,entry,exit:entry+.2,key});
 test('zoom axis follows visible line segments without reaching across missing quotes',()=>{
  const rows=[[0,-100],[100,-.00004],[200,.00004],[300,100]],before=JSON.stringify(rows);
@@ -153,15 +164,21 @@ test('gray gaps retain allowlisted socket and HTTP cause evidence without raw re
   issues:['A_STALE'],stage:'waiting_exchange',a_quote_role:'rest_cache',a_age_ms:60000,
   refresh_trigger:'ALIGNMENT_HEADROOM',exchange_stream:{state:'streaming',route:'proxy',
    since_last_book_ms:3200,pong_age_ms:1000,book_messages:20,token:'PRIVATE'},
+  refresh_policy:{reason:'RECOVERY_PRIORITY',needed:true,allowed:true,urgent:true,
+   budget_used:34,budget_read_limit:46,reserved_reads:6,budget_backoff_ms:0,token:'PRIVATE'},
   refresh_failure:{error_code:'LIGHTER_PUBLIC',http_status:503,exception_type:'ApiError',raw:'PRIVATE'},
   refresh_cause:{error_code:'TIMEOUT',exception_type:'TimeoutError',url:'PRIVATE'}}};
  const health=chartSeries([q(0),marker,q(2000)],86400000).gaps[0].quote_health;
  assert.equal(health.a_quote_role,'rest_cache');assert.equal(health.exchange_stream.since_last_book_ms,3200);
  assert.equal(health.exchange_stream.pong_age_ms,1000);assert.equal(health.refresh_failure.http_status,503);
+ assert.equal(health.refresh_policy.reason,'RECOVERY_PRIORITY');assert.equal(health.refresh_policy.urgent,true);
+ assert.equal(health.refresh_policy.reserved_reads,6);assert.equal(health.refresh_policy.budget_used,34);
  assert.equal(health.refresh_cause.exception_type,'TimeoutError');assert.doesNotMatch(JSON.stringify(health),/PRIVATE/);
  marker.quote_health.refresh_cause={http_status:900,exception_type:'PRIVATE',error_code:'PRIVATE'};
+ marker.quote_health.refresh_policy={reason:'PRIVATE',urgent:'PRIVATE',budget_used:-1,budget_read_limit:Infinity};
  const filtered=chartSeries([q(0),marker,q(2000)],86400000).gaps[0].quote_health;
  assert.equal(filtered.refresh_cause,undefined);
+ assert.equal(filtered.refresh_policy,undefined);
 });
 
 test('invalid leading middle and trailing quotes cannot appear as executable lines',()=>{

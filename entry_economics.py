@@ -16,7 +16,7 @@ def commission(group, leg, action, now):
     auto = group['costs'].get('mt5_short_fee_auto' if a else 'mt5_fee_auto', False)
     source = 'fallback' if auto else 'manual'
     ref = group.get('commission_reference', {}).get(leg, {})
-    side = position_side(group, leg) if native_pair(group) else 0
+    side = position_side(group, leg)
     if action == 'close': side = 1-side
     row = ref.get('profiles', {}).get(action+'_'+str(side), {})
     checked = ref.get('checked_ms')
@@ -47,8 +47,7 @@ def estimate(config, plan, quote, reference=None, exchange_reference=None, *, fr
     fx = 1. if native else q.get('usdt_usd', c['usdt_usd'])
     if not finite(fx) or fx <= 0: prices_ok = False
     fx = fx if finite(fx) and fx > 0 else c['usdt_usd']
-    directions = ('forward', 'reverse') if native and s.get('direction_mode') == 'auto' else (
-        s.get('direction_mode', 'forward') if native else 'forward',)
+    directions = ('forward', 'reverse') if s.get('direction_mode') == 'auto' else (s.get('direction_mode','forward'),)
     rows = []
     for direction in directions:
         group = dict(pair=pair_info(config), direction=direction, costs=c, lots=lots, opened_ms=now,
@@ -61,8 +60,8 @@ def estimate(config, plan, quote, reference=None, exchange_reference=None, *, fr
                                  close=lots*actions['close']['rate_per_lot_side'], basis=actions)
             else:
                 rate = c['binance_taker_percent']
-                fees[leg] = dict(open=books[leg]['bid']*exposures[leg]*fx*rate/100 if prices_ok else None,
-                                 close=books[leg]['ask']*exposures[leg]*fx*rate/100 if prices_ok else None,
+                fees[leg] = dict(open=books[leg]['ask' if direction=='reverse' else 'bid']*exposures[leg]*fx*rate/100 if prices_ok else None,
+                                 close=books[leg]['bid' if direction=='reverse' else 'ask']*exposures[leg]*fx*rate/100 if prices_ok else None,
                                  taker_percent=rate, basis=safe_exchange_fee(exchange_reference))
             f = fees[leg]
             f['round_trip'] = f['open']+f['close'] if all(finite(f[k]) for k in ('open', 'close')) else None
@@ -77,7 +76,7 @@ def estimate(config, plan, quote, reference=None, exchange_reference=None, *, fr
         projected = direction_quote(q, group) if q else {}
         entry = projected.get('entry')
         target = (s['take_contraction_usd'] if s['target_mode'] == 'contraction' else
-                  entry-s['exit_spread_usd'] if finite(entry) else None)
+                  entry-(-s['exit_spread_usd'] if direction=='reverse' else s['exit_spread_usd']) if finite(entry) else None)
         gross = target*scale if scale is not None and finite(target) else None
         net = gross-total+rebate-buffer if finite(gross) and total is not None else None
         rows.append(dict(direction=direction, fees=fees, total_fees=total, estimated_rebate=rebate,

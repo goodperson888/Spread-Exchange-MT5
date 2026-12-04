@@ -4,6 +4,7 @@ const bindings = {
   strategy: {liquidity_max_usage_percent:'liquidity-usage',liquidity_buffer_usd:'liquidity-buffer',exit_confirmation_ticks:'exit-confirm-ticks',entry_forward_confirmation_ticks:'entry-confirm-ticks',entry_reverse_confirmation_ticks:'entry-confirm-ticks',entry_confirmation_decimals:'entry-confirm-decimals',mt5_lots:'lots', entry_spread_usd:'entry', take_contraction_usd:'take', max_groups:'max-groups', max_quote_age_ms:'max-age', max_clock_skew_ms:'max-clock-skew', max_unhedged_ms:'max-unhedged', max_slippage_usd:'slippage', unwind_slippage_usd:'unwind-slippage', entry_spread_slippage_usd:'entry-spread-slippage', grid_spacing_usd:'grid-spacing', grid_max_adds:'grid-adds'},
   risk_alerts: {binance_warning_distance_percent:'risk-binance-warning',binance_danger_distance_percent:'risk-binance-danger',mt5_warning_margin_level_percent:'risk-mt5-warning',mt5_danger_margin_level_percent:'risk-mt5-danger'},
 };
+Object.assign(bindings.strategy,{entry_recovery_ms:'entry-recovery-ms',entry_completion_slippage_usd:'entry-completion-slippage'});
 const DRAFT_KEY = 'GoldPairLocal.configDraft.v2';
 const LEGACY_DRAFT_KEY = 'GoldPairLocal.configDraft.v1';
 const SECRET_IDS = new Set(['trading-api-key','trading-api-secret','mt5-mcp-token','lighter-private-key']);
@@ -14,7 +15,7 @@ const sectionFields = {
   lighter:new Set(['lighter-account-index','lighter-api-key-index','lighter-private-key','lighter-proxy']),
   binance: new Set(['symbol','recv-window','binance-proxy','trading-api-key','trading-api-secret']),
   execution: new Set(['exec-mode','entry-leg','entry-dispatch','mt5-quote-poll-ms','poll-ms','magic','close-retries']),
-  strategy: new Set([...Object.values(bindings.strategy),'entry-confirm-mode','entry-spread-guard-on','liquidity-guard-on','grid-enabled','cooldown','max-total','exit-mode','target-mode','native-dynamic-reference','native-reference-window','native-entry-deviation',
+  strategy: new Set([...Object.values(bindings.strategy),'entry-completion-on','entry-confirm-mode','entry-spread-guard-on','liquidity-guard-on','grid-enabled','cooldown','max-total','exit-mode','target-mode','native-dynamic-reference','native-reference-window','native-entry-deviation',
     'absolute-exit','direction-mode','entry-lower','require-net','min-net','group-loss-on','group-loss','total-loss-on','total-loss','max-hold','rollover-guard-on','rollover-utc-hour','rollover-utc-minute','rollover-guard-minutes']),
   risk_alerts: new Set(Object.values(bindings.risk_alerts)),
 };
@@ -71,13 +72,14 @@ function mt5Form() {
 function formConfig() {
   const mt5=mt5Form();
   mt5.mcp_token=value('mt5-mcp-token');
+  const entryCompletion={entry_completion_enabled:$('entry-completion-on').checked};
   return {
     mode:'paper', symbol:window.GoldPairPairs?.native({pair:window.GoldPairPairs.info()})?window.GoldPairPairs.info().short_symbol:value('symbol').toUpperCase(), mt5,
     risk_alerts:Object.fromEntries(Object.entries(bindings.risk_alerts).map(([key,id])=>[key,Number(value(id))])),
     lighter:{account_index:value('lighter-account-index')===''?null:Number(value('lighter-account-index')),api_key_index:Number(value('lighter-api-key-index')||3),api_private_key:value('lighter-private-key'),proxy_url:value('lighter-proxy')},
     binance:{recv_window_ms:Number(value('recv-window')),proxy_url:value('binance-proxy'),api_key:value('trading-api-key'),api_secret:value('trading-api-secret')},
-    strategy:{...Object.fromEntries(Object.entries(bindings.strategy).map(([key,id]) => [key, Number(value(id))])),entry_forward_confirmation_mode:value('entry-confirm-mode')||'at_or_better',entry_reverse_confirmation_mode:value('entry-confirm-mode')||'at_or_better',liquidity_guard_enabled:$('liquidity-guard-on').checked,entry_spread_guard_enabled:$('entry-spread-guard-on').checked,direction_mode:value('direction-mode')||'forward',entry_lower_usd:Number(value('entry-lower')||-5),dynamic_reference_enabled:$('native-dynamic-reference').checked,reference_window_minutes:Number(value('native-reference-window')||240),entry_deviation_usd:Number(value('native-entry-deviation')||0),grid_enabled:$('grid-enabled').checked,
-      cooldown_seconds:Number(value('cooldown')),max_total_lots:Number(value('max-total')),exit_mode:value('exit-mode'),target_mode:value('target-mode'),exit_spread_usd:Number(value('absolute-exit')),
+    strategy:{...Object.fromEntries(Object.entries(bindings.strategy).map(([key,id]) => [key, Number(value(id))])),entry_forward_confirmation_mode:value('entry-confirm-mode')||'at_or_better',entry_reverse_confirmation_mode:value('entry-confirm-mode')||'at_or_better',liquidity_guard_enabled:$('liquidity-guard-on').checked,entry_spread_guard_enabled:$('entry-spread-guard-on').checked,control_mode:value('control-mode')||'auto',direction_mode:value('direction-mode')||'forward',entry_lower_usd:Number(value('entry-lower')||-5),dynamic_reference_enabled:$('native-dynamic-reference').checked,reference_window_minutes:Number(value('native-reference-window')||240),entry_deviation_usd:Number(value('native-entry-deviation')||0),grid_enabled:$('grid-enabled').checked,
+      ...entryCompletion,cooldown_seconds:Number(value('cooldown')),max_total_lots:Number(value('max-total')),exit_mode:value('exit-mode'),target_mode:value('target-mode'),exit_spread_usd:Number(value('absolute-exit')),
       require_net_profit:$('require-net').checked,min_net_profit_usd:Number(value('min-net')),group_loss_enabled:$('group-loss-on').checked,group_max_loss_usd:Number(value('group-loss')),
       total_loss_enabled:$('total-loss-on').checked,total_max_loss_usd:Number(value('total-loss')),max_hold_minutes:Number(value('max-hold')),
       rollover_guard_enabled:$('rollover-guard-on').checked,rollover_utc_hour:Number(value('rollover-utc-hour')),rollover_utc_minute:Number(value('rollover-utc-minute')),rollover_guard_minutes:Number(value('rollover-guard-minutes'))},
@@ -139,6 +141,9 @@ function populate(c) {
   for (const [section, fields] of Object.entries(bindings)) {
     for (const [key, id] of Object.entries(fields)) $(id).value = c[section]?.[key] ?? '';
   }
+  $('entry-completion-on').checked=c.strategy?.entry_completion_enabled!==false;
+  $('entry-recovery-ms').value=c.strategy?.entry_recovery_ms??5000;
+  $('entry-completion-slippage').value=c.strategy?.entry_completion_slippage_usd??c.strategy?.max_slippage_usd??.5;
   if($('lighter-account-index')) {
     $('lighter-account-index').value=c.lighter?.account_index??'';
     $('lighter-api-key-index').value=c.lighter?.api_key_index??3;
@@ -172,7 +177,7 @@ function populate(c) {
   $('liquidity-guard-on').checked=s.liquidity_guard_enabled!==false;
   $('liquidity-usage').value=s.liquidity_max_usage_percent??80;
   $('liquidity-buffer').value=s.liquidity_buffer_usd??0.1;
-  $('direction-mode').value=s.direction_mode||'forward';$('entry-lower').value=s.entry_lower_usd??-5;$('native-dynamic-reference').checked=Boolean(s.dynamic_reference_enabled);$('native-reference-window').value=s.reference_window_minutes??240;$('native-entry-deviation').value=s.entry_deviation_usd??1;$('entry-spread-guard-on').checked=s.entry_spread_guard_enabled===true;
+  $('control-mode').value=s.control_mode||'auto';$('direction-mode').value=s.direction_mode||'forward';$('entry-lower').value=s.entry_lower_usd??-5;$('native-dynamic-reference').checked=Boolean(s.dynamic_reference_enabled);$('native-reference-window').value=s.reference_window_minutes??240;$('native-entry-deviation').value=s.entry_deviation_usd??1;$('entry-spread-guard-on').checked=s.entry_spread_guard_enabled===true;
   $('pair-parameter-scope').textContent=`参数属于「${configPairName}」；策略、执行、费用及风险提醒按组合保存，账户连接共用。已有组保留原规则。`;
   const extra={cooldown_seconds:'cooldown',max_total_lots:'max-total',exit_mode:'exit-mode',target_mode:'target-mode',exit_spread_usd:'absolute-exit',min_net_profit_usd:'min-net',group_max_loss_usd:'group-loss',total_max_loss_usd:'total-loss',max_hold_minutes:'max-hold',rollover_utc_hour:'rollover-utc-hour',rollover_utc_minute:'rollover-utc-minute',rollover_guard_minutes:'rollover-guard-minutes'};
   for(const [key,id] of Object.entries(extra)) $(id).value=s[key] ?? $(id).value;
@@ -197,7 +202,7 @@ function syncConditionalFields(source='') {
   let live=value('exec-mode')==='live';
   const same=window.GoldPairPairs?.info()?.type==='mt5_mt5';
   const pool=window.GoldPairPool?.enabled();
-  $('native-direction-settings').hidden=!same||pool;$('entry-lower-field').hidden=!same||pool;$('native-reference-settings').hidden=!same||pool;
+  $('native-direction-settings').hidden=pool;$('entry-lower-field').hidden=pool;$('native-reference-settings').hidden=!same||pool;
   $('entry-confirmation-settings').hidden=Boolean(pool);$('exit-confirmation-settings').hidden=Boolean(pool);
   $('entry').min='-100000';
   const mcpAdapter=value('mt5-adapter')==='mcp';
@@ -567,6 +572,7 @@ $('paper-step').onclick = () => action('paper-step', async () => {
 });
 for(const input of document.querySelectorAll('input:not([readonly]), select')) {
   const changed=()=>{
+    if(['trade-control-mode','control-mode','manual-close-group'].includes(input.id))return;
     if(input.id.startsWith('chart-')||input.id.startsWith('pool-')||input.id==='record-pair-filter'||input.id.startsWith('pair-')||input.id.startsWith('adoption-')||input.id.startsWith('exit-rule-')) return;
     revision++;
     if(SECRET_IDS.has(input.id)) {

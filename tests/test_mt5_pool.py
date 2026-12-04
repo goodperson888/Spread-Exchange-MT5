@@ -43,6 +43,18 @@ def spec():
 
 
 class DefinitionTests(unittest.TestCase):
+    def test_completion_settings_are_independent_for_each_pool_edge(self):
+        c=config(3)
+        c['strategy'].update(entry_completion_enabled=True,entry_recovery_ms=5000,entry_completion_slippage_usd=.5)
+        c['mt5_pool']['rules']={}
+        c['mt5_pool']['rules']['t1~t2']=dict(entry_completion_enabled=False,entry_recovery_ms=0,entry_completion_slippage_usd=0)
+        rows=candidates(c);validate(c)
+        self.assertFalse(rows['t1~t2']['strategy']['entry_completion_enabled'])
+        self.assertEqual(rows['t1~t2']['strategy']['entry_recovery_ms'],0)
+        self.assertEqual(rows['t1~t2']['strategy']['entry_completion_slippage_usd'],0)
+        self.assertTrue(rows['t1~t3']['strategy']['entry_completion_enabled'])
+        self.assertEqual(rows['t1~t3']['strategy']['entry_recovery_ms'],5000)
+
     def test_portable_default_preserves_ownership_and_opt_in_requires_a_new_identity(self):
         from mt5_pool_config import fingerprint,endpoint_settings
         import hashlib

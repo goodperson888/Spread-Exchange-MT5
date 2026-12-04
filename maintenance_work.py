@@ -20,7 +20,8 @@ class MaintenanceWork:
         ids=set();qty=0.;notional=0.
         for row in fills:
             if (str(row.get('orderId'))!=ticket or row.get('symbol')!=order['symbol']
-                    or row.get('side')!='BUY' or row.get('positionSide') not in ('BOTH','SHORT')
+                    or row.get('side')!=('SELL' if order.get('position_side')=='LONG' else 'BUY')
+                    or row.get('positionSide') not in ('BOTH',order.get('position_side','SHORT'))
                     or row.get('id') is None or not row.get('commissionAsset')):
                 raise ValueError('外部成交费用归属不符')
             key=str(row['id'])

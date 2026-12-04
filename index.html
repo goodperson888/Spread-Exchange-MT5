@@ -35,7 +35,26 @@
 <p id="entry-confirmation-progress" class="note" role="status"></p>
 <p id="exchange-fee-status" class="note" role="status" tabindex="0"></p>
 <p id="entry-evaluation-status" class="note" role="status" tabindex="0"></p>
+<div class="chart-trading-layout">
+<div class="chart-trading-column">
 <div class="chart-wrap"><div id="spread-chart" class="chart" role="img" aria-label="入场与退出可成交价差历史折线图"></div><p id="chart-empty" class="chart-empty">连接后开始积累可成交价差历史。</p></div>
+<div id="manual-entry-preview" class="manual-entry-preview" aria-live="off"></div>
+</div>
+<aside class="chart-trade-panel" aria-labelledby="chart-trade-heading">
+<h3 id="chart-trade-heading">交易控制</h3>
+<input id="control-mode" type="hidden" value="auto">
+<label for="trade-control-mode">开平仓模式</label>
+<select id="trade-control-mode"><option value="auto">全自动</option><option value="manual_entry">手动开仓＋自动平仓</option><option value="manual">全手动</option></select>
+<button id="trade-mode-apply" type="button" disabled>模式已应用</button>
+<p id="trade-mode-status" class="note" role="status">全自动：启动后按策略入场，已有仓位按退出规则管理。</p>
+<p id="manual-trade-plan" class="note">连接后显示当前组合、平台与每腿数量。</p>
+<div class="manual-entry-actions"><button id="manual-open-forward" type="button" disabled>卖平台 A／买平台 B</button><button id="manual-open-reverse" type="button" disabled>买平台 A／卖平台 B</button></div>
+<p id="manual-entry-status" class="note" role="status">切换到手动开仓模式后使用；按当前报价执行，无需等待入场线。</p>
+<label for="manual-close-group">平仓范围</label><select id="manual-close-group"><option value="all">当前图表全部交易组</option></select>
+<button id="chart-manual-close" type="button" class="danger" disabled>平掉图表组合两腿</button>
+<p id="manual-trade-result" class="note" role="status" aria-live="polite"></p>
+<details class="manual-trade-help"><summary>执行与保护说明</summary><p class="note">手动开仓不等待入场线或连续报价确认，仍检查账户、保证金、手数、报价时效、盘口余量和滑点。已发订单持续核对；失败后的保护性减仓和已配置的强平保护仍有效。全手动模式关闭策略止盈、止损和超时退出。</p></details>
+</aside></div>
 <p id="chart-scale-status" class="note"></p>
 <p id="chart-reference-status" class="note" role="status">本机数据不足时，连接后自动补取历史参考；收盘价参考不参与交易判断。</p><p id="chart-reference-stats" class="note reference-stats"></p><p id="chart-gaps" class="note" role="status"></p><p id="chart-coverage" class="note">本机高频记录保留 24 小时，更早数据按分钟归档并保留 30 天；历史保存在本机数据目录，清理浏览器缓存不会删除。</p>
 </section><details class="panel risk-shell"><summary>账户保证金与强平风险 <span id="risk-summary" class="note">等待连接</span></summary><section class="risk-panel" aria-labelledby="risk-heading">
@@ -70,7 +89,10 @@
 <label>最多持仓组数（含网格补仓）<input id="max-groups" type="number" value="1" min="1" max="50"></label>
 <label>报价最大年龄（毫秒）<input id="max-age" type="number" value="3000"></label>
 <label>双边报价最大时差（毫秒）<input id="max-clock-skew" type="number" value="2000"></label>
-<label>最大单边敞口时间（毫秒）<input id="max-unhedged" type="number" value="1500"></label>
+<label>正常开仓确认时限（毫秒）<input id="max-unhedged" type="number" value="1500" min="100" max="30000"><span class="field-help" tabindex="0" title="从本组开仓开始计时，包含首腿等待确认。启用按价差补齐时，可在此时限之后使用下面的恢复宽限；总补齐窗口为两者之和。超过窗口禁止新发第二腿；已发订单继续按原 ID 核对，无法保证在指定时间内平仓。">ⓘ</span></label>
+<label class="check entry-completion-toggle"><input id="entry-completion-on" type="checkbox" checked> 首腿成交后按价差补齐第二腿</label>
+<label>补齐允许价差恶化（USD/报价单位）<input id="entry-completion-slippage" type="number" value="0.5" min="0" max="1000" step="0.01"><span class="field-help" tabindex="0" title="串行开仓使用首腿实际成交价与第二腿当前可成交价，和原触发价差比较。更好或恶化未超此值时可补齐；第二腿价格限制会收紧，防止按每次新报价重置预算。还须通过报价校验，Lighter 沿用已有盘口与成本保护。两腿成交后实际恶化超限仍会保护平仓。0 表示不允许恶化。">ⓘ</span></label>
+<label>超时后补齐宽限（毫秒）<input id="entry-recovery-ms" type="number" value="5000" min="0" max="30000" step="100"><span class="field-help" tabindex="0" title="只用于当前进程仍在进行的串行开仓，和正常确认时限一起从最初开仓起算，不会不断续期。默认 1500＋5000＝6500 毫秒内允许重新评估补齐；0 表示不增加宽限。手动暂停、请求平仓或重启后禁止自动补发。并发开仓保持原确认窗口。延长等待不会加快成交。">ⓘ</span></label>
 <label>最大滑点（USD/盎司）<input id="slippage" type="number" step="0.1" value="0.5"></label>
 <label>保护性平仓最大滑点（USD/盎司）<input id="unwind-slippage" type="number" step="0.1" value="2" min="0.01"></label>
 <div id="lighter-liquidity-settings" hidden><label class="check"><input id="liquidity-guard-on" type="checkbox" checked> Lighter 盘口与成本保护</label><div class="grid"><label>盘口最多使用（%）<input id="liquidity-usage" type="number" min="1" max="100" step="1" value="80"><span class="field-help" tabindex="0" title="固定下单量不得超过保护价内累计盘口数量的此比例。80 表示至少保留 20% 数量余量；同时检查开仓与当前买回侧。初始值供调整，不代表未来平仓流动性保证。">ⓘ</span></label><label>额外成本缓冲（USD/盎司）<input id="liquidity-buffer" type="number" min="0" max="1000" step="0.01" value="0.1"><span class="field-help" tabindex="0" title="在预计双边开平手续费之外，再按每盎司扣除此缓冲。入场按目标退出价差估算收益空间；正常止盈按合计待平数量的盘口成交均价复查净收益。预计返佣按配置计入，资金费和隔夜费未来变化无法保证。">ⓘ</span></label></div><p class="note">读取现有 WebSocket 盘口，按固定数量计算吃单均价；深度或收益空间不足时跳过，不自动缩量。保护价内挂单会变化。止损、手动平仓和已成交一腿后的继续减仓不等待本项检查。参数按组合保存，重新连接后用于新组，已有组保留原规则。</p></div>
@@ -82,9 +104,9 @@
 <div id="runtime-plan" class="runtime-plan" role="status">引擎尚未连接。</div></section></details>
 <details class="panel config-panel"><summary>策略、退出条件与费用</summary><section aria-labelledby="execution-heading">
 <div class="heading"><div><p class="eyebrow">自动执行</p><h2 id="execution-heading">策略与自动执行</h2><p id="pair-parameter-scope" class="note" role="status"></p></div><span id="trading-mode" class="badge neutral">未连接</span></div>
-<details class="help-details"><summary>执行与参数说明</summary><p class="note">交易所组合固定卖交易所、买 MT5；MT5 配对可自动选择两种买卖组合，或仅允许其中一种。图表和规则按实际终端名或品种名标明买卖组合与报价公式。空仓择向，持仓锁定方向；双边确认平仓后才可换向。启用动态参考价差后，单个 MT5 双品种会用最近可成交价差的 EMA 计算当前上下限，预热不足时回退固定阈值；它只影响新开仓，已有组规则不变。交易所组合将 A 按 USDT/USD 换算，同一 MT5 组合直接相减。先连通和对账，才能启动自动开仓。暂停只停止新开仓；已有交易组会继续按已锁定的规则管理。网格补仓会按“开仓阈值 + 间距 × 次数”逐级增加配对交易组，并受总手数和持仓组数上限共同限制。整篮子模式会等价差条件和整篮子净收益条件同时满足后一次性平仓。</p></details>
+<details class="help-details"><summary>执行与参数说明</summary><p class="note">交易所组合可选择卖交易所／买 MT5 或买交易所／卖 MT5；MT5 配对还可自动选择两种买卖组合。图表和规则按实际终端名或品种名标明买卖组合与报价公式。空仓择向，持仓锁定方向；双边确认平仓后才可换向。启用动态参考价差后，单个 MT5 双品种会用最近可成交价差的 EMA 计算当前上下限，预热不足时回退固定阈值；它只影响新开仓，已有组规则不变。交易所组合将 A 按 USDT/USD 换算，同一 MT5 组合直接相减。先连通和对账，才能启动自动开仓。暂停只停止新开仓；已有交易组会继续按已锁定的规则管理。网格补仓会按“开仓阈值 + 间距 × 次数”逐级增加配对交易组，并受总手数和持仓组数上限共同限制。整篮子模式会等价差条件和整篮子净收益条件同时满足后一次性平仓。</p></details>
 <div class="grid">
-<label id="native-direction-settings" hidden>MT5 买卖组合<select id="direction-mode"><option value="auto">两种买卖组合自动选择</option><option value="forward" selected>卖出首个品种／买入另一个品种</option><option value="reverse">买入首个品种／卖出另一个品种</option></select><span class="muted">上下限允许相等、零和负数；两项同时到价且空仓时等待报价区分。修改买卖模式后重新连接生效；已有组买卖方式不变。</span></label>
+<label id="native-direction-settings" hidden>买卖组合<select id="direction-mode"><option value="auto">两种买卖组合自动选择</option><option value="forward" selected>卖出首个品种／买入另一个品种</option><option value="reverse">买入首个品种／卖出另一个品种</option></select><span class="muted">上下限允许相等、零和负数；两项同时到价且空仓时等待报价区分。修改买卖模式后重新连接生效；已有组买卖方式不变。</span></label>
 <label id="entry-lower-field" hidden>开仓下限（USD/报价单位）<input id="entry-lower" type="number" value="-5" step="0.01"><span id="entry-lower-effective" class="muted"></span></label>
 <div id="native-reference-settings" hidden><label class="check dynamic-reference-toggle"><input id="native-dynamic-reference" type="checkbox"><span>启用动态参考价差 <span class="field-help" tabindex="0" role="img" aria-label="动态参考价差说明" title="根据最近可成交价差计算平滑参考值。参考窗口越大越稳定，入场偏离越大越谨慎。重新连接后累计 20 个报价才生效，预热期间使用固定阈值；只影响新开仓。">ⓘ</span></span></label><label>参考窗口（分钟）<span class="field-help" tabindex="0" role="img" aria-label="参考窗口说明" title="EMA 的时间平滑窗口。240 分钟表示参考值大约按 4 小时的节奏平滑更新，不是只取 4 小时最高或最低价差。">ⓘ</span><input id="native-reference-window" type="number" min="1" max="43200" step="1" value="240"></label><label>入场偏离参考（USD/报价单位）<span class="field-help" tabindex="0" role="img" aria-label="入场偏离说明" title="卖出首个品种、买入另一个品种，需对应价差高于动态参考加此数值；相反的买卖组合，需对应价差低于动态参考减此数值。数值越大，触发越谨慎。">ⓘ</span><input id="native-entry-deviation" type="number" min="0" max="100000" step="0.1" value="1"></label><p id="native-reference-effective" class="note" role="status">启用后使用最近报价的 EMA 参考，累计至少 20 个报价后生效。</p></div>
 <div class="threshold-field"><label>自动开仓阈值（USD/盎司）<input id="entry" type="number" step="0.01" value="5" min="-100000" max="100000" title="支持负数。“达到或优于”模式按入场价差 ≥ 阈值判断，例如阈值 -15 时，-14 达标，-16 不达标；“等于”模式按比较精度判断。阈值正负不改变所选买卖组合，也不代表交易净收益。"><span id="entry-effective" class="muted">当前生效：未连接</span></label><button id="apply-entry" type="button">应用开仓阈值</button></div>
@@ -145,7 +167,7 @@
 <div class="grid">
 <label>适配器<select id="mt5-adapter"><option value="mcp">MT5 MCP 真实行情（仅纸面）</option><option value="native">Windows MT5 原生终端</option></select></label>
 <label id="mt5-short-symbol-field" hidden>MT5 品种 A<input id="mt5-short-symbol" readonly aria-describedby="mt5-pair-help"></label>
-<label><span id="long-symbol-label">MT5 买入品种</span><input id="mt5-symbol" list="mt5-symbols" placeholder="留空尝试识别，如 XAUUSDm" maxlength="80"><datalist id="mt5-symbols"></datalist></label>
+<label><span id="long-symbol-label">MT5 品种</span><input id="mt5-symbol" list="mt5-symbols" placeholder="留空尝试识别，如 XAUUSDm" maxlength="80"><datalist id="mt5-symbols"></datalist></label>
 <label>目标账号（选填，用于核对）<input id="account" inputmode="numeric" maxlength="30" placeholder="留空先读取，再应用"></label>
 <label>目标服务器（选填，用于核对）<input id="mt5-server" maxlength="120" placeholder="留空先读取，再应用"></label>
 </div>

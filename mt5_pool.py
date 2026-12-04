@@ -475,6 +475,7 @@ class PoolRuntime:
                 self.engine.pause('终端池已连接；核对原账户持仓后可启动')
                 self._disconnect_pair_resources()
                 self.pool=owner;self.config=c;self.pump=owner.pump;self.terminal=None;self.binance=None
+                self.engine.state['control_mode']=c['strategy'].get('control_mode','auto')
                 self.maintenance=owner;self.plan=owner.contexts[owner.chart_key].plan
                 self.engine.multi_pair=True
                 self.engine.broker=PaperBroker() if c['execution']['mode']=='paper' else PoolBroker(sessions,owner.endpoints)

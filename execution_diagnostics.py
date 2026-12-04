@@ -13,6 +13,7 @@ from execution_evidence import reason_code, REASON_LABELS, result_evidence
 from commission_reference import safe_references
 from reference_diagnostics import PROCESS_REFERENCE_DIAGNOSTICS
 from liquidity_guard import safe_evidence as liquidity_evidence
+from entry_completion import safe as completion_evidence
 from quote_health import PROCESS_QUOTE_HEALTH
 from channel_evidence import safe_failure, safe_interruptions, safe_stream_context, stream_evidence
 from pipeline_diagnostics import ObservedRLock, PhaseTrace
@@ -149,7 +150,7 @@ def build_report(state, events):
             '仅含最近200组已持久化执行记录及最近2000条中的执行、启动、暂停白名单事件；导出时正在执行的记录可能尚未完成。',
             '组和订单ID已替换；不含API凭据、账户、服务器、票据、路径或原始错误文本。仍包含价格、数量和交易时间。',
             'signal_spread为组触发价差；quote_spread及quote_context为各腿调用前报价；actual_spread为双边成交均价差，非同时市场报价。',
-            'actual_spread=币安成交均价×记录汇率−MT5成交均价；MT5 配对时分别表示 A、B 两腿。spread_slippage=实际−触发，平仓正偏移通常更不利。跨终端配对的 endpoints 使用 T1、T2 等本次导出内一致的匿名代号，已有组始终在原终端核对和平仓。',
+            'direction=forward 时 actual_spread=A成交均价×汇率−B成交均价；reverse 时取相反数，始终按卖出腿−买入腿归一化；图表统一显示 A−B。MT5 配对时 A、B 均为 MT5 两腿且汇率为1。spread_slippage=实际−触发，平仓正偏移通常更不利。跨终端配对的 endpoints 使用 T1、T2 等匿名代号，已有组始终在原终端核对和平仓。',
             'dispatch_ms是调用交易适配器的本机时间；request_ms包括适配器内部校验及请求，并非纯网络或撮合耗时。',
             'response_received_ms/fill_time_ms为本机收到直接回报时间；reconcile_time_ms为后续查询确认时间。',
             'execution_open/close.elapsed_ms使用单调时钟，含本机同步日志、双腿执行和可能的查询等待，截止组完成确认前；不含最后一次组状态提交。',
@@ -159,11 +160,13 @@ def build_report(state, events):
             'estimated_rebate为用户按手续费比例预计的返佣，非实际到账；net_before_rebate不含该项，net含该项并参与退出判断。'
         ],'groups':[],'orders':[],'events':[]}
     report.update(PROCESS_REFERENCE_DIAGNOSTICS.snapshot())
+    report['notes'].append('entry_source=manual 表示用户点击提交的双腿开仓，不等待自动阈值及报价确认次数；其余执行保护仍适用。runtime.control_mode 为最后持久化控制模式：auto 全自动，manual_entry 手动开仓并自动退出，manual 策略退出关闭。切换模式不自动启动入场；manual_entry_* 和 control_mode_changed 记录相关事件。')
     report['notes'].append('chart_reference 与 mt5_commission_reference 是本进程最近后台读取的脱敏快照，不代表实时平台状态；历史失败请重试后导出。组内 commission_reference 和 commission_estimates 为开仓时锁定的历史费用参考及每手开仓／平仓估算，实际成交费用优先；未取得可靠样本时使用备用配置，返佣仍为用户预计。')
     report['runtime']={**numbers(state,'boot_ms last_start_ms'),**safe_reason(state,'alarm')}
     for key in ('enabled','recovery'):
         if type(state.get(key)) is bool: report['runtime'][key]=state[key]
     if state.get('mode') in ('live','paper'): report['runtime']['mode']=state['mode']
+    if state.get('control_mode') in ('auto','manual_entry','manual'):report['runtime']['control_mode']=state['control_mode']
     if isinstance(state.get('last_pause'),dict): report['runtime']['last_pause']=pause_evidence(state['last_pause'])
     margin=state.get('entry_margin')
     if isinstance(margin,dict):
@@ -183,7 +186,8 @@ def build_report(state, events):
         '币安平仓直接回报为完整FILLED数量但缺少均价时，会做一次有请求超时预算的原订单补查；补查失败保持暂停，已暂停状态不自动恢复。',
         'runtime为本机最后已提交状态，不代表导出时实时持仓；启动/暂停历史受最近2000条事件上限约束。',
         'initial_result保留下单直接回报，valid仅指通过本机字段校验，不代表已确认成交；reconcile.last_query及事件保留查询预算、耗时、固定错误分类和平台数字错误码，不导出原始错误或账号标识。',
-        'query_timeout_ms是适配器请求超时参数，并非严格总耗时上限；多阶段网络请求可能超出该值。1.5秒等敞口配置仍单独决定能否开第二腿。',
+        'query_timeout_ms是适配器请求超时参数，并非严格总耗时上限；多阶段网络请求可能超出该值。串行开仓启用entry_completion_enabled时，第二腿提交总窗口为max_unhedged_ms+entry_recovery_ms，从最初开仓起算，不续期；并发开仓保持原窗口。未知订单仅按原ID查询，手动暂停、请求平仓和重启均撤销补单权限。',
+        'entry_completion记录首腿实际成交价及锁定汇率、第二腿当前报价或盘口均价、原触发价差、允许下限、收紧后的第二腿价格限制和剩余窗口。所有价差均按卖出腿−买入腿归一化；负值仍按大小比较。action=complete表示通过补齐检查，不代表已成交；protective_close表示安排保护平仓，不代表已平。成本为锁定费率及已有回执的估算，Lighter沿用既有盘口成本保护，未对未来资金费作保证。',
         'confirmation为MT5成交核对阶段、各查询返回状态和数量校验字段；has_ticket/has_deal等只表示是否取得编号，不含编号值。first_unconfirmed_query保留第一次未确认的查询；稳定重复事件限频，attempt仍累计实际查询次数。',
         'close_attempts为各平台实际平仓请求次数，retry_limit为每个平台的请求上限；等待报价或查询原订单不占次数。订单close_attempt和slippage_mode记录该次请求计数及普通/保护滑点。close_protection记录发现单边剩余敞口的本机时间和数量，close_halt保留达到重试上限时的平台及剩余数量；后续外部平仓不会抹去这些证据。旧版整轮计数不能还原为每个平台请求次数。',
         'dispatch_mode=parallel表示双边开仓或已配平程序组平仓的两腿意图在一个事务中持久化，再并发调用适配器；同一组close_batch标识同批平仓请求。serial表示串行开仓或逐笔减仓。dispatch_queue_ms为意图全部落盘至该线程调用的单调耗时，last_dispatch_gap_ms为最近一批两个适配器调用的本机时间间隔，不是同时成交保证。未发出的本地拦截记录submitted=false，不计实际请求耗时；线程创建失败须手动重试，报价在落盘后过期则等待新报价。',
@@ -214,7 +218,8 @@ def build_report(state, events):
         if g.get('pair',{}).get('type') in ('mt5_mt5','exchange_mt5'):
             row['pair']={'type':g['pair']['type']}
             if g['pair']['type']=='exchange_mt5': row['pair']['exchange']=g['pair'].get('exchange','binance') if g['pair'].get('exchange','binance') in ('binance','lighter') else 'unknown'
-            if g['pair']['type']=='mt5_mt5': row['direction']=g.get('direction','forward') if g.get('direction','forward') in ('forward','reverse') else 'unknown'
+            row['direction']=g.get('direction','forward') if g.get('direction','forward') in ('forward','reverse') else 'unknown'
+            row['entry_source']='manual' if g.get('entry_source')=='manual' else 'auto'
             if g['pair'].get('endpoints'):
                 row['pair'].update(mode='terminals',endpoints={leg:terminal_alias(ref) for leg,ref in g['pair']['endpoints'].items() if leg in ('binance','mt5')})
         if g.get('quantity_unit')=='lot':
@@ -229,6 +234,10 @@ def build_report(state, events):
         if type(g.get('parameters',{}).get('entry_spread_guard_enabled')) is bool:
             row['parameters']['entry_spread_guard_enabled']=g['parameters']['entry_spread_guard_enabled']
         row['parameters'].update(numbers(g.get('parameters',{}),'entry_spread_slippage_usd'))
+        row['parameters'].update(numbers(g.get('parameters',{}),'entry_recovery_ms entry_completion_slippage_usd'))
+        if type(g.get('parameters',{}).get('entry_completion_enabled')) is bool:
+            row['parameters']['entry_completion_enabled']=g['parameters']['entry_completion_enabled']
+        if isinstance(g.get('entry_completion'),dict):row['entry_completion']=completion_evidence(g['entry_completion'])
         row['parameters'].update(numbers(g.get('parameters',{}),'liquidity_max_usage_percent liquidity_buffer_usd'))
         if type(g.get('parameters',{}).get('liquidity_guard_enabled')) is bool:
             row['parameters']['liquidity_guard_enabled']=g['parameters']['liquidity_guard_enabled']
@@ -300,6 +309,7 @@ def build_report(state, events):
             row['quantity_adjustment']=numbers(o['quantity_adjustment'],'requested adjusted minimum step')
         row['quote_context']={leg:numbers(o.get('quote_context',{}).get(leg,{}),
             'bid ask bid_qty ask_qty time_ms observed_ms source_time_ms') for leg in ('binance','mt5')}
+        if isinstance(o.get('entry_completion'),dict):row['entry_completion']=completion_evidence(o['entry_completion'])
         row['reconcile']=numbers(o.get('reconcile',{}),'attempts started_ms next_ms cancel_attempts')
         rec=o.get('reconcile',{})
         if type(rec.get('cancel_sent')) is bool: row['reconcile']['cancel_sent']=rec['cancel_sent']
@@ -322,6 +332,15 @@ def build_report(state, events):
            'group_opening','group_opened','group_closed','exit_signal','exit_deferred','entry_skipped','close_attempt','entry_recovered','opening_fee_verified'}
     for event in events:
         data=event.get('data') or {}
+        if event.get('kind') in ('control_mode_changed','manual_entry_requested','manual_entry_result'):
+            clean={}
+            if data.get('control_mode') in ('auto','manual_entry','manual'):clean['control_mode']=data['control_mode']
+            if data.get('direction') in ('forward','reverse'):clean['direction']=data['direction']
+            if data.get('state') in ('accepted','submitted','blocked','check_required'):clean['state']=data['state']
+            gid=group_ids.get(data.get('group'))
+            if gid:clean['group']=gid
+            report['events'].append(dict(kind=event['kind'],**numbers(event,'time'),data=clean))
+            continue
         if event.get('kind')=='native_pair_connect':
             stages=('准备连接','初始化 MT5 执行会话','核验卖出品种规格','核验买入品种规格',
                     '读取账户与交易权限','初始化 MT5 行情会话','读取双品种首轮报价','启用行情与后台观察','双品种行情已连接')
@@ -430,6 +449,7 @@ def export_report(path):
     report['market_transport']=transport_snapshot(_CURRENT_TRANSPORT)
     report['pipeline_timing']=pipeline_snapshot()
     report['notes'].append('pipeline_timing与market_transport.receive_timing仅含本机固定操作标签、墙钟时间及单调耗时：接收阶段/解析/盘口应用/通知回调、行情采集、历史写入、REST派发与后台启动/完成、共享锁当前占用及等待者。各阶段保留最近64条慢事件，锁保留96条，REST保留32次完成记录；统计最大值覆盖本对象生命周期。receive包含Socket读取、库内控制帧处理与线程调度等待，不能单独区分平台、代理、网络或本机调度；book_apply旧字段包含回调，新receive_timing分开book与callback。runtime_lock记录外层占用及当前嵌套操作；快照不取得交易锁，不查询平台、不逐报价写数据库。refresh_policy记录提前量、补取间隔与额度预留/退避决策；仅在报价老化或缺失时加快补取，实际派发仍受原额度硬限制及单飞约束，不保证填满所有灰带。报价仍用原接收时间与原有效性限制，不使用新请求时间刷新旧行情。记录跨段不能证明因果；重新连接清空行情诊断，锁诊断随进程清空，淘汰与旧版证据不能追补。')
+    report['notes'].append('refresh_policy.urgent 表示报价已失效后的恢复补取：Lighter 日常补取保留12个普通查询位，恢复时保留6个；原普通/交易优先硬额度及退避不变。dispatch_progress保留Lighter本机SDK、签名/发送阶段及已有私有成交推送到达时间；后续核对复用仍在运行的原发送记录，不重发、不增加查询。仅保留本会话最近128次发送，重启或淘汰后不追补；stage为采样瞬间状态，时间差包含本机调度，不能单独确定平台或代理耗时。')
     report['connection']=connection_snapshot()
     if report['connection'].get('exchange')=='lighter':
         from lighter_broker import REQUEST_BUDGET

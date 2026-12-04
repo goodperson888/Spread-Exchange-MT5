@@ -293,7 +293,8 @@ class Binance:
         return sum(qty for price, qty in rows if price <= limit)
 
     def order_args(self, order, spec):
-        side='SELL' if order['action']=='open' else 'BUY'
+        short=order.get('position_side','SHORT')=='SHORT'
+        side='SELL' if short==(order['action']=='open') else 'BUY'
         tick=Decimal(spec['filters']['PRICE_FILTER']['tickSize'])
         limit=Decimal(str(order['limit']))
         price=(limit/tick).to_integral_value(rounding=ROUND_CEILING if side=='SELL' else ROUND_FLOOR)*tick
@@ -302,7 +303,7 @@ class Binance:
                   newClientOrderId=order.get('id') or 'check'+uuid.uuid4().hex[:24],newOrderRespType='RESULT')
         if self.position_mode=='hedge':
             args['positionSide']=str(order.get('position_side') or 'SHORT').upper()
-        elif side=='BUY':
+        elif order['action']=='close':
             args['reduceOnly']='true'
         return args
 

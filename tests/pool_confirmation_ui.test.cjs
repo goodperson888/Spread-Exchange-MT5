@@ -53,6 +53,18 @@ test('pool shared controls translate into both persisted directions and keep pro
  assert.equal(f.pool.hasDraft(),false);
 });
 
+test('pool completion overrides persist booleans and zero tolerance independently',async()=>{
+ const f=fixture();
+ f.edit('entry_completion_enabled','false','select');
+ f.edit('entry_recovery_ms','2000');f.edit('entry_completion_slippage_usd','0');
+ await f.pool.save();
+ const rule=f.calls[0].body.pool.rules['a~b'];
+ assert.equal(rule.entry_completion_enabled,false);assert.equal(rule.entry_recovery_ms,2000);
+ assert.equal(rule.entry_completion_slippage_usd,0);
+ assert.equal(f.config.strategy.entry_completion_enabled,true);
+ assert.equal(f.config.strategy.entry_recovery_ms,5000);
+});
+
 test('pool legacy confirmation selection survives changing allowed buy/sell combinations before save',async()=>{
  const f=fixture();f.edit('direction_mode','auto','select');await f.pool.save();
  const r=f.calls[0].body.pool.rules['a~b'];

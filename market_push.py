@@ -242,7 +242,7 @@ class QuotePump:
         return min(self.config['execution']['poll_ms'],self.config['execution'].get('mt5_quote_poll_ms',50)
                    if self.config['mt5']['adapter']=='native' else self.config['execution']['poll_ms'])
 
-    def _refresh_settings(self,interval,age,skew):
+    def _refresh_settings(self,interval,age,skew,*,urgent=False):
         """Recovery-only acceleration; reserve ordinary reads as well as trade slots."""
         status=self.rest_fallback.status(interval)
         lead=min(max(500,status.get('request_ms',0)+100),min(age,skew)*.75)
@@ -250,11 +250,13 @@ class QuotePump:
         if getattr(self.exchange,'name','')=='Lighter':
             from lighter_broker import REQUEST_BUDGET
             budget=REQUEST_BUDGET.status()
-            # At most 34 of 46 ordinary slots; account/history checks keep 12.
-            allowed=not budget['backoff_ms'] and budget['used']<max(0,budget['read_limit']-12)
-            reason='BACKOFF' if budget['backoff_ms'] else 'RESERVE' if not allowed else 'RECOVERY'
+            # Invalid quotes may use six recovery slots. Keep six ordinary
+            # reads plus the original ten priority slots for accounts/orders.
+            reserve=6 if urgent else 12
+            allowed=not budget['backoff_ms'] and budget['used']<max(0,budget['read_limit']-reserve)
+            reason='BACKOFF' if budget['backoff_ms'] else 'RESERVE' if not allowed else 'RECOVERY_PRIORITY' if urgent else 'RECOVERY'
             interval=min(interval,max(.25,min(1,min(age,skew)/2000)))
-            policy.update(budget_used=budget['used'],budget_read_limit=budget['read_limit'],reserved_reads=12,
+            policy.update(budget_used=budget['used'],budget_read_limit=budget['read_limit'],reserved_reads=reserve,urgent=urgent,
                           budget_backoff_ms=budget['backoff_ms'],interval_ms=round(interval*1000),allowed=bool(allowed))
         policy['reason']=reason
         self.refresh_policy=policy
@@ -343,7 +345,7 @@ class QuotePump:
             self.refresh_trigger='WS_UNAVAILABLE'
             self.binance_transport = 'REST 回退'
             if background:
-                rest_interval,allowed,_lead=self._refresh_settings(rest_interval,age,c['strategy']['max_clock_skew_ms'])
+                rest_interval,allowed,_lead=self._refresh_settings(rest_interval,age,c['strategy']['max_clock_skew_ms'],urgent=True)
                 self.refresh_policy['needed']=True
                 market,error=self.rest_fallback.read(rest_interval,allowed=allowed)
                 if error:
@@ -367,7 +369,7 @@ class QuotePump:
             headroom=min(500,age/4,skew/4)
             # Consult only local budget/timing caches, never a platform here.
             if background and a_at<b_at:
-                rest_interval,allowed,headroom=self._refresh_settings(rest_interval,age,skew)
+                rest_interval,allowed,headroom=self._refresh_settings(rest_interval,age,skew,urgent=remaining<0)
                 self.refresh_policy['needed']=bool(-1000<=checked-b_at<=age and remaining<=headroom)
             # Prepare one throttled background read before the older exchange
             # leg fails alignment. Never wait here or replace a usable WS book.

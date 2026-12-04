@@ -110,6 +110,37 @@ class SDKTimingTests(unittest.IsolatedAsyncioTestCase):
 
 
 class PublicReceiveTimingTests(unittest.TestCase):
+    def test_mutation_timeout_keeps_original_future_and_reports_timeout(self):
+        from concurrent.futures import TimeoutError as FutureTimeout
+        from trading_brokers import ApiError
+        session=SDKSession.__new__(SDKSession);session.pending=set();session.loop=object()
+        future=Mock();future.result.side_effect=FutureTimeout()
+        coro=asyncio.sleep(0)
+        try:
+            with patch('lighter_broker.asyncio.run_coroutine_threadsafe',return_value=future):
+                with self.assertRaises(ApiError) as caught:session.call(coro,timeout=.01,mutation=True)
+            self.assertEqual(caught.exception.code,'TIMEOUT');self.assertEqual(caught.exception.kind,'timeout')
+            self.assertTrue(caught.exception.uncertain);future.cancel.assert_not_called()
+        finally:coro.close()
+
+    def test_late_sdk_timings_and_dispatch_stage_survive_later_order_query(self):
+        from lighter_broker import Lighter,client_index
+        from test_exchange_venues import row
+        from execution_evidence import result_evidence
+        order=intent();p=order_plan(order,spec());index=client_index(123,order['id'])
+        p['_progress']=dict(stage='awaiting_fill',started_ms=1000,sdk_started_ms=1001,
+            send_started_ms=1004,send_completed_ms=2500,sdk_completed_ms=2501,terminal_received_ms=6000)
+        p['_evidence']=dict(lighter_sign_ms=3,lighter_send_tx_ms=1496,lighter_sdk_send_ms=1500)
+        session=SDKSession.__new__(SDKSession);session.order_progress={(p['market_index'],index):p}
+        session.call=Mock(return_value=row(client_order_index=index));session.find=Mock(return_value=object())
+        broker=Lighter(dict(account_index=123));broker.sdk=Mock(return_value=session);broker.spec=Mock(return_value=spec())
+        result=broker.query(order)
+        self.assertEqual(result['status'],'done');self.assertEqual(result['timings']['lighter_send_tx_ms'],1496)
+        self.assertEqual(result['dispatch_progress']['terminal_received_ms'],6000)
+        p['_progress']['private_value']='SECRET';clean=result_evidence(dict(result,dispatch_progress=p['_progress']))
+        self.assertNotIn('SECRET',json.dumps(clean));self.assertNotIn('private_value',clean['dispatch_progress'])
+        session.call.assert_called_once();session.find.assert_called_once()
+
     def test_receive_clock_is_captured_before_json_parse_and_keeps_source_identity(self):
         stream=LighterBookTicker(92);clock=[10.];socket=Mock()
         frame=dict(type='subscribed/order_book',channel='order_book:92',timestamp=1000,

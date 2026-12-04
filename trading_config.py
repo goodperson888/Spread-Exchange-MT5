@@ -8,6 +8,7 @@ from liquidation_risk import validate_alerts
 from pair_instruments import native_pair, short_symbol, pool_pair
 from entry_confirmation import DEFAULTS as CONFIRMATION_DEFAULTS
 from liquidity_guard import DEFAULTS as LIQUIDITY_DEFAULTS
+from entry_completion import DEFAULTS as COMPLETION_DEFAULTS
 
 REBATE_FIELDS=('binance_rebate_percent','mt5_rebate_percent')
 
@@ -40,7 +41,19 @@ def validate_proxy_url(value):
 def validate(c):
     for k,v in CONFIRMATION_DEFAULTS.items(): c['strategy'].setdefault(k,v)
     s=c['strategy']
+    s.setdefault('control_mode','auto')
+    s.setdefault('direction_mode','forward')
+    s.setdefault('entry_lower_usd',-5)
+    if s['control_mode'] not in ('auto','manual_entry','manual'):
+        raise ValueError('交易控制模式无效')
+    mode=s['direction_mode'];lower=s['entry_lower_usd']
+    if mode not in ('forward','reverse','auto'): raise ValueError('组合买卖模式无效')
+    if isinstance(lower,bool) or not isinstance(lower,(int,float)) or not math.isfinite(lower) or not -100000<=lower<=100000:
+        raise ValueError('买入 A／卖出 B 的开仓下限必须在 -100000～100000 之间')
+    if mode=='auto' and lower>s['entry_spread_usd']:
+        raise ValueError('自动选择买卖组合时，下限不能大于上限；允许相等、零和负数')
     for k,v in LIQUIDITY_DEFAULTS.items(): s.setdefault(k,v)
+    for k,v in COMPLETION_DEFAULTS.items(): s.setdefault(k,v)
     if type(s['exit_confirmation_ticks']) is not int or not 1<=s['exit_confirmation_ticks']<=1000:
         raise ValueError('止盈连续新报价次数必须为 1～1000 的整数')
     for direction in ('forward','reverse'):
@@ -114,7 +127,7 @@ def validate(c):
     if s['exit_mode'] not in ('group', 'basket') or s['target_mode'] not in ('contraction', 'absolute'):
         raise ValueError('退出方式无效')
     for k in ('require_net_profit', 'group_loss_enabled', 'total_loss_enabled', 'grid_enabled',
-              'dynamic_reference_enabled', 'rollover_guard_enabled', 'liquidity_guard_enabled'):
+              'dynamic_reference_enabled', 'rollover_guard_enabled', 'liquidity_guard_enabled', 'entry_completion_enabled'):
         if type(s[k]) is not bool:
             raise ValueError(k+' 必须是开关')
     if type(s['entry_spread_guard_enabled']) is not bool:
@@ -130,6 +143,7 @@ def validate(c):
         'rollover_utc_hour': (0, 23), 'rollover_utc_minute': (0, 59),
         'rollover_guard_minutes': (0, 720),
         'max_clock_skew_ms': (0, 5000), 'max_unhedged_ms': (100, 30000), 'max_slippage_usd': (0.01, 1000),
+        'entry_recovery_ms': (0, 30000), 'entry_completion_slippage_usd': (0, 1000),
         'unwind_slippage_usd': (0.01, 1000),
         'entry_spread_slippage_usd': (0.01, 1000),
         'liquidity_max_usage_percent': (1, 100), 'liquidity_buffer_usd': (0, 1000),

@@ -4,6 +4,7 @@ import re
 import uuid
 from pair_instruments import pair_info,pool_pair
 from entry_confirmation import DEFAULTS as CONFIRMATION_DEFAULTS
+from entry_completion import DEFAULTS as COMPLETION_DEFAULTS
 
 
 def capture(config):
@@ -77,6 +78,9 @@ def activate(config, profile):
     # Older saved profiles may predate newly added strategy controls.
     c['strategy']=copy.deepcopy(config.get('strategy',{}));c['strategy'].update(copy.deepcopy(profile.get('strategy',{})))
     saved_strategy=profile.get('strategy',{})
+    c['strategy'].update({k:copy.deepcopy(saved_strategy.get(k,v)) for k,v in COMPLETION_DEFAULTS.items()})
+    if 'entry_completion_slippage_usd' not in saved_strategy:
+        c['strategy']['entry_completion_slippage_usd']=saved_strategy.get('max_slippage_usd',c['strategy'].get('max_slippage_usd',.5))
     c['strategy'].update({k:copy.deepcopy(saved_strategy.get(k,v)) for k,v in CONFIRMATION_DEFAULTS.items()})
     c['strategy']['entry_spread_guard_enabled']=saved_strategy.get('entry_spread_guard_enabled',False)
     c['strategy']['entry_spread_slippage_usd']=saved_strategy.get('entry_spread_slippage_usd',

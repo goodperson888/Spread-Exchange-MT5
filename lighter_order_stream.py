@@ -124,6 +124,8 @@ class LighterOrderStream:
                 # not replace it while the submit HTTP call is still returning.
                 if entry['row'] is None:
                     entry['row'] = dict(row)
+                    progress=entry['plan'].get('_progress')
+                    if isinstance(progress,dict):progress['terminal_received_ms']=int(time.time()*1000)
                     self.terminal_updates += 1
                     entry['event'].set()
 

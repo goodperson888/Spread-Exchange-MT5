@@ -38,6 +38,7 @@ from execution_latency import PROCESS_LATENCY
 from exit_observations import PROCESS_EXIT_OBSERVATIONS
 from entry_observations import PROCESS_ENTRY_OBSERVATIONS
 from entry_confirmation import DEFAULTS as CONFIRMATION_DEFAULTS
+from entry_completion import DEFAULTS as COMPLETION_DEFAULTS
 import exchange_fee_reference
 from entry_economics import estimate as estimate_entry_economics
 from execution_diagnostics import export_report,register_transport,register_connection,register_runtime_lock
@@ -51,7 +52,7 @@ from quote_health import PROCESS_QUOTE_HEALTH
 from entry_preflight import EntryPreflight
 from liquidation_risk import BinanceRiskMonitor, risk_snapshot
 from native_pair import NativePairRuntime, settings_for
-from pair_instruments import native_pair, pool_pair, pair_info, short_symbol, direction_quote
+from pair_instruments import native_pair, pool_pair, pair_info, short_symbol, direction_quote, position_side, reverse_pair, entry_direction
 from mt5_pool import PoolRuntime
 import pair_profiles
 
@@ -387,6 +388,7 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
             self.maintenance = new_maintenance
             self.external_close_status = None
             self.plan, self.config, self.engine.broker = new_plan, config, broker
+            self.engine.state['control_mode']=config['strategy'].get('control_mode','auto')
             self.latency.reset(mode)
             PROCESS_EXIT_OBSERVATIONS.reset(mode)
             PROCESS_ENTRY_OBSERVATIONS.reset(mode)
@@ -786,9 +788,11 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
             return True
         near = float(q.get('entry', -float('inf'))) >= float(threshold) - preflight.NEAR_USD
         if near:
+            reverse=q.get('_spread_direction')=='reverse'
             preflight.update(dict(key=q.get('key'), symbol=self.config['symbol'],
                                   position_mode=self.binance.position_mode,
-                                  price=float(q['binance']['bid']), qty=float(self.plan['qty'])))
+                                  price=float(q['binance']['ask' if reverse else 'bid']), qty=float(self.plan['qty']),
+                                  position_side='LONG' if reverse else 'SHORT'))
         status = preflight.status()
         if near and not status['ready']:
             labels={'waiting':'等待开仓预检','checking':'开仓预检中','expired':'开仓预检已过期','failed':'开仓预检失败'}
@@ -843,10 +847,15 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
                 return
             self.quote = q
             forward_threshold=q.get('entry_threshold',c['strategy']['entry_spread_usd'])
-            if self.entry_preflight and q.get('entry', -float('inf')) >= forward_threshold - self.entry_preflight.NEAR_USD:
-                self.entry_preflight.update(dict(key=q.get('key'), symbol=c['symbol'],
-                                                  position_mode=self.binance.position_mode,
-                                                  price=float(q['binance']['bid']), qty=float(self.plan['qty'])))
+            if self.entry_preflight:
+                mode=c['strategy'].get('direction_mode','forward')
+                direction=entry_direction(c,q,self.engine.active()) or ('reverse' if mode=='reverse' or
+                    (mode=='auto' and q['entry']<forward_threshold-self.entry_preflight.NEAR_USD and
+                     q['exit']<=c['strategy'].get('entry_lower_usd',-5)+self.entry_preflight.NEAR_USD) else 'forward')
+                projected=direction_quote(q,{'direction':direction})
+                threshold=-c['strategy'].get('entry_lower_usd',-5) if direction=='reverse' else forward_threshold
+                if c['strategy'].get('control_mode','auto')!='auto':threshold=projected['entry']
+                self._entry_preflight_guard(projected,threshold)
             if c['mt5']['adapter']=='native':
                 account_error = self._account_health_error()
                 if account_error and self.engine.state.get('enabled'):
@@ -947,7 +956,7 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
             incoming['costs']['binance_taker_percent']=effective['costs']['binance_taker_percent']
         return incoming != effective
 
-    def _mt5_entry_margin_check(self, config, terminal):
+    def _mt5_entry_margin_check(self, config, terminal, direction=None):
         """Read-only opening budget; never a connection or closing gate.
 
         Check exactly one configured group, not the entire unused lot cap.
@@ -974,7 +983,15 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
             return report
         # Transport and account-identity errors remain connection failures.
         # A successful native reply with an unavailable margin is advisory.
-        margin=terminal.call('margin',lots=lots)
+        mode=config['strategy'].get('direction_mode','forward')
+        directions=(direction,) if direction else ('forward','reverse') if mode=='auto' else (mode,)
+        margins=[terminal.call('margin',lots=lots,**({'native_position_side':1} if d=='reverse' else {})) for d in directions]
+        try:
+            if any(not isinstance(x,dict) or any(isinstance(x.get(k),bool) for k in ('required','available')) for x in margins):return report
+            values=[(float(x['required']),float(x['available'])) for x in margins]
+            if not all(math.isfinite(a) and math.isfinite(b) and a>0 for a,b in values):return report
+            margin=dict(required=max(a for a,b in values),available=min(b for a,b in values))
+        except (ValueError,TypeError,KeyError):return report
         try:
             if not isinstance(margin,dict): return report
             if any(isinstance(margin.get(k),bool) for k in ('required','available')): return report
@@ -1026,6 +1043,62 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
             self.engine.pause()
             return self.snapshot()
 
+    def set_control_mode(self,mode):
+        with lock_scope(self.lock,'control_mode'):
+            if mode not in ('auto','manual_entry','manual'):raise ValueError('交易控制模式无效')
+            if any(g['status'] in ('opening','closing','unwinding') for g in self.engine.active()):
+                raise ValueError('双腿正在执行，请等待本次操作完成后切换模式')
+            saved=load_config()
+            if self.connected and pair_key(saved)!=pair_key(self.config):raise ValueError('当前组合已变化，请先重新连接')
+            self.engine.pause('交易控制模式已切换；自动开仓须另行点击启动')
+            saved['strategy']['control_mode']=mode
+            validate_trading(saved);write_config(saved)
+            if self.config:
+                self.config['strategy']['control_mode']=mode
+                for ctx in getattr(getattr(self,'pool',None),'contexts',{}).values():
+                    ctx.config['strategy']['control_mode']=mode
+            self.engine.state['control_mode']=mode
+            self.engine.exit_confirmations.reset()
+            self.engine.save('control_mode_changed',{'control_mode':mode})
+            self.market_wake.set()
+            return self.snapshot()
+
+    def manual_open(self,body):
+        with lock_scope(self.lock,'manual_open'):
+            request_id=body.get('request_id')
+            previous=self.engine.state.get('manual_requests',{}).get(request_id) if isinstance(request_id,str) else None
+            if previous:return {**self.snapshot(),'manual_entry':copy.deepcopy(previous)}
+            if not self.connected or not self.reconciled:raise ValueError('请先连接并完成持仓对账')
+            if self.engine.state['recovery']:raise ValueError('持仓或原订单仍待核对，暂不能开仓')
+            if self.config_changed(load_config()):raise ValueError('保存的配置尚未连接生效，请先重新连接')
+            config=self.config;p=self.plan;direction=body.get('direction')
+            if direction not in ('forward','reverse'):raise ValueError('请选择明确的买卖组合')
+            if getattr(self,'pool',None):
+                edge=body.get('edge');ctx=self.pool.contexts.get(edge)
+                if ctx is None:raise ValueError('请选择图表中的固定终端对')
+                config,p=ctx.config,ctx.plan
+                code,reason=self.pool.block_info(ctx,direction)
+                if reason:raise ValueError(reason)
+                q=self.pool.pump.for_key(pair_key(config))
+            else:
+                q=self._execution_quote()
+                if config['execution']['mode']=='live':
+                    error=self._account_health_error()
+                    if error:raise ValueError(error)
+                    if native_pair(config):margin=self._native_margin(direction)
+                    else:
+                        mode=self.binance.position_mode
+                        if self.binance.refresh_position_mode()!=mode:
+                            self.reconciled=False;raise ValueError('交易所持仓模式变化，请重新连接并对账')
+                        margin=self._mt5_entry_margin_check(config,self.terminal,direction)
+                    self.engine.state['entry_margin']=margin
+                    if not margin['ready']:raise ValueError(margin['message'])
+            if body.get('key')!=pair_key(config):raise ValueError('图表组合已变化，请查看当前组合后重新点击')
+            if config['strategy'].get('control_mode','auto')=='auto':raise ValueError('请先切换到手动开仓模式')
+            receipt=self.engine.manual_open(config,p,q,direction,request_id,body.get('requested_ms'))
+            self.market_wake.set()
+            return {**self.snapshot(),'manual_entry':copy.deepcopy(receipt)}
+
     def apply_exit_rules(self, body):
         with lock_scope(self.lock,'exit_rules'):
             if not self.connected:raise ValueError('请先连接双边行情')
@@ -1067,7 +1140,7 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
             saved = load_config()
             if pair_key(saved)!=pair_key(self.config): raise ValueError('当前组合已变化，请重新连接后应用')
             changes={'entry_spread_usd':threshold}
-            if native_pair(self.config) and entry_lower_usd is not None:
+            if entry_lower_usd is not None:
                 if isinstance(entry_lower_usd,bool) or not str(entry_lower_usd).strip(): raise ValueError('请填写反向开仓下限')
                 try: changes['entry_lower_usd']=float(entry_lower_usd)
                 except (TypeError,ValueError): raise ValueError('反向开仓下限必须是数字') from None
@@ -1080,22 +1153,26 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
             self.market_meta['strategy_trigger'] = '报价事件驱动；开仓阈值已应用'
             return self.snapshot()
 
-    def close_group(self, group=None, reason='用户请求平仓'):
+    def close_group(self, group=None, reason='用户请求平仓', *, key=None):
         with lock_scope(self.lock,'manual_close'):
             if self.config and self.config['execution']['mode']=='live' and not self.reconciled:
                 raise ValueError('请先完成持仓对账，再请求平仓')
             if not self.quote:
                 raise ValueError('尚无可用报价，不能请求平仓')
+            ids=[g['id'] for g in self.engine.active() if (group is None or g['id']==group) and (key is None or g['key']==key)]
+            if key is not None and not ids:raise ValueError('当前图表终端对没有可平仓交易组，请刷新持仓')
             for g in self.engine.active():
-                if group is None or g['id']==group:
+                if g['id'] in ids:
                     quote=self._pool_execution_quote(g) if getattr(self,'pool',None) else self.quote
                     g['exit_signal']=direction_quote(quote,g).get('exit') if quote else None
-            self.engine.request_close(group, reason)
+            if key is None:self.engine.request_close(group, reason)
+            else:
+                for gid in ids:self.engine.request_close(gid, reason)
             # One immediate attempt; the background loop performs retries.
             if getattr(self,'pool',None): self._pool_poll()
             else:self.engine.tick(self.config, self.plan, self.quote)
             result=self.snapshot()
-            targets=[g for g in self.engine.state['groups'] if group is None or g['id']==group]
+            targets=[g for g in self.engine.state['groups'] if g['id'] in ids]
             if any(self.engine.uncertain(g) for g in targets):
                 result['message']='平仓请求已记录；正在核对未确认成交，确认后才继续双边平仓。当前尚未双平，请勿把未知数量当作零。'
             elif any(g['status']=='attention' for g in targets):
@@ -1236,7 +1313,7 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
                 if qty<=1e-8:
                     if actual: return False
                     continue
-                if (not actual or actual.get('side')!=0
+                if (not actual or actual.get('side')!=position_side(group,'mt5')
                         or actual.get('magic')!=self.config['execution']['magic']
                         or actual.get('comment')!=order['id']
                         or abs(float(actual['lots'])*group['contract']-qty)>1e-7):
@@ -1312,8 +1389,11 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
                     order['result']['position'] = str(by_comment[order['id']]['ticket'])
 
             # One-way mode returns a signed BOTH amount. Hedge Mode returns
-            # separate LONG/SHORT rows; this strategy owns only SHORT.
+            # Compare both sides independently; a net total can hide an
+            # unrelated opposite position in Hedge Mode.
             position_mode=getattr(self.binance, 'position_mode', 'one_way')
+            expected_long=sum(self.engine.amounts(g)['binance'] for g in self.engine.active() if reverse_pair(g))
+            expected_short=expected_b-expected_long
             if position_mode=='hedge':
                 long_qty=sum(abs(float(x.get('positionAmt',0))) for x in positions if x.get('positionSide')=='LONG')
                 short_qty=sum(abs(float(x.get('positionAmt',0))) for x in positions if x.get('positionSide')=='SHORT')
@@ -1325,10 +1405,12 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
                 short_qty=0
                 other_qty=0
                 signed_bqty=sum(float(x.get('positionAmt', 0)) for x in positions)
-            bad_mt5 = any(int(x.get('side', -1)) != 0 or (x.get('comment') not in expected_comments and str(x['ticket']) not in imported_tickets)
+            expected_sides={o['id']:position_side(g,'mt5') for g in self.engine.active() for o in self.engine.state['orders']
+                            if o['group']==g['id'] and o['leg']=='mt5' and o['action']=='open'}
+            bad_mt5 = any(int(x.get('side', -1)) != expected_sides.get(x.get('comment'),0) or (x.get('comment') not in expected_comments and str(x['ticket']) not in imported_tickets)
                           for x in managed_mt5)
             bad_mt5 = bad_mt5 or not self._strategy_tickets_match(mt5['positions'])
-            binance_mismatch=(long_qty>0.000001 or other_qty>0.000001 or abs(short_qty-expected_b)>0.000001) if position_mode=='hedge' else abs(signed_bqty + expected_b)>0.000001
+            binance_mismatch=(abs(long_qty-expected_long)>0.000001 or other_qty>0.000001 or abs(short_qty-expected_short)>0.000001) if position_mode=='hedge' else abs(signed_bqty-expected_long+expected_short)>0.000001
             if open_orders or binance_mismatch or abs(lots - expected_m) > .0000001 or bad_mt5:
                 self.engine.pause('账户持仓与本策略日志不一致，禁止自动处理；请人工核对')
                 monitor=getattr(self,'external_monitor',None)
@@ -1341,7 +1423,7 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
                     raise ValueError('双边平台当前空仓，但本机仍有未结束交易记录；已请求后台核对原订单和平仓成交。请等待状态刷新，回补完成后再启动；若持续等待，请导出执行诊断。')
                 details = []
                 if open_orders: details.append('币安存在未完成委托')
-                if binance_mismatch: details.append('币安持仓模式、空头方向或数量不符')
+                if binance_mismatch: details.append('币安持仓模式、方向或数量不符')
                 if abs(lots - expected_m) > .0000001 or bad_mt5: details.append('MT5 持仓数量、方向或注释不符')
                 raise ValueError('实际持仓与本策略日志不一致：' + '；'.join(details) + '。手工仓位可在“已有持仓管理”中预览接管，无需先平仓')
             
@@ -1379,7 +1461,8 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
             quote_wait=self.pump.waiting_snapshot() if isinstance(getattr(self,'pump',None),QuotePump) else None
             depth_provider=getattr(self.engine,'depth_provider',None)
             close_book=None
-            if depth_provider and any(g['status']!='closed' and g.get('pair',{}).get('exchange')=='lighter' for g in st['groups']):
+            if depth_provider and (display_config and display_config.get('pair',{}).get('exchange')=='lighter' or
+                    any(g['status']!='closed' and g.get('pair',{}).get('exchange')=='lighter' for g in st['groups'])):
                 try:close_book=depth_provider()
                 except Exception:pass
             for group in st['groups']:
@@ -1399,8 +1482,17 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
                             self.engine.amounts(group),now_ms(),valid=bool(self.connected and self.reconciled and
                                 not quote_wait and not st.get('recovery') and group_quote and
                                 group.get('key')==group_quote.get('key') and not self.engine.uncertain(group)))
+            from manual_entry_preview import preview as manual_entry_preview
+            preview_plan=self.pool.contexts[self.pool.chart_key].plan if getattr(self,'pool',None) else self.plan
+            reference=getattr(self.engine,'commission_references',{}).get(pair_key(display_config),
+                getattr(self.engine,'commission_reference',{})) if display_config else {}
+            entry_preview=manual_entry_preview(display_config,preview_plan,quote,close_book,now_ms(),
+                available=bool(self.connected and self.reconciled and not quote_wait and not st.get('recovery')),
+                references=reference.get('legs',{}) if display_config and reference.get('key')==pair_key(display_config) else {},
+                orders=st['orders'],groups=st['groups'])
             return {
                 'connected': self.connected, 'last_error': self.last_error,
+                'control_mode':(display_config or saved_config)['strategy'].get('control_mode','auto'),
                 'connection_attempt': self._connection_status(),
                 'exchange_connection': copy.deepcopy(getattr(self,'exchange_connection',None)) if not native_pair(display_config or saved_config) else None,
                 'pair':pair_info(display_config or saved_config),
@@ -1410,6 +1502,7 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
                 'state': st, 'events': events,
                 'entry_evaluation': PROCESS_ENTRY_OBSERVATIONS.summary(pair_key(display_config)) if display_config else {},
                 'entry_economics': self._entry_economics(display_config,quote),
+                'manual_entry_preview':entry_preview,
                 'auto_values': {**self.market_meta, **({'mt5_transport':self.pump.mt5_transport, 'binance_transport':self.pump.binance_transport,
                     'exchange_stream_status':self.market_stream.status() if hasattr(getattr(self,'market_stream',None),'status') else {}} if getattr(self,'pump',None) else {})},
                 'position_report': self.position_report,
@@ -1417,8 +1510,11 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
                 'strategy_runtime': {'entry_spread_usd': display_config['strategy']['entry_spread_usd'],
                                      'entry_confirmation': self.engine.entry_confirmations.snapshot(pair_key(display_config),max_age_ms=display_config['strategy']['max_quote_age_ms']),
                                      **{k:display_config['strategy'].get(k,v) for k,v in CONFIRMATION_DEFAULTS.items()},
+                                     **{k:display_config['strategy'].get(k,v) for k,v in COMPLETION_DEFAULTS.items()},
+                                     'max_unhedged_ms':display_config['strategy']['max_unhedged_ms'],
                                      'entry_lower_usd':display_config['strategy'].get('entry_lower_usd',-5),
                                      'direction_mode':display_config['strategy'].get('direction_mode','forward'),
+                                     'control_mode':display_config['strategy'].get('control_mode','auto'),
                                      'dynamic_reference_enabled':display_config['strategy'].get('dynamic_reference_enabled',False),
                                      'reference_window_minutes':display_config['strategy'].get('reference_window_minutes',240),
                                      'entry_deviation_usd':display_config['strategy'].get('entry_deviation_usd',0),
@@ -1522,6 +1618,8 @@ def load_config():
         strategy['entry_spread_guard_enabled']=False
     if 'entry_spread_slippage_usd' not in saved.get('strategy',{}):
         strategy['entry_spread_slippage_usd']=strategy.get('max_slippage_usd',0.5)
+    if 'entry_completion_slippage_usd' not in saved.get('strategy',{}):
+        strategy['entry_completion_slippage_usd']=strategy.get('max_slippage_usd',0.5)
     legacy_paper = config.get('mt5', {}).get('adapter') == 'paper' and (
         config['mt5'].get('account') == 'PAPER-MT5' or config['mt5'].get('server') == 'local-paper')
     if legacy_paper:
@@ -2083,6 +2181,12 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/api/trading/pause':
                 self.send_json({'ok': True, **TRADING.pause()})
                 return
+            if path == '/api/trading/control-mode':
+                self.send_json({'ok':True,**TRADING.set_control_mode(body.get('control_mode'))})
+                return
+            if path == '/api/trading/manual-open':
+                self.send_json({'ok':True,**TRADING.manual_open(body)})
+                return
             if path == '/api/trading/exit-rules':
                 self.send_json({'ok': True, **TRADING.apply_exit_rules(body)})
                 return
@@ -2093,7 +2197,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/api/trading/close':
                 group = body.get('group')
                 self.send_json({'ok': True, **TRADING.close_group(str(group) if group else None,
-                                                                   str(body.get('reason') or '用户请求平仓'))})
+                                                                   str(body.get('reason') or '用户请求平仓'),key=body.get('key'))})
                 return
             if path == '/api/trading/reconcile':
                 self.send_json({'ok': True, **TRADING.reconcile()})

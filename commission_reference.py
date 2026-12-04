@@ -138,7 +138,7 @@ def fee_rate(group, leg, action):
     basis=group['opened_ms'] if 'opened_ms' in group else int(time.time()*1000)
     if ref.get('symbol') != expected or not finite(checked) or not 0 <= basis-checked <= MAX_AGE_MS:
         return fallback
-    side = position_side(group, leg) if native_pair({'pair':group.get('pair', {})}) else 0
+    side = position_side(group, leg)
     if action == 'close': side = 1-side
     row = ref.get('profiles', {}).get(action+'_'+str(side), {})
     rate = row.get('rate')

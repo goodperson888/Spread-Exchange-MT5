@@ -14,6 +14,7 @@ from trading_engine import Engine
 from trading_config import pair_key
 import opening_costs
 import close_cause
+from pair_instruments import reverse_pair, position_side, order_sells
 
 
 def number(value, field='成交数值'):
@@ -68,7 +69,7 @@ def opening_position(order, current, magic):
     return matches[0] if matches else ''
 
 
-def observed(config, mode, positions, mt5):
+def observed(config, mode, positions, mt5, state=None):
     if not isinstance(positions,list) or not isinstance(mt5,dict): raise ValueError('持仓数据不完整')
     account = mt5.get('account',{})
     if (str(account.get('account')) != str(config['mt5']['account']) or
@@ -77,15 +78,19 @@ def observed(config, mode, positions, mt5):
     if not isinstance(mt5.get('positions'),list) or not isinstance(mt5.get('orders'),list):
         raise ValueError('MT5 持仓或挂单数据不完整')
     if mode not in ('hedge','one_way'): raise ValueError('币安持仓模式未知')
+    directions={g.get('direction','forward') for g in (state or {}).get('groups',[]) if g['status']!='closed'}
+    if len(directions)>1:raise ValueError('交易组混合方向，需人工核对')
+    reverse=directions=={'reverse'}
+    expected_side='LONG' if reverse else 'SHORT'
     qty = 0.
     for p in positions:
         if p.get('symbol') != config['symbol']: raise ValueError('币安持仓品种不符')
         value = number(p['positionAmt']); side = p.get('positionSide')
         if mode=='hedge':
-            if value and (side!='SHORT' or value>0): raise ValueError('币安存在其他方向持仓')
-        elif side!='BOTH' or value>0:
+            if value and (side!=expected_side or (value<0 if reverse else value>0)): raise ValueError('币安存在其他方向持仓')
+        elif side!='BOTH' or (value<0 if reverse else value>0):
             raise ValueError('币安存在其他方向持仓')
-        qty -= value
+        qty += value if reverse else -value
     current = {}
     for p in mt5['positions']:
         if p.get('symbol') != config['mt5']['symbol']: raise ValueError('MT5 持仓品种不符')
@@ -98,7 +103,7 @@ def observed(config, mode, positions, mt5):
 
 
 def differences(state, config, mode, positions, mt5, open_orders):
-    bqty,current = observed(config,mode,positions,mt5)
+    bqty,current = observed(config,mode,positions,mt5,state)
     if not isinstance(open_orders,list): raise ValueError('币安挂单数据不完整')
     if open_orders or mt5['orders']: raise ValueError('平台存在未完成委托，等待人工核对')
     groups = [g for g in state['groups'] if g['status']!='closed']
@@ -118,7 +123,7 @@ def differences(state, config, mode, positions, mt5, open_orders):
             p = current.get(ticket)
             expected = remaining.get(str(o['result'].get('position') or ''),0)
             actual = number(p['lots'])*number(g['contract']) if p else 0.
-            if p and (p.get('side')!=0 or p.get('magic')!=config['execution']['magic'] or p.get('comment')!=o['id']):
+            if p and (p.get('side')!=position_side(g,'mt5') or p.get('magic')!=config['execution']['magic'] or p.get('comment')!=o['id']):
                 raise ValueError('MT5 原持仓方向或归属变化')
             changed = changed or abs(actual-expected)>1e-7
     if any(p.get('magic')==config['execution']['magic'] and ticket not in claimed for ticket,p in current.items()):
@@ -140,6 +145,7 @@ def external_order(group, leg, rows, qty, price, fee, order_id, at, position=Non
     return dict(id='external-'+hashlib.sha256(key.encode()).hexdigest()[:24],group=group['id'],
                 leg=leg,action='close',symbol=group['symbol'] if leg=='binance' else group['mt5_symbol'],
                 source='external',external_deal_ids=ids,requested=qty,created_ms=at,
+                position_side='LONG' if reverse_pair(group) else 'SHORT',native_position_side=position_side(group,leg),
                 fx=group['costs']['usdt_usd'],fx_source='saved_group',result=result,
                 **({'position':position,'position_identifier':identifier} if leg=='mt5' else {}))
 
@@ -230,7 +236,7 @@ def binance_backfill(state, config, group, mode, actual, fills, commission):
     used = set(); signed = 0.
     lighter=config.get('pair',{}).get('exchange')=='lighter'
     for f in fills:
-        if f.get('symbol')!=group['symbol'] or f.get('positionSide')!=('SHORT' if mode=='hedge' else 'BOTH'):
+        if f.get('symbol')!=group['symbol'] or f.get('positionSide')!=(('LONG' if reverse_pair(group) else 'SHORT') if mode=='hedge' else 'BOTH'):
             raise ValueError('币安成交方向或品种不符')
         qty = number(f['qty'],'币安成交数量'); price = number(f['price'],'币安成交价格')
         # A missing/unsupported Lighter fee does not invalidate an otherwise
@@ -240,12 +246,12 @@ def binance_backfill(state, config, group, mode, actual, fills, commission):
         if not pending_fee: number(f.get('commission'),'币安成交手续费')
         if not f.get('commissionAsset'): raise ValueError('币安成交手续费币种缺失')
         if qty<=0 or price<=0 or f.get('side') not in ('BUY','SELL'): raise ValueError('币安成交字段无效')
-        signed += qty if f['side']=='SELL' else -qty
+        signed += qty if (f['side']=='SELL')!=reverse_pair(group) else -qty
     for o in own:
         rows = [f for f in fills if str(f['orderId'])==str(o['result'].get('ticket'))]
         if not rows or abs(sum(number(f['qty']) for f in rows)-o['result']['qty'])>1e-7:
             raise ValueError('币安原订单成交历史尚未完整返回')
-        if any(f['side']!=('SELL' if o['action']=='open' else 'BUY') for f in rows):
+        if any(f['side']!=('SELL' if order_sells(group,'binance',o['action']) else 'BUY') for f in rows):
             raise ValueError('币安已记订单方向不符')
         used.update(str(f['id']) for f in rows)
     if abs(signed-actual)>1e-7 or actual>amounts(state,group)['binance']+1e-7:
@@ -254,7 +260,7 @@ def binance_backfill(state, config, group, mode, actual, fills, commission):
     if any(str(f['orderId'])==str(o['result'].get('ticket')) for f in extra for o in state['orders']
            if o['group']==group['id'] and o['leg']=='binance' and o.get('source')!='external'):
         raise ValueError('币安程序订单成交须由原订单确认流程处理')
-    if any(f['side']!='BUY' for f in extra): raise ValueError('币安存在程序之外的加仓成交')
+    if any(f['side']!=('SELL' if reverse_pair(group) else 'BUY') for f in extra): raise ValueError('币安存在程序之外的加仓成交')
     by_order = {}
     for f in extra: by_order.setdefault(str(f['orderId']),[]).append(f)
     result = []
@@ -270,7 +276,7 @@ def binance_backfill(state, config, group, mode, actual, fills, commission):
 
 
 def propose(state, config, mode, positions, mt5, fills, deals, commission):
-    bqty,current = observed(config,mode,positions,mt5)
+    bqty,current = observed(config,mode,positions,mt5,state)
     groups = [g for g in state['groups'] if g['status']!='closed']
     proposals = []; errors = []
     expected_b = sum(amounts(state,g)['binance'] for g in groups)
@@ -426,7 +432,7 @@ class ExternalCloseMonitor:
                 history_error = [message if message.startswith(allowed) else 'MT5 成交历史读取失败，请确认终端历史可见']
             try:
                 expected = sum(amounts(state,g)['binance'] for g in state['groups'] if g['status']!='closed')
-                actual,_ = observed(config,mode,positions,mt5)
+                actual,_ = observed(config,mode,positions,mt5,state)
                 # Order IDs alone are not an account identity. Prove the
                 # strategy's random client IDs on this authenticated account.
                 for o in state['orders']:
@@ -463,7 +469,7 @@ class ExternalCloseMonitor:
             checked_monotonic=time.monotonic()
             again = self.client.positions(config['symbol']); pending = self.client.open_orders(config['symbol'])
             latest = self.terminal.call('snapshot')
-            a = observed(config,mode,positions,mt5); b = observed(config,mode,again,latest)
+            a = observed(config,mode,positions,mt5,state); b = observed(config,mode,again,latest,state)
             def stable(value):
                 qty,ps = value
                 return qty,sorted((k,str(p.get('identifier')),p.get('side'),p.get('magic'),p.get('comment'),number(p['lots'])) for k,p in ps.items())

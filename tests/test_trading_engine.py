@@ -23,6 +23,9 @@ def config():
     c = json.loads((ROOT / 'config.example.json').read_text())
     c['mt5'].update(adapter='paper', symbol='XAUUSD.paper', account='PAPER', server='local')
     c['strategy'].update(entry_spread_usd=5, take_contraction_usd=2, cooldown_seconds=1, max_total_lots=.1)
+    # Shared fixtures exercise the legacy execution contract. Completion tests
+    # explicitly enable the new, separately configurable recovery policy.
+    c['strategy']['entry_completion_enabled']=False
     c['costs']['binance_taker_percent'] = 0
     return c
 

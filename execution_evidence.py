@@ -9,6 +9,7 @@ REASON_LABELS = {
     'ORDER_UNCONFIRMED': '订单成交待确认，暂停新开仓',
     'ENTRY_WINDOW_EXPIRED': '开仓确认超过单边敞口时限，保护性撤回',
     'ENTRY_SPREAD_SLIPPAGE': '组合成交价差恶化超限，暂停新开仓并保护性平仓',
+    'ENTRY_COMPLETION_BLOCKED': '第二腿补齐检查未通过，保护性平仓',
     'FIRST_LEG_INCOMPLETE': '第一腿拒单或未完全成交，保护性撤回',
     'SECOND_LEG_INCOMPLETE': '第二腿拒单、部分成交或状态未知，保护性撤回',
     'QUOTE_UNAVAILABLE': '报价过期或不可用',
@@ -45,6 +46,7 @@ def reason_code(reason):
         ('纸面行情已连接', 'PAPER_CONNECTED'),
         ('报价时间倒退', 'QUOTE_UNAVAILABLE'),
         ('组合成交价差滑移超限', 'ENTRY_SPREAD_SLIPPAGE'),
+        ('第二腿补齐检查未通过', 'ENTRY_COMPLETION_BLOCKED'),
         ('开仓确认窗口已结束', 'ENTRY_WINDOW_EXPIRED'),
         ('超出敞口期限', 'ENTRY_WINDOW_EXPIRED'),
         ('第一腿成交后报价过期', 'ENTRY_WINDOW_EXPIRED'),
@@ -84,7 +86,8 @@ def reason_code(reason):
 PLATFORM_STATUSES = {'NEW','PARTIALLY_FILLED','FILLED','CANCELED','PENDING_CANCEL',
                      'REJECTED','EXPIRED','EXPIRED_IN_MATCH'}
 ERROR_CODES = {'NETWORK','TIMEOUT','INVALID_RESPONSE','DEPTH_INSUFFICIENT','DEPTH_CHECK_FAILED',
-               'DISPATCH_NOT_STARTED','STALE_EXECUTION_QUOTE','MT5_SLIPPAGE_PRECHECK','MT5_ORDER_PRECHECK'}
+               'DISPATCH_NOT_STARTED','STALE_EXECUTION_QUOTE','MT5_SLIPPAGE_PRECHECK','MT5_ORDER_PRECHECK','UNCONFIRMED',
+               'ENTRY_COMPLETION_EXPIRED'}
 ERROR_KINDS = {'timeout','network','exchange','invalid_response','local_validation','unknown'}
 MT5_STAGES = {'positions_unavailable','identity_unresolved','deals_missing','pending_unavailable',
               'order_pending','order_history_missing','order_identity_mismatch','order_not_terminal',
@@ -248,6 +251,13 @@ def result_evidence(result):
         value=result.get(key)
         if isinstance(value,(int,float)) and not isinstance(value,bool) and math.isfinite(value): data[key]=value
     timings=result.get('timings')
+    progress=result.get('dispatch_progress')
+    if isinstance(progress,dict):
+        clean={k:progress[k] for k in ('started_ms','sdk_started_ms','sdk_completed_ms','send_started_ms','send_completed_ms','terminal_received_ms')
+               if type(progress.get(k)) in (int,float) and math.isfinite(progress[k]) and 0<=progress[k]<=2**53-1}
+        if progress.get('stage') in ('queued','sdk','signing','sending','awaiting_fill','not_accepted','sdk_failed','expired_before_send','rate_limited'):
+            clean['stage']=progress['stage']
+        if clean:data['dispatch_progress']=clean
     precheck=result.get('execution_precheck')
     if isinstance(precheck,dict):
         data['execution_precheck']={key:precheck[key] for key in ('bid','ask','price','limit','slippage','point','tick_time_ms')

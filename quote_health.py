@@ -112,7 +112,8 @@ def gap_context(stream,refresh,*,role='selected_quote',trigger=None,policy=None)
             'reserved_reads','budget_backoff_ms') and type(v) in (int,float) and 0<=v<=1e12}
         if type(policy.get('allowed')) is bool:clean['allowed']=policy['allowed']
         if type(policy.get('needed')) is bool:clean['needed']=policy['needed']
-        if policy.get('reason') in ('NORMAL','RECOVERY','BACKOFF','RESERVE'):clean['reason']=policy['reason']
+        if type(policy.get('urgent')) is bool:clean['urgent']=policy['urgent']
+        if policy.get('reason') in ('NORMAL','RECOVERY','RECOVERY_PRIORITY','BACKOFF','RESERVE'):clean['reason']=policy['reason']
         result['refresh_policy']=clean
     return result
 

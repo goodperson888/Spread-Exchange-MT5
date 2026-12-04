@@ -22,7 +22,7 @@
     node('check-mt5').textContent=same?'检查 MT5 双品种':'检查 MT5 连接';
     node('mt5-short-symbol-field').hidden=!same;node('mt5-pair-help').hidden=!same;
     node('mt5-short-symbol').value=same?a:'';
-    node('long-symbol-label').textContent=same?'MT5 品种 B（组合内设置）':'MT5 买入品种';
+    node('long-symbol-label').textContent=same?'MT5 品种 B（组合内设置）':'MT5 品种';
     node('mt5-symbol').placeholder=same?'请在组合管理中填写完整品种名':'留空尝试识别，如 XAUUSDm';
     node('mt5-adapter').options[0].disabled=same;
     node('exec-mode').options[0].textContent=same?'纸面模拟（原生 MT5 真实行情）':'纸面模拟（可用 MCP）';

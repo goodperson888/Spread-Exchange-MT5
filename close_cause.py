@@ -35,8 +35,8 @@ def binance_cause(order, rows, mode):
     matches=[r for r in rows if isinstance(r,dict) and str(r.get('orderId'))==str(order['result'].get('ticket'))]
     if len(matches)!=1: return unknown
     row=matches[0]
-    if (row.get('symbol')!=order['symbol'] or row.get('side')!='BUY'
-            or row.get('positionSide')!=('SHORT' if mode=='hedge' else 'BOTH') or row.get('status')!='FILLED'):
+    if (row.get('symbol')!=order['symbol'] or row.get('side')!=('SELL' if order.get('position_side')=='LONG' else 'BUY')
+            or row.get('positionSide')!=(order.get('position_side','SHORT') if mode=='hedge' else 'BOTH') or row.get('status')!='FILLED'):
         return unknown
     try: qty=float(row['executedQty']); price=float(row['avgPrice'])
     except (KeyError,TypeError,ValueError,OverflowError): return unknown

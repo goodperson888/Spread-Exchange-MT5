@@ -27,7 +27,8 @@ def verify(order, client, terminal):
     ids=set();qty=0.
     for row in fills:
         if (str(row.get('orderId'))!=ticket or row.get('symbol')!=order['symbol']
-                or row.get('side')!='SELL' or row.get('positionSide') not in ('BOTH','SHORT')
+                or row.get('side')!=('BUY' if order.get('position_side')=='LONG' else 'SELL')
+                or row.get('positionSide') not in ('BOTH',order.get('position_side','SHORT'))
                 or row.get('id') is None or not row.get('commissionAsset')):
             raise ValueError('成交手续费归属尚未确认')
         key=str(row['id'])

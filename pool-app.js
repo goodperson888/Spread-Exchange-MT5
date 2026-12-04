@@ -13,6 +13,8 @@
     exit_spread_usd:current.strategy.exit_spread_usd,require_net_profit:current.strategy.require_net_profit,
     min_net_profit_usd:current.strategy.min_net_profit_usd,group_loss_enabled:current.strategy.group_loss_enabled,
     group_max_loss_usd:current.strategy.group_max_loss_usd,max_hold_minutes:current.strategy.max_hold_minutes,
+    max_unhedged_ms:current.strategy.max_unhedged_ms??1500,entry_completion_enabled:current.strategy.entry_completion_enabled!==false,
+    entry_recovery_ms:current.strategy.entry_recovery_ms??5000,entry_completion_slippage_usd:current.strategy.entry_completion_slippage_usd??current.strategy.max_slippage_usd??.5,
     entry_spread_guard_enabled:current.strategy.entry_spread_guard_enabled===true,
     entry_spread_slippage_usd:current.strategy.entry_spread_slippage_usd??current.strategy.max_slippage_usd??0.5});
   const note=(text,error=false)=>{el('pool-settings-result').textContent=text;el('pool-settings-result').classList.toggle('error',error);};
@@ -88,6 +90,9 @@
         select('平仓净收益门槛','require_net_profit',r.require_net_profit,{true:'要求达到最低净收益',false:'不要求净收益'})+
         number('最低净收益 USD','min_net_profit_usd')+select('单组亏损保护','group_loss_enabled',r.group_loss_enabled,{false:'关闭',true:'开启'})+
         number('最大单组亏损 USD','group_max_loss_usd')+number('最长持仓分钟，0 关闭','max_hold_minutes')+
+        select('串行开仓首腿成交后按价差补齐','entry_completion_enabled',r.entry_completion_enabled,{true:'开启',false:'关闭：超时直接保护平仓'})+
+        number('正常开仓确认时限 ms','max_unhedged_ms')+number('超时后补齐宽限 ms','entry_recovery_ms')+
+        number('补齐允许价差恶化 USD/报价单位','entry_completion_slippage_usd')+
         select('组合价差滑移保护','entry_spread_guard_enabled',r.entry_spread_guard_enabled,{true:'开启：超限暂停并保护性平仓',false:'关闭'})+
         number('允许组合价差恶化 USD/报价单位','entry_spread_slippage_usd')+'</div><p class="note">两腿都成交后比较触发价差与实际成交价差；恶化超过阈值会暂停新开仓，并按保护滑点平掉两腿。</p></details>';
     }).join('');

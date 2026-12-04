@@ -194,10 +194,11 @@ class DirectionEngineTests(unittest.TestCase):
         self.c['strategy']['direction_mode']='forward'
         self.assertEqual(entry_direction(self.c,q),'forward')
 
-    def test_exchange_direction_stays_fixed_even_if_native_mode_was_saved(self):
+    def test_exchange_direction_uses_the_configured_common_mode(self):
         c=config();c['strategy']['direction_mode']='auto'
-        self.assertEqual(entry_direction(c,quote(c,bid=10,ask=11,mt_bid=100,mt_ask=101)),'forward')
-        with self.assertRaises(ValueError):self.e.open(c,self.p,quote(c),direction='reverse')
+        self.assertEqual(entry_direction(c,quote(c,bid=10,ask=11,mt_bid=100,mt_ask=101)),'reverse')
+        c['strategy']['direction_mode']='forward'
+        self.assertIsNone(entry_direction(c,quote(c,bid=10,ask=11,mt_bid=100,mt_ask=101)))
 
     def test_quote_projection_is_idempotent_and_never_swaps_books(self):
         g={'pair':self.c['pair'],'direction':'reverse'};q=self.market();r=direction_quote(q,g)

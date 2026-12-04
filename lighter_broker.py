@@ -11,8 +11,10 @@ import math
 import re
 import threading
 import time
+from time import time as wall_time
 from collections import deque
 from contextvars import ContextVar
+from concurrent.futures import TimeoutError as FutureTimeout
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 from urllib.parse import urlencode, urlsplit
 from urllib.request import build_opener, ProxyHandler, Request
@@ -23,6 +25,7 @@ from pipeline_diagnostics import PhaseTrace
 
 BASE='https://mainnet.zklighter.elliot.ai'
 _ORDER_TIMINGS=ContextVar('lighter_order_timings',default=None)
+_ORDER_PROGRESS=ContextVar('lighter_order_progress',default=None)
 
 
 class _OrderTimingMixin:
@@ -34,6 +37,8 @@ class _OrderTimingMixin:
     def sign_create_order(self,*args,**kwargs):
         evidence=_ORDER_TIMINGS.get()
         if evidence is None:return super().sign_create_order(*args,**kwargs)
+        progress=_ORDER_PROGRESS.get()
+        if progress is not None:progress['stage']='signing'
         started=time.monotonic()
         try:return super().sign_create_order(*args,**kwargs)
         finally:evidence['lighter_sign_ms']=round((time.monotonic()-started)*1000,3)
@@ -41,9 +46,13 @@ class _OrderTimingMixin:
     async def send_tx(self,*args,**kwargs):
         evidence=_ORDER_TIMINGS.get()
         if evidence is None:return await super().send_tx(*args,**kwargs)
+        progress=_ORDER_PROGRESS.get()
+        if progress is not None:progress.update(stage='sending',send_started_ms=int(wall_time()*1000))
         started=time.monotonic()
         try:return await super().send_tx(*args,**kwargs)
-        finally:evidence['lighter_send_tx_ms']=round((time.monotonic()-started)*1000,3)
+        finally:
+            evidence['lighter_send_tx_ms']=round((time.monotonic()-started)*1000,3)
+            if progress is not None:progress['send_completed_ms']=int(wall_time()*1000)
 
 
 class RequestBudget:
@@ -98,7 +107,8 @@ def client_index(account,order_id):
 def order_plan(order,spec):
     qty=decimal(order['requested']);tick=decimal(spec['filters']['PRICE_FILTER']['tickSize'])
     scale=10**spec['size_decimals'];price_scale=10**spec['price_decimals']
-    ask=order['action']=='open'
+    short=order.get('position_side','SHORT')=='SHORT'
+    ask=short==(order['action']=='open')
     price=(decimal(order['limit'])/tick).to_integral_value(rounding=ROUND_CEILING if ask else ROUND_FLOOR)*tick
     f=spec['filters']['LOT_SIZE']
     if (qty<=0 or qty*scale!=(qty*scale).to_integral_value() or qty<decimal(f['minQty']) or
@@ -106,7 +116,7 @@ def order_plan(order,spec):
     if qty*price<decimal(spec['filters']['MIN_NOTIONAL']['notional']):
         raise ValueError('Lighter 订单金额低于最小名义金额')
     return dict(market_index=spec['market_id'],base_amount=int(qty*scale),price=int(price*price_scale),
-                qty=qty,limit=price,is_ask=ask,reduce_only=not ask,
+                qty=qty,limit=price,is_ask=ask,reduce_only=order['action']=='close',
                 deadline=order.get('_submit_deadline_monotonic',time.monotonic()+1.5))
 
 
@@ -140,6 +150,7 @@ class SDKSession:
         self.account,self.key_index=account,key_index
         self.budget=budget or REQUEST_BUDGET
         self.loop=asyncio.new_event_loop();self.pending=set();self.closed=False
+        self.order_progress={}
         self.thread=threading.Thread(target=self.loop.run_forever,name='lighter-sdk',daemon=True);self.thread.start()
         async def create():
             import lighter
@@ -164,11 +175,19 @@ class SDKSession:
         future=asyncio.run_coroutine_threadsafe(coro,self.loop)
         self.pending.add(future);future.add_done_callback(self.pending.discard)
         try:return future.result(timeout)
-        except Exception:
+        except Exception as exc:
             # A timed-out send may already be accepted. Leave it owned and
             # serialized until its bounded SDK request finishes; never resend.
             if not mutation:future.cancel()
-            raise ApiError('LIGHTER_REQUEST','Lighter 请求未确认，请等待账户及订单核对',uncertain=mutation) from None
+            timed_out=isinstance(exc,(TimeoutError,asyncio.TimeoutError,FutureTimeout))
+            raise ApiError('TIMEOUT' if timed_out else 'LIGHTER_REQUEST','Lighter 请求未确认，请等待账户及订单核对',
+                uncertain=mutation,kind='timeout' if timed_out else None) from None
+
+    def progress(self,market,index):
+        """Copy only local stages/timings, including a send that outlived its caller."""
+        plan=getattr(self,'order_progress',{}).get((market,index))
+        if plan is None:return {}
+        return dict(dispatch_progress=dict(plan.get('_progress',{})),timings=dict(plan.get('_evidence',{})))
 
     def auth(self):
         token,error=self.sdk.create_auth_token_with_expiry(api_key_index=self.key_index)
@@ -246,6 +265,10 @@ class SDKSession:
         return match[0] if match else None
 
     async def send(self,plan,index):
+        if not hasattr(self,'order_progress'):self.order_progress={}
+        plan['_progress']=dict(stage='queued',started_ms=int(wall_time()*1000))
+        self.order_progress[(plan['market_index'],index)]=plan
+        if len(self.order_progress)>128:self.order_progress.pop(next(iter(self.order_progress)))
         self.stream.arm(plan,index)
         task=asyncio.create_task(self.send_locked(plan,index))
         self.sends.add(task)
@@ -266,23 +289,35 @@ class SDKSession:
 
     async def send_locked(self,plan,index):
         queued=time.monotonic()
+        progress=plan.setdefault('_progress',{})
         async with self.write_lock:
             plan.setdefault('_evidence',{})['lighter_signer_queue_ms']=round((time.monotonic()-queued)*1000,3)
-            if time.monotonic()>=plan['deadline']:return dict(accepted=False,submitted=False)
+            if time.monotonic()>=plan['deadline']:
+                progress['stage']='expired_before_send';return dict(accepted=False,submitted=False)
             try:self.budget.take(priority=True)
-            except ApiError:return dict(accepted=False,submitted=False,rate_limited=True)
+            except ApiError:
+                progress['stage']='rate_limited';return dict(accepted=False,submitted=False,rate_limited=True)
             started=time.monotonic()
+            progress.update(stage='sdk',sdk_started_ms=int(wall_time()*1000))
             timing_token=_ORDER_TIMINGS.set(plan['_evidence'])
+            progress_token=_ORDER_PROGRESS.set(progress)
             try:
                 _,response,error=await asyncio.wait_for(self.sdk.create_order(market_index=plan['market_index'],
                     client_order_index=index,base_amount=plan['base_amount'],price=plan['price'],is_ask=plan['is_ask'],
                     order_type=self.sdk.ORDER_TYPE_LIMIT,time_in_force=self.sdk.ORDER_TIME_IN_FORCE_IMMEDIATE_OR_CANCEL,
                     reduce_only=plan['reduce_only'],order_expiry=self.sdk.DEFAULT_IOC_EXPIRY),15)
+            except Exception:
+                progress['stage']='sdk_failed'
+                raise
             finally:
                 _ORDER_TIMINGS.reset(timing_token)
+                _ORDER_PROGRESS.reset(progress_token)
                 plan['_evidence']['lighter_sdk_send_ms']=round((time.monotonic()-started)*1000,3)
+                progress['sdk_completed_ms']=int(wall_time()*1000)
             # Error strings and signed payloads never leave this session.
-            return dict(accepted=bool(not error and response and as_dict(response).get('code')==200),submitted=True)
+            accepted=bool(not error and response and as_dict(response).get('code')==200)
+            progress['stage']='awaiting_fill' if accepted else 'not_accepted'
+            return dict(accepted=accepted,submitted=True)
 
     async def cancel(self,market,index):
         async with self.write_lock:
@@ -524,7 +559,9 @@ class Lighter:
     def test_order(self,order,spec,account=None):
         plan=order_plan(order,spec);a=self.account_info() if account is None else account
         positions=self._positions(order['symbol'],a,spec)
-        if any(p['positionAmt']>0 for p in positions):raise ValueError('Lighter 已有相反方向持仓，请先人工核对')
+        short=order.get('position_side','SHORT')=='SHORT'
+        if any((p['positionAmt']>0 if short else p['positionAmt']<0) for p in positions):
+            raise ValueError('Lighter 已有相反方向持仓，请先人工核对')
         settings=[p for p in a.get('positions',[]) if p.get('market_id')==spec['market_id']]
         if len(settings)>1:raise ValueError('Lighter 市场保证金设置重复')
         if not settings:raise ValueError('Lighter 账户实际保证金设置未返回，请先在平台核对该市场杠杆')
@@ -540,6 +577,7 @@ class Lighter:
         evidence=plan['_evidence']={}
         def measured(result):
             result['timings']={key:value for key,value in evidence.copy().items() if key.endswith('_ms')}
+            result['dispatch_progress']=dict(plan.get('_progress',{}))
             if 'confirmation_source' in evidence:result['confirmation_source']=evidence['confirmation_source']
             return result
         if order.get('depth_guard'):
@@ -582,19 +620,28 @@ class Lighter:
             # Acceptance alone MUST NOT release the MT5 hedge as a full fill.
             return measured(dict(status='pending' if accepted else 'unknown',qty=0,price=0,
                         raw_status='accepted' if accepted else 'unconfirmed'))
-        except Exception:return measured(dict(status='unknown',qty=0,price=0,error='Lighter 下单回执未确认，等待按原订单 ID 核对'))
+        except Exception as exc:
+            return measured(dict(status='unknown',qty=0,price=0,error_code='TIMEOUT' if getattr(exc,'kind',None)=='timeout' else 'NETWORK' if getattr(exc,'kind',None)=='network' else 'UNCONFIRMED',
+                error_kind=getattr(exc,'kind',None) or 'unknown',error='Lighter 下单回执未确认，等待按原订单 ID 核对'))
 
     def query(self,order):
+        session=None;plan=None;index=None;evidence={};started=time.monotonic()
+        def measured(receipt):
+            progress=session.progress(plan['market_index'],index) if isinstance(session,SDKSession) and plan is not None else {}
+            receipt['timings']={**{k:v for k,v in progress.get('timings',{}).items() if k.endswith('_ms')},
+                'lighter_confirmation_wait_ms':round((time.monotonic()-started)*1000,3)}
+            receipt['dispatch_progress']=progress.get('dispatch_progress',{})
+            if 'confirmation_source' in evidence:receipt['confirmation_source']=evidence['confirmation_source']
+            return receipt
         try:
             spec=self.spec(order['symbol']);plan=order_plan(order,spec);index=client_index(self.account,order['id'])
             session=self.sdk();budget=max(.05,min(12,float(order.get('query_timeout_ms',12000))/1000))
-            evidence={};started=time.monotonic()
+            started=time.monotonic()
             row=session.call(session.find(spec['market_id'],index,evidence),timeout=budget)
             receipt=terminal_receipt(row,plan,self.account,index)
-            receipt['timings']={'lighter_confirmation_wait_ms':round((time.monotonic()-started)*1000,3)}
-            if 'confirmation_source' in evidence:receipt['confirmation_source']=evidence['confirmation_source']
-            return receipt
-        except Exception:return dict(status='unknown',qty=0,price=0,error='Lighter 订单核对尚未完成；不会重复发送')
+            return measured(receipt)
+        except Exception as exc:return measured(dict(status='unknown',qty=0,price=0,error_code='TIMEOUT' if getattr(exc,'kind',None)=='timeout' else 'UNCONFIRMED',
+            error_kind=getattr(exc,'kind',None) or 'unknown',error='Lighter 订单核对尚未完成；不会重复发送'))
 
     def cancel(self,order):
         session=self.sdk();spec=self.spec(order['symbol']);index=client_index(self.account,order['id'])

@@ -476,6 +476,7 @@ class NativePairRuntime:
                 self.store.sample(quote)
                 self._disconnect_pair_resources();installed=True
                 self.config=c;self.plan=plan;self.terminal=terminal;self.spec=None;self.binance=None
+                self.engine.state['control_mode']=c['strategy'].get('control_mode','auto')
                 self._native_snapshots={};self._last_mt5_snapshot=snap;self._last_mt5_snapshot_at=time.monotonic();self._mt5_risk_error=''
                 self.engine.broker=PaperBroker() if mode=='paper' else NativePairBroker(terminal,plan['leg_contracts'])
                 self.engine.quote_provider=self._native_execution_quote
@@ -540,7 +541,7 @@ class NativePairRuntime:
         limits={**self.config['strategy'],'max_quote_age_ms':min(250,self.config['strategy']['max_quote_age_ms'])}
         return q if valid_group_quote(q,pair_key(self.config),limits) else {**self.pump.refresh(publish=False),'execution_quote_source':'refresh'}
 
-    def _native_margin(self):
+    def _native_margin(self,direction=None):
         c=self.config;lots=c['strategy']['mt5_lots']
         total=c['strategy']['max_total_lots'];managed=sum(g['lots'] for g in self.engine.active())
         remaining=max(0,total-managed)
@@ -549,7 +550,7 @@ class NativePairRuntime:
             return dict(ready=True,state='capacity_full',lots=0.,required=0.,checked_ms=stamp(),**capacity,
                         message=f'总手数剩余额度 {remaining:g} 手不足下一组 {lots:g} 手；不缩量开仓，已有持仓继续管理')
         mode=c['strategy'].get('direction_mode','forward')
-        directions=('forward','reverse') if mode=='auto' else (mode,)
+        directions=(direction,) if direction else ('forward','reverse') if mode=='auto' else (mode,)
         batches=[[self.terminal.call('margin',symbol=name,lots=lots,
                   native_position_side=position_side({'pair':c['pair'],'direction':direction},leg))
                   for leg,name in (('binance',short_symbol(c)),('mt5',c['mt5']['symbol']))]

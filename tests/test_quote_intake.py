@@ -120,7 +120,7 @@ class IntakeTests(unittest.TestCase):
         self.assertFalse(release.is_set());terminal.call.assert_not_called();history.assert_not_called()
 
     def test_lighter_reserves_budget_and_backoff_blocks_dispatch_but_not_healthy_ws(self):
-        for used,backoff,reason in [(34,0,'RESERVE'),(46,0,'RESERVE'),(1,60000,'BACKOFF')]:
+        for used,backoff,reason in [(40,0,'RESERVE'),(46,0,'RESERVE'),(1,60000,'BACKOFF')]:
             with self.subTest(reason=reason,used=used):
                 pump,bridge,stream,terminal,wake,events,history=self.exchange_pump()
                 pump.exchange.name='Lighter';pump.exchange.quote_rest_interval=5;at=milliseconds()
@@ -145,6 +145,22 @@ class IntakeTests(unittest.TestCase):
             stream.quote.return_value=dict(bid=4306,ask=4306.2,time_ms=at+n,received_ms=at+n)
             pump.collect(background=True)
         pump.exchange.quote.assert_not_called()
+
+    def test_invalid_lighter_alignment_can_use_recovery_slots_without_refreshing_old_quote(self):
+        pump,bridge,stream,terminal,wake,events,history=self.exchange_pump()
+        pump.exchange.name='Lighter';pump.exchange.quote_rest_interval=5;at=milliseconds()
+        pump.config['strategy'].update(max_quote_age_ms=3000,max_clock_skew_ms=2000)
+        bridge.quote.return_value=dict(bid=4300,ask=4300.2,time_ms=at,observed_ms=at)
+        stream.quote.return_value=dict(bid=4306,ask=4306.2,time_ms=at-2100,received_ms=at-2100)
+        entered,release=self.block(pump.exchange.quote,dict(bid=4307,ask=4307.2,time_ms=at,received_ms=at))
+        with patch('lighter_broker.REQUEST_BUDGET.status',return_value=dict(used=34,read_limit=46,backoff_ms=0)):
+            pump.collect(background=True);self.assertTrue(entered.wait(1))
+            self.assertFalse(pump.read()[0]['valid']);self.assertEqual(pump.read()[0]['binance']['observed_ms'],at-2100)
+            self.assertEqual(pump.refresh_policy['reserved_reads'],6)
+            self.assertEqual(pump.refresh_policy['reason'],'RECOVERY_PRIORITY')
+            release.set();self.assertTrue(eventually(lambda:not pump.rest_fallback.busy));pump.collect(background=True)
+        self.assertTrue(pump.read()[0]['valid']);self.assertEqual(pump.read()[0]['binance']['bid'],4307)
+        pump.exchange.quote.assert_called_once();terminal.call.assert_not_called()
 
     def test_alignment_prefetch_is_early_single_flight_and_never_replaces_usable_ws(self):
         pump,bridge,stream,terminal,wake,events,history=self.exchange_pump()

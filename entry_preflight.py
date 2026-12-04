@@ -39,7 +39,7 @@ class EntryPreflight:
 
     def update(self, context):
         with self.lock:
-            identity=lambda value: tuple(value.get(k) for k in ('key','symbol','position_mode','qty')) if value else None
+            identity=lambda value: tuple(value.get(k) for k in ('key','symbol','position_mode','qty','position_side')) if value else None
             old_key = identity(self.context)
             new_key = identity(context)
             if old_key != new_key:
@@ -95,7 +95,7 @@ class EntryPreflight:
                 self.sync_error = ''
             if check:
                 order=dict(action='open', symbol=context['symbol'],requested=context['qty'],
-                           limit=context['price'],position_side='SHORT')
+                           limit=context['price'],position_side=context.get('position_side','SHORT'))
                 combined=getattr(self.client,'entry_check',None)
                 report = combined(order,self.spec) if callable(combined) else self.client.preflight(sync_clock=False)
                 if report['position_mode'] != context['position_mode']:

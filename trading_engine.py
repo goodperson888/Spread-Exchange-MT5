@@ -12,8 +12,9 @@ from commission_reference import fee_rate, attach as attach_commission_reference
 from mt5_session import normalize_path
 from entry_confirmation import EntryConfirmations
 from channel_evidence import safe_failure
-from liquidity_guard import assess as assess_liquidity, safe_evidence as liquidity_evidence
+from liquidity_guard import assess as assess_liquidity, safe_evidence as liquidity_evidence, LABELS as LIQUIDITY_LABELS
 from close_quantities import legal_reduction
+from entry_completion import assess as assess_completion, safe as completion_evidence, LABELS as COMPLETION_LABELS
 
 
 def stamp(): return int(time.time()*1000)
@@ -89,7 +90,7 @@ class Engine:
                 try:book=provider() if provider else None
                 except Exception:book=None
             result=assess_liquidity(book,q,qty,strategy or g['parameters'],action,stamp(),
-                threshold=threshold,costs=g['costs'],contract=g['contract'],
+                threshold=threshold,costs=g['costs'],contract=g['contract'],direction=g.get('direction','forward'),manual=g.get('entry_source')=='manual',
                 mt5_open_fee=fee_rate(g,'mt5','open'),mt5_close_fee=fee_rate(g,'mt5','close'))
             provider=getattr(self,'fee_reference_provider',None)
             if action=='open' and provider:
@@ -102,8 +103,8 @@ class Engine:
     def _depth_exits(self,groups,market_quote):
         """One sweep for the sum of matching groups, never reuse the top level."""
         results={}
-        for key in {g['key'] for g in groups if self._uses_depth(g)}:
-            members=[g for g in groups if g['key']==key]
+        for key,direction in {(g['key'],g.get('direction','forward')) for g in groups if self._uses_depth(g)}:
+            members=[g for g in groups if g['key']==key and g.get('direction','forward')==direction]
             s=dict(members[0]['parameters'])
             for field in ('max_slippage_usd','max_quote_age_ms','max_clock_skew_ms','liquidity_max_usage_percent'):
                 s[field]=min(g['parameters'].get(field,80) for g in members)
@@ -137,8 +138,10 @@ class Engine:
     def _depth_quote(self,g,q,evidence):
         if not evidence or not evidence.get('ready'): return q
         fx=q.get('usdt_usd',g['costs']['usdt_usd'])
-        return {**q,'binance':{**q['binance'],'ask':evidence['vwap']},
-                'exit':evidence['vwap']*fx-q['mt5']['bid']}
+        short=position_side(g,'binance')==1
+        return {**q,'binance':{**q['binance'],'ask' if short else 'bid':evidence['vwap']},
+                'exit':(evidence['vwap']*fx-q['mt5']['bid']) if short else
+                       (q['mt5']['ask']-evidence['vwap']*fx)}
 
     def _observe_exit(self, g, q, code=None, **evidence):
         observer = getattr(self, 'exit_observations', None)
@@ -172,7 +175,7 @@ class Engine:
 
     def pause(self, reason='已暂停新开仓；已有仓位继续管理', keep_entry=False, *, cause=None):
         self.entry_confirmations.reset()
-        if not keep_entry: self._entry_deadlines.clear()
+        if not keep_entry: self._interrupt_completions()
         self._close_confirmation_deadlines.clear()
         code=reason_code(reason)
         evidence={'time_ms':stamp(),'reason_code':code,'reason_label':REASON_LABELS[code],
@@ -182,6 +185,8 @@ class Engine:
         self.save('pause',{'reason':reason,**evidence})
 
     def start(self, c):
+        if c['strategy'].get('control_mode','auto')!='auto':
+            raise ValueError('当前是手动开仓模式，请使用图表旁的开仓按钮')
         if self.state['recovery']: raise ValueError('请先完成持仓对账')
         if any(g['status'] in ('opening','unwinding','closing','attention') for g in self.active()):
             raise ValueError('尚有未完成或异常交易组')
@@ -208,6 +213,97 @@ class Engine:
     def uncertain(self, g):
         return [o for o in self.state['orders'] if o['group']==g['id'] and o.get('result',{}).get('status')!='done']
 
+    def _entry_in_progress(self,g):
+        return self.state['enabled'] or (g.get('entry_source')=='manual' and g['id'] in self._entry_deadlines)
+
+    @staticmethod
+    def _completion_enabled(g):
+        return g.get('parameters',{}).get('entry_completion_enabled') is True and g.get('entry_dispatch')!='parallel'
+
+    def _entry_deadline(self,g):
+        deadline=self._entry_deadlines.get(g['id'])
+        if deadline is not None and self._completion_enabled(g):
+            deadline+=g['parameters'].get('entry_recovery_ms',0)/1000
+        return deadline
+
+    def _entry_expired(self,g):
+        deadline=self._entry_deadline(g)
+        window=g['parameters']['max_unhedged_ms']+(g['parameters'].get('entry_recovery_ms',0) if self._completion_enabled(g) else 0)
+        return deadline is None or time.monotonic()>=deadline or stamp()-g['opened_ms']>=window
+
+    def _completion_end_code(self,g):
+        return 'COMPLETION_EXPIRED' if g['id'] in self._entry_deadlines else 'COMPLETION_INTERRUPTED'
+
+    def _completion_decision(self,g,decision):
+        elapsed=max(0,stamp()-g['opened_ms']);s=g['parameters']
+        total=s['max_unhedged_ms']+s.get('entry_recovery_ms',0)
+        deadline=self._entry_deadline(g)
+        remaining=max(0,(deadline-time.monotonic())*1000) if deadline is not None else 0
+        if deadline is not None:elapsed=max(elapsed,total-remaining)
+        g['entry_completion']=completion_evidence({**decision, 'checked_ms':stamp(), 'elapsed_ms':elapsed,
+            'normal_window_ms':s['max_unhedged_ms'],'recovery_ms':s.get('entry_recovery_ms',0),
+            'total_window_ms':total,'remaining_ms':round(min(remaining,max(0,total-elapsed)),3)})
+
+    def _interrupt_completions(self):
+        for g in self.active():
+            if g.get('status')=='opening' and self._completion_enabled(g):
+                self._completion_decision(g,{**g.get('entry_completion',{}),'ready':False,
+                    'code':'COMPLETION_INTERRUPTED','action':'protective_close'})
+                g['entry_completion']['remaining_ms']=0
+        self._entry_deadlines.clear()
+
+    def _abort_completion(self,g,q,code):
+        self._completion_decision(g,{**g.get('entry_completion',{}),'ready':False,'code':code,'action':'protective_close'})
+        g.update(status='unwinding',reason='第二腿补齐检查未通过：'+COMPLETION_LABELS[code]+'；正在保护性平仓')
+        self.pause(g['reason']);self.close_group(g,q)
+
+    def manual_open(self,c,p,q,direction,request_id,requested_ms):
+        """One explicit paired entry; never arm the automatic entry loop."""
+        import re
+        if not isinstance(request_id,str) or not re.fullmatch(r'[a-zA-Z0-9_-]{16,80}',request_id):
+            raise ValueError('手动开仓请求标识无效')
+        requests=self.state.setdefault('manual_requests',{})
+        if request_id in requests: return requests[request_id]
+        if (type(requested_ms) is not int or not -1000<=stamp()-requested_ms<=60000):
+            raise ValueError('手动开仓请求已过期，请查看最新行情后重新点击')
+        s=c['strategy'];active=self.active()
+        if s.get('control_mode','auto')=='auto':raise ValueError('请先切换到手动开仓模式')
+        if self.state['enabled']:raise ValueError('自动开仓仍在运行，请先暂停')
+        if direction not in ('forward','reverse') or s.get('direction_mode','forward') not in ('auto',direction):
+            raise ValueError('所选买卖组合未启用，请修改买卖模式并重新连接')
+        if self.state['recovery'] or any(g['status']!='open' or self.uncertain(g) for g in active):
+            raise ValueError('有待核对或执行中的订单，暂不能手动开仓')
+        peers=[g for g in active if g['key']==pair_key(c)]
+        if any(g.get('direction','forward')!=direction for g in peers):raise ValueError('本组合已有相反方向持仓，请先平仓')
+        if any(g.get('imported') for g in active):raise ValueError('请先完成接管仓位的管理')
+        if len(active)>=s['max_groups'] or sum(g['lots'] for g in active)+p['lots']>s['max_total_lots']+1e-9:
+            raise ValueError('已达到组数或总手数上限')
+        if stamp()-self.state['last_open_ms']<s['cooldown_seconds']*1000:raise ValueError('仍在开仓冷却时间内')
+        if rollover_status(s).get('blocked'):raise ValueError('当前处于配置的跨日禁开仓窗口')
+        if not valid_quote(q,c):raise ValueError('报价过期或不匹配，请等待有效双边行情')
+        # Journal the click before any platform write. A timeout/restart must
+        # never turn a retry of the same request into a second paired order.
+        receipt=dict(state='accepted',requested_ms=requested_ms,key=pair_key(c),direction=direction)
+        requests[request_id]=receipt
+        if len(requests)>512:
+            for key in list(requests)[:-512]:requests.pop(key)
+        try:self.save('manual_entry_requested',{'request_id':request_id,**receipt})
+        except Exception:
+            requests.pop(request_id,None);raise
+        before={g['id'] for g in self.state['groups']}
+        try:
+            projected=direction_quote(q,{'direction':direction})
+            self.open(c,p,q,min_entry_spread=projected['entry'],direction=direction,source='manual',request_id=request_id)
+            created=next((g for g in self.state['groups'] if g['id'] not in before),None)
+            receipt.update(state='submitted' if created else 'blocked',group=created['id'] if created else None,
+                           message=(created.get('reason') or '已提交手动双腿开仓，按实际回执核对') if created else
+                                   getattr(self,'_last_entry_block',None) or self.state.get('alarm') or '盘口或开仓预检未通过，本次未下单')
+        except Exception:
+            receipt.update(state='check_required',message='手动请求处理异常，请核对原订单；同一请求不会重新下单')
+            raise
+        finally:self.save('manual_entry_result',{'request_id':request_id,**receipt})
+        return receipt
+
     def _waiting_second_confirmation(self, g):
         """Allow one native MT5 acknowledgement race within the original window.
 
@@ -215,10 +311,15 @@ class Engine:
         to keep reading the original order, never proof of a complete fill.
         Manual pause/restart invalidates this process-local permission.
         """
-        deadline=self._entry_deadlines.get(g['id'])
-        if (g.get('status')!='opening' or not self.state['enabled'] or self.state['recovery']
+        if (self._completion_enabled(g) and g.get('status')=='opening' and not self.state['recovery']
+                and not self._entry_expired(g) and g.get('entry_completion',{}).get('ready')):
+            # A second leg already sent is queried, never submitted again.
+            return any(o['group']==g['id'] and o['action']=='open' and o['leg']==g.get('second_leg')
+                       and o['result'].get('status')!='done' for o in self.state['orders'])
+        deadline=self._entry_deadline(g)
+        if (g.get('status')!='opening' or not self._entry_in_progress(g) or self.state['recovery']
                 or deadline is None or time.monotonic()>=deadline
-                or stamp()-g['opened_ms']>=g['parameters']['max_unhedged_ms']
+                or self._entry_expired(g)
                 or (g.get('second_leg')!='mt5' and g.get('pair',{}).get('type')!='mt5_mt5')):
             return False
         orders=[o for o in self.state['orders'] if o['group']==g['id'] and o['action']=='open']
@@ -262,8 +363,15 @@ class Engine:
         o['intent_journal_ms']=round((ready-journal_started)*1000,3)
         self._latency('intent_journal_ms',o['intent_journal_ms'])
         wire=copy.deepcopy(o)
+        if action=='open' and leg==g.get('second_leg') and self._completion_enabled(g) and self._entry_expired(g):
+            self._accept_order_result(g,o,not_dispatched('ENTRY_COMPLETION_EXPIRED',clock_ms=stamp))
+            return o
+        if (action=='open' and leg==g.get('second_leg') and self._completion_enabled(g)
+                and not valid_group_quote(q,g['key'],g['parameters'])):
+            self._accept_order_result(g,o,not_dispatched('STALE_EXECUTION_QUOTE',clock_ms=stamp))
+            return o
         if g.get('pair',{}).get('exchange')=='lighter' and action=='open':
-            wire['_submit_deadline_monotonic']=self._entry_deadlines.get(g['id'],ready)
+            wire['_submit_deadline_monotonic']=(self._entry_deadline(g) if leg==g.get('second_leg') else self._entry_deadlines.get(g['id'])) or ready
         receipt=dispatch_order(self.broker,wire,started=ready,clock_ms=stamp)
         self._accept_order_result(g,o,receipt)
         if action=='close' and self._price_only_full_fill(o):
@@ -331,15 +439,19 @@ class Engine:
         o['quote_context']={name:{key:q.get(name,{}).get(key) for key in
             ('bid','ask','bid_qty','ask_qty','time_ms','observed_ms','source_time_ms')} for name in ('binance','mt5')}
         if leg=='binance':
-            # The strategy always opens and closes the Binance SHORT leg.
-            # The broker adds this only when the account is in Hedge Mode.
-            o['position_side']='SHORT'
+            # Keep ownership side independent from opening/closing action.
+            o['position_side']='SHORT' if position_side(g,leg)==1 else 'LONG'
+        if leg=='mt5': o['native_position_side']=position_side(g,leg)
         if g.get('pair',{}).get('type')=='mt5_mt5':
             o.update(platform='mt5',quantity_unit='lot',contract_size=g['leg_contracts'][leg],
                      native_position_side=position_side(g,leg))
             o.pop('position_side',None);o.pop('top_qty',None)
             if g['pair'].get('endpoints'):
                 o['endpoint']=copy.deepcopy(g['pair']['endpoints'][leg])
+        completion=g.get('entry_completion',{})
+        if action=='open' and leg==g.get('second_leg') and self._completion_enabled(g) and completion.get('ready'):
+            o['limit']=(max if sell else min)(o['limit'],completion['second_limit'])
+            o['entry_completion']=completion_evidence(completion)
         if action=='close' and (leg=='mt5' or o.get('platform')=='mt5'):
             candidates=[x for x in self.state['orders'] if x['group']==g['id'] and x['leg']==leg and x['action']=='open' and x['result'].get('qty',0)>0]
             if g.get('imported'):
@@ -546,7 +658,7 @@ class Engine:
                     reconcile.setdefault('first_cancel',copy.deepcopy(cancel))
             reconcile['attempts']=int(reconcile.get('attempts',0))+1
             query_order=copy.deepcopy(o)
-            deadline=self._entry_deadlines.get(g['id'])
+            deadline=self._entry_deadline(g)
             query_order['query_timeout_ms']=self.QUERY_TIMEOUT_MS
             if deadline is not None:
                 remaining=deadline-time.monotonic()
@@ -604,8 +716,8 @@ class Engine:
             if reconcile['attempts']>=len(self.RECONCILE_DELAYS_MS):
                 reconcile['exhausted']=True
                 # Attempt count must never invalidate an unexpired entry
-                # deadline. Late confirmation still requires a protective
-                # unwind; recent unknown orders need prompt bounded reads.
+                # deadline. A confirmed first fill may still be assessed for
+                # completion; recent unknown orders need prompt bounded reads.
                 recent=stamp()-reconcile['started_ms']<self.RECENT_RECONCILE_MS
                 reconcile['next_ms']=stamp()+(500 if recent else 2000)
                 kind='order_reconcile_exhausted'
@@ -651,19 +763,20 @@ class Engine:
         for o in self.state['orders']:
             if o['group']!=g['id']: continue
             r=o.get('result',{});qty=r.get('qty',0);price=r.get('price',0)
-            sign=1 if (o['leg']=='binance')==(o['action']=='open') else -1
+            sign=1 if order_sells(g,o['leg'],o['action']) else -1
             order_fx=o.get('fx',g['costs']['usdt_usd'])
             pnl[o['leg']]+=sign*qty*price
             fee=r.get('fee', qty*price*c['binance_taker_percent']/100 if o['leg']=='binance' else qty/g['contract']*mt5_rates[o['action']])*(order_fx if o['leg']=='binance' else 1)
             fees+=fee
             fee_base[o['leg']]+=max(0,fee)
             if qty>0: fee_flags.append(r.get('fee_verified') is True)
-        pnl['binance']-=owned['binance']*q['binance']['ask']
-        pnl['mt5']+=owned['mt5']*q['mt5']['bid']
+        for leg in pnl:
+            short=position_side(g,leg)==1
+            if owned[leg]: pnl[leg]+=(-1 if short else 1)*owned[leg]*q[leg]['ask' if short else 'bid']
         # Linear USDT futures settle the price difference in USDT. Convert
         # that PnL once, rather than converting both full contract notionals.
         gross=pnl['binance']*fx+pnl['mt5']
-        exit_fee_binance=owned['binance']*q['binance']['ask']*fx*c['binance_taker_percent']/100
+        exit_fee_binance=(owned['binance']*q['binance']['bid' if reverse_pair(g) else 'ask']*fx*c['binance_taker_percent']/100 if owned['binance'] else 0)
         exit_fee_mt5=owned['mt5']/g['contract']*mt5_rates['close']
         exit_fee=exit_fee_binance+exit_fee_mt5
         days=max(0,(g.get('closed_ms',stamp())-g['opened_ms'])/86400000)
@@ -674,7 +787,7 @@ class Engine:
         else:
             verified=False
             mt5_swap=-g['lots']*c['mt5_swap_per_lot_day']*days
-            funding=g['qty']*g.get('open_binance',0)*fx*c['paper_funding_percent_day']/100*days
+            funding=(-1 if reverse_pair(g) else 1)*g['qty']*g.get('open_binance',0)*fx*c['paper_funding_percent_day']/100*days
         carry=mt5_swap+funding
         if g.get('imported'):
             fees+=g['history_fees_usd']
@@ -703,8 +816,8 @@ class Engine:
         """Continue the second leg after the first leg is confirmed.
 
         This is also used when a timed-out first-leg response is reconciled a
-        moment later.  It deliberately keeps the original group timestamp so
-        the configured one-sided exposure window still bounds the recovery.
+        moment later. Both the normal window and optional recovery grace are
+        anchored to the original start; neither is reset by a new quote.
         """
         if g.get('entry_dispatch')=='parallel':
             orders=[o for o in self.state['orders'] if o['group']==g['id'] and o['action']=='open']
@@ -727,20 +840,24 @@ class Engine:
         if abs(result.get('qty',0)-g['qty'])>1e-8:
             g['status']='unwinding';g['reason']=f'{first_label} 开仓拒单或部分成交，正在保护性平仓';self.pause(g['reason'])
             self.close_group(g,q);return True
-        deadline=self._entry_deadlines.get(g['id'])
-        both_parallel_filled=(g.get('entry_dispatch')=='parallel' and all(
-            o['result'].get('status')=='done' and abs(o['result'].get('qty',0)-g['qty'])<1e-8
-            for o in orders))
-        if not both_parallel_filled and (stamp()-g['opened_ms']>=g['parameters']['max_unhedged_ms'] or
-                (deadline is not None and time.monotonic()>=deadline)):
-            g['status']='unwinding';g['reason']='第一腿成交后超出敞口期限或报价过期，正在保护性平仓';self.pause(g['reason'])
-            self.close_group(g,q);return True
         # Submit the second leg only once. A later pass may finalize its
         # verified original fill, but must never create a duplicate order.
         existing=next((o for o in self.state['orders']
                        if o['group']==g['id'] and o['leg']==second_leg and o['action']=='open'),None)
+        both_filled=(existing and existing['result'].get('status')=='done'
+                     and abs(existing['result'].get('qty',0)-g['qty'])<1e-8)
+        completed_pair=both_filled and (self._completion_enabled(g) or g.get('entry_dispatch')=='parallel')
+        if not completed_pair and self._entry_expired(g):
+            if self._completion_enabled(g):self._abort_completion(g,q,self._completion_end_code(g))
+            else:
+                g['status']='unwinding';g['reason']='第一腿成交后超出敞口期限或报价过期，正在保护性平仓';self.pause(g['reason'])
+                self.close_group(g,q)
+            return True
         second=existing
         if second is None:
+            if self._completion_enabled(g) and (g.get('external_attention') or g.get('liquidation_recovery')
+                    or any(o['group']==g['id'] and o['action']=='close' for o in self.state['orders'])):
+                self._abort_completion(g,q,'COMPLETION_INTERRUPTED');return True
             second_q=q
             provider=getattr(self,'quote_provider',None)
             if provider:
@@ -749,9 +866,24 @@ class Engine:
                     try: second_q=provider(g) if g.get('pair',{}).get('endpoints') else provider()
                     finally: self._latency('second_leg_quote_ms',(time.monotonic()-quote_started)*1000)
                 except Exception as exc:
+                    if self._completion_enabled(g):self._abort_completion(g,q,'COMPLETION_QUOTE');return True
                     g['status']='unwinding';g['reason']='第二腿前无法取得新报价，正在保护性平仓：'+str(exc);self.pause(g['reason']);self.close_group(g,q);return True
-            if (stamp()-g['opened_ms']>=g['parameters']['max_unhedged_ms'] or
-                (deadline is not None and time.monotonic()>=deadline) or not valid_quote(second_q,c)):
+            if self._completion_enabled(g):
+                if self._entry_expired(g):self._abort_completion(g,second_q,self._completion_end_code(g));return True
+                if not valid_group_quote(second_q,g['key'],g['parameters']):
+                    self._abort_completion(g,second_q,'COMPLETION_QUOTE');return True
+                book=None
+                if second_leg=='binance' and self._uses_depth(g):
+                    provider=getattr(self,'depth_provider',None)
+                    try:book=provider() if provider else None
+                    except Exception:pass
+                decision=assess_completion(g,first,second_q,stamp(),book)
+                self._completion_decision(g,decision)
+                if not decision['ready']:
+                    self._abort_completion(g,second_q,decision['code']);return True
+                if decision.get('depth'):g['liquidity_open']=decision['depth']
+                if self._entry_expired(g):self._abort_completion(g,second_q,self._completion_end_code(g));return True
+            elif self._entry_expired(g) or not valid_quote(second_q,c):
                 g['status']='unwinding';g['reason']='第一腿成交后报价过期或超出敞口期限，正在保护性平仓';self.pause(g['reason']);self.close_group(g,second_q);return True
             second=self.order(g,second_leg,'open',g['qty'],second_q)
         # Keep the normal 100 ms reconciliation backoff and original deadline.
@@ -772,6 +904,8 @@ class Engine:
             if threshold is None: threshold=g.get('entry_threshold',g['parameters']['entry_spread_usd'])
             signal=g['entry_signal']
             spread_slippage=actual-signal
+            if self._completion_enabled(g):
+                g.setdefault('entry_completion',{}).update(actual_spread=actual,actual_adverse_usd=signal-actual)
             guard_enabled=g['parameters'].get('entry_spread_guard_enabled') is True
             guard_limit=g['parameters'].get('entry_spread_slippage_usd',g['parameters'].get('max_slippage_usd',0))
             try:
@@ -793,7 +927,10 @@ class Engine:
                           **g['entry_spread_guard']})
                 self.close_group(g,q)
                 return True
-            if actual < threshold:
+            if (self._completion_enabled(g) and
+                    actual < signal-g['parameters']['entry_completion_slippage_usd']-1e-8):
+                self._abort_completion(g,q,'COMPLETION_PRICE');return True
+            if actual < threshold and g.get('entry_source')!='manual':
                 g['execution_warning']=f'实际成交价差 {actual:.6f} 低于触发阈值 {threshold:.6f}，按实际开仓价差管理；未反向平仓'
             self.save('group_opened',{'group':g['id'],'entry':g['entry']})
             if not self.state['enabled']:
@@ -869,16 +1006,18 @@ class Engine:
         if any(self._price_only_full_fill(o) for o in orders):self.resolve(g)
         self._finish_open(c,p,g,q)
 
-    def open(self, c, p, q, grid_index=0, min_entry_spread=None, direction='forward'):
+    def open(self, c, p, q, grid_index=0, min_entry_spread=None, direction='forward', *, source='auto', request_id=None):
         now=stamp()
+        self._last_entry_block=None
         entry_started=time.monotonic()
-        if direction not in ('forward','reverse') or (direction=='reverse' and not native_pair(c)):
+        if direction not in ('forward','reverse'):
             raise ValueError('开仓方向与当前组合不符')
         q=direction_quote(q,{'pair':c.get('pair',{}),'direction':direction})
         threshold=min_entry_spread if min_entry_spread is not None else (-c['strategy'].get('entry_lower_usd',-5) if direction=='reverse' else c['strategy']['entry_spread_usd'])
         guard=getattr(self, 'entry_preflight', None)
         if guard and not guard(q, threshold):
             detail=getattr(self, 'entry_preflight_detail', {})
+            self._last_entry_block=detail.get('reason') or self.state.get('alarm') or '开仓预检未通过'
             self.observe_entry(c,q,detail.get('reason_code') or 'PREFLIGHT_BLOCKED',direction=direction,stage='preflight',threshold=-threshold if direction=='reverse' else threshold)
             data={'threshold':threshold, 'reason':detail.get('reason') or self.state.get('alarm') or '等待开仓预检通过',
                   'state':detail.get('state','waiting')}
@@ -889,13 +1028,14 @@ class Engine:
                 self._preflight_log=(data,checked)
             return
         self._preflight_log=None
-        depth_group=dict(pair=pair_info(c),parameters=c['strategy'],costs=c['costs'],contract=p['contract'],
+        depth_group=dict(pair=pair_info(c),direction=direction,entry_source=source,parameters=c['strategy'],costs=c['costs'],contract=p['contract'],
                          symbol=c['symbol'],mt5_symbol=c['mt5']['symbol'],lots=p['lots'])
         attach_commission_reference(self,c,depth_group)
         depth=None
         if self._uses_depth(depth_group):
-            depth=self._depth(depth_group,q,p['qty'],'open',threshold)
+            depth=self._depth(depth_group,q,p['qty'],'open',threshold if source=='auto' else None)
             if not depth.get('ready'):
+                self._last_entry_block=LIQUIDITY_LABELS.get(depth['code'],'盘口检查未通过')+'；本次未发送订单'
                 self.observe_entry(c,q,depth['code'],direction=direction,stage='preflight',threshold=threshold,liquidity=depth)
                 return
         self.observe_entry(c,q,'ENTRY_SUBMIT',direction=direction,stage='preflight',threshold=-threshold if direction=='reverse' else threshold,liquidity=depth)
@@ -909,7 +1049,9 @@ class Engine:
             retry_limit=c['execution']['close_retry_limit'],entry=q['entry'],entry_signal=q['entry'],reason='',key=pair_key(c),
             first_leg=first_leg,second_leg=second_leg,entry_threshold=threshold,grid_index=int(grid_index),
             entry_dispatch='parallel' if parallel else 'serial')
-        g['pair']=pair_info(c)
+        g.update(pair=pair_info(c),direction=direction,entry_source=source)
+        if source=='manual':g['parameters']['grid_enabled']=False
+        if request_id:g['manual_request_id']=request_id
         if depth:g['liquidity_open']=depth
         if native_pair(c):
             g.update(leg_contracts=copy.deepcopy(p['leg_contracts']),quantity_unit='lot',direction=direction)
@@ -938,7 +1080,7 @@ class Engine:
             self._entry_deadlines.pop(g['id'],None)
             self._execution_timers.pop((g['id'],'open'),None)
             return
-        if (result.get('status')!='done' and self.state['enabled']
+        if (result.get('status')!='done' and self._entry_in_progress(g)
                 and self._price_only_full_fill(first)
                 and time.monotonic()<self._entry_deadlines[g['id']]):
             # A terminal FILLED acknowledgement without a price is incomplete,
@@ -953,7 +1095,7 @@ class Engine:
         self._finish_open(c,p,g,q,threshold)
 
     def request_close(self, group_id=None, reason='用户平仓'):
-        self._entry_deadlines.clear()
+        self._interrupt_completions()
         self._close_confirmation_deadlines.clear()
         code=reason_code(reason)
         self.state['last_pause']={'time_ms':stamp(),'reason_code':code,'reason_label':REASON_LABELS[code],
@@ -1224,19 +1366,25 @@ class Engine:
         # restart recovery blocks all writes. resolve() already applies backoff.
         for g in self.active():
             if g['key']!=pair_key(c): continue
-            self._expire_second_confirmation(g)
+            if not self._completion_enabled(g):self._expire_second_confirmation(g)
             if self.uncertain(g): self.resolve(g)
             self._expire_second_confirmation(g)
 
     def _expire_second_confirmation(self, g):
         # Even without a usable quote, commit the expired/interrupted state.
         # Actual closing still needs confirmed fills and valid execution quotes.
-        if g.get('status')!='opening' or not any(
+        if g.get('status')!='opening': return
+        if not self._completion_enabled(g) and not any(
                 o['group']==g['id'] and o['leg']==g.get('second_leg') and o['action']=='open'
                 for o in self.state['orders']): return
-        deadline=self._entry_deadlines.get(g['id'])
-        if (deadline is None or time.monotonic()>=deadline or
-                stamp()-g['opened_ms']>=g['parameters']['max_unhedged_ms']):
+        if self._completion_enabled(g) and self._entry_deadlines.get(g['id']) is not None:
+            orders=[o for o in self.state['orders'] if o['group']==g['id'] and o['action']=='open']
+            if len(orders)==2 and all(o['result'].get('status')=='done' and abs(o['result'].get('qty',0)-g['qty'])<1e-8 for o in orders):
+                return
+        if self._entry_expired(g):
+            if self._completion_enabled(g):
+                code=self._completion_end_code(g)
+                self._completion_decision(g,{**g.get('entry_completion',{}),'ready':False,'code':code,'action':'protective_close'})
             g['status']='unwinding';g['reason']='开仓确认窗口已结束或流程中断，正在保护性平仓'
             self.pause(g['reason'])
 
@@ -1266,13 +1414,11 @@ class Engine:
             if g['key']!=q['key']: raise ValueError('当前行情与持仓账户或品种不一致')
             if g['status']=='opening':
                 confirmed=self.resolve(g)
-                deadline=self._entry_deadlines.get(g['id'])
+                deadline=self._entry_deadline(g)
                 if confirmed or not self._waiting_second_confirmation(g):
-                    # If the first leg was only late to acknowledge, continue
-                    # the paired entry while the original exposure window is
-                    # still valid. Otherwise _finish_open performs the normal
-                    # protective unwind.
-                    if deadline is not None and time.monotonic()<deadline:
+                    # Completion rechecks the first actual fill and current
+                    # second price; a late receipt never resets its deadline.
+                    if deadline is not None and (confirmed or not self._entry_expired(g)):
                         self._finish_open(c,p,g,q)
                     elif confirmed or any(o['group']==g['id'] and o['leg']==g.get('second_leg')
                                           and o['action']=='open' for o in self.state['orders']):
@@ -1288,7 +1434,8 @@ class Engine:
                     valuation=g['valuation'],limits=c['strategy'])
             if measure: decision_elapsed += time.monotonic()-started
         started = time.monotonic() if measure else 0
-        opened=[g for g in scoped() if g['status']=='open' and (not g.get('imported') or g.get('management_enabled'))]
+        opened=[g for g in scoped() if c['strategy'].get('control_mode','auto')!='manual' and
+                g['status']=='open' and (not g.get('imported') or g.get('management_enabled'))]
         depth_exits=(self._depth_exits(self._profit_candidates(opened,market_quote),market_quote)
                      if any(self._uses_depth(g) for g in opened) else {})
         for g in opened:
@@ -1392,12 +1539,12 @@ class Engine:
         open_threshold=-effective_lower if direction=='reverse' else effective_upper
         rollover=rollover_status(s) if s.get('rollover_guard_enabled') else {'blocked':False}
         confirmation={}
-        for d in ('forward','reverse') if native_pair(c) else ('forward',):
+        for d in ('forward','reverse'):
             bound=effective_lower if d=='reverse' else effective_upper
             confirmation[d]=self.entry_confirmations.observe(q['key'],s,q,d,bound,
-                enabled=self.state['enabled'] and (not native_pair(c) or s.get('direction_mode','forward') in ('auto',d)),level=grid_index)
+                enabled=self.state['enabled'] and s.get('control_mode','auto')=='auto' and s.get('direction_mode','forward') in ('auto',d),level=grid_index)
         confirmed=confirmation.get(direction,{}).get('ready',False)
-        should_open = (self.state['enabled'] and getattr(self,'entry_candidate_key',q['key'])==q['key'] and not exit_event and all(g['status']=='open' for g in all_active)
+        should_open = (self.state['enabled'] and s.get('control_mode','auto')=='auto' and getattr(self,'entry_candidate_key',q['key'])==q['key'] and not exit_event and all(g['status']=='open' for g in all_active)
             and grid_allowed and len(active)<s['max_groups']
             and sum(g['lots'] for g in all_active)+p['lots']<=s['max_total_lots']+1e-9
             and direction is not None and stamp()-self.state['last_open_ms']>=s['cooldown_seconds']*1000

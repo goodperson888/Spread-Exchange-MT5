@@ -4,6 +4,97 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 
+function manualSnapshot(mode='manual_entry') {
+ const now=Date.now(),pair={type:'exchange_mt5',exchange:'lighter',short_symbol:'XAU',long_symbol:'XAUUSD'};
+ return {connected:true,pair,control_mode:mode,plan:{lots:.01,qty:1,contract:100},
+  quote:{key:'light-pair',pair,time_ms:now,binance:{bid:90,ask:90.1,time_ms:now},mt5:{bid:99.9,ask:100,time_ms:now},entry:-10,exit:-9.8},
+  strategy_runtime:{control_mode:mode,direction_mode:'auto',entry_spread_usd:2,entry_lower_usd:-2,max_quote_age_ms:3000},
+  capabilities:{mode:'paper',reconciled:true},state:{enabled:false,recovery:false,groups:[],orders:[]}};
+}
+
+test('control mode is explicitly applied and switching never starts automatic entry',async()=>{
+ let snapshot=manualSnapshot('auto');
+ const f=pageFixture(false,{'/api/trading/status':()=>snapshot,'/api/trading/control-mode':body=>{
+  snapshot=manualSnapshot(body.control_mode);return snapshot;
+ }});await f.refresh();
+ f.el('trade-control-mode').value='manual';f.el('trade-control-mode').onchange();
+ assert.match(f.el('trade-mode-apply').textContent,/未应用/);
+ assert.equal(f.calls.filter(c=>c.method==='POST').length,0);
+ await f.el('trade-mode-apply').onclick();
+ assert.match(f.el('trade-mode-status').textContent,/当前生效：全手动/);
+ assert.match(f.el('trade-mode-status').textContent,/止盈、止损和超时退出已关闭/);
+ assert.equal(f.el('trading-toggle').disabled,true);
+ assert.equal(f.el('manual-open-reverse').disabled,false);
+ assert.match(f.el('manual-open-reverse').textContent,/买 Lighter XAU.*卖 MT5 XAUUSD/);
+ assert.equal(f.calls.filter(c=>c.url==='/api/trading/start').length,0);
+});
+
+test('manual entry sends selected platforms key and direction without arming automatic entry',async()=>{
+ const snapshot=manualSnapshot();let body;
+ const f=pageFixture(false,{'/api/trading/status':()=>snapshot,'/api/trading/manual-open':value=>{
+  body=value;return {...snapshot,manual_entry:{state:'submitted',message:'已提交原订单'}};
+ }});await f.refresh();await f.el('manual-open-reverse').onclick();
+ assert.equal(body.key,'light-pair');assert.equal(body.direction,'reverse');
+ assert.ok(body.request_id.length>=16);assert.ok(body.requested_ms>0);
+ assert.equal(f.calls.filter(c=>c.method==='POST').length,1);
+ assert.match(f.el('manual-trade-result').textContent,/原订单/);
+});
+
+test('manual entry preview shows signed VWAP capacity and timeout risk without sending requests',async()=>{
+ const snapshot=manualSnapshot();snapshot.manual_entry_preview={key:'light-pair',checked_ms:Date.now(),quote_valid:true,
+  max_slippage_usd:.5,max_unhedged_ms:1500,last_confirmation_ms:6000,window_risk:true,
+  rows:[{direction:'forward',state:'ready',quote_spread:-19.428,estimated_spread:-19.496,worst_spread:-20,
+    allowed_qty:1.75,required_qty:1,depth:{levels:2}}]};
+ const f=pageFixture(false,{'/api/trading/status':()=>snapshot});await f.refresh();
+ const html=f.el('manual-entry-preview').innerHTML;
+ assert.match(html,/报价价差 -19\.428.*吃单均价差 -19\.496/);
+ assert.match(html,/可用 1\.750.*需要 1\.000.*吃 2 档/);
+ assert.match(html,/6000\.000 ms.*1500 ms.*保护性撤回/);
+ assert.equal(f.calls.filter(c=>c.method==='POST').length,0);
+ snapshot.quote_wait={time_ms:Date.now(),key:'light-pair'};await f.refresh();
+ assert.doesNotMatch(f.el('manual-entry-preview').innerHTML,/报价价差 -19/);
+ assert.match(f.el('manual-entry-preview').innerHTML,/等待新鲜报价/);
+});
+
+test('manual preview distinguishes normal recovery total window and locked completion decision',async()=>{
+ const snapshot=manualSnapshot();snapshot.manual_entry_preview={key:'light-pair',checked_ms:Date.now(),quote_valid:true,
+  max_slippage_usd:.5,max_unhedged_ms:1500,entry_completion_enabled:true,entry_recovery_ms:5000,
+  entry_total_window_ms:6500,entry_completion_slippage_usd:.2,last_confirmation_ms:6000,window_risk:false,
+  rows:[{direction:'forward',state:'quote_only',quote_spread:-10}]};
+ snapshot.state.groups=[{id:'complete-g',key:'light-pair',status:'open',mode:'live',qty:1,lots:.01,contract:100,pair:snapshot.pair,
+  parameters:{entry_completion_enabled:true,entry_recovery_ms:5000,entry_completion_slippage_usd:.2,max_unhedged_ms:1500},costs:{},
+  entry_completion:{code:'COMPLETION_READY',signal_spread:-10,minimum_spread:-10.2,estimated_spread:-10.1,remaining_ms:500},
+  valuation:{remaining:{binance:1,mt5:1},net:0}}];
+ const f=pageFixture(false,{'/api/trading/status':()=>snapshot});await f.refresh();
+ assert.match(f.el('manual-entry-preview').innerHTML,/正常确认 1500.*补齐宽限 5000.*总窗口 6500/);
+ assert.doesNotMatch(f.el('manual-entry-preview').innerHTML,/可能再次保护性撤回/);
+ assert.match(f.el('groups').innerHTML,/补齐检查通过.*触发 -10.*允许下限 -10\.2.*预计配对 -10\.1/);
+ snapshot.manual_entry_preview.window_risk=true;snapshot.manual_entry_preview.last_confirmation_ms=7000;await f.refresh();
+ assert.match(f.el('manual-entry-preview').innerHTML,/7000\.000 ms.*6500 ms 总补齐窗口/);
+ assert.equal(f.calls.filter(c=>c.method==='POST').length,0);
+});
+
+test('retry after a manual request timeout keeps its id rather than submitting a new click',async()=>{
+ const snapshot=manualSnapshot(),bodies=[];
+ const f=pageFixture(false,{'/api/trading/status':()=>snapshot,'/api/trading/manual-open':body=>{
+  bodies.push(body);if(bodies.length===1){const e=Error('结果待确认');e.requestTimedOut=true;throw e;}
+  return {...snapshot,manual_entry:{state:'submitted'}};
+ }});await f.refresh();await f.el('manual-open-forward').onclick();
+ assert.match(f.el('manual-entry-status').textContent,/原请求/);
+ await f.el('manual-open-forward').onclick();
+ assert.equal(bodies.length,2);assert.equal(bodies[0].request_id,bodies[1].request_id);
+});
+
+test('chart close carries its pair key and remains available in automatic mode',async()=>{
+ const snapshot=manualSnapshot('auto');
+ snapshot.state.groups=[{id:'shown',status:'open',key:'light-pair',pair:snapshot.pair,parameters:{},costs:{},valuation:{remaining:{binance:1,mt5:1}}}];
+ let body;const f=pageFixture(false,{'/api/trading/status':()=>snapshot,'/api/trading/close':value=>{body=value;return snapshot;}});
+ await f.refresh();assert.equal(f.el('chart-manual-close').disabled,false);
+ assert.equal(f.el('manual-open-forward').disabled,true);
+ f.el('manual-close-group').value='shown';await f.el('chart-manual-close').onclick();
+ assert.equal(body.key,'light-pair');assert.equal(body.group,'shown');
+});
+
 test('Lighter close capacity and pending funding stay explicit beside manual close',async()=>{
  const group={id:'g-funding',status:'open',mode:'live',qty:1,lots:.01,contract:100,
    pair:{type:'exchange_mt5',exchange:'lighter'},parameters:{},costs:{},
@@ -575,6 +666,7 @@ test('gray tooltip distinguishes old REST cache from live socket gap and concret
  const snapshot=monitoredSnapshot(),now=snapshot.quote.time_ms;snapshot.quote.pair={exchange:'lighter'};
  const health={issues:['A_STALE','LOCAL_SKEW'],stage:'waiting_exchange',a_quote_role:'rest_cache',a_age_ms:60000,
   exchange_stream:{state:'streaming',route:'proxy',since_last_book_ms:3200,pong_age_ms:1000},
+  refresh_policy:{reason:'RESERVE',needed:true,allowed:false,budget_used:34,budget_read_limit:46,reserved_reads:12},
   refresh_failure:{error_code:'LIGHTER_PUBLIC',http_status:503},
   refresh_cause:{error_code:'TIMEOUT',exception_type:'TimeoutError'}};
  const gap={kind:'quote_wait',key:'a',pair:{exchange:'lighter'},time_ms:now+10,valid:false,
@@ -587,6 +679,7 @@ test('gray tooltip distinguishes old REST cache from live socket gap and concret
  const tooltip=f.charts.at(-1).tooltip.formatter([{axisValue:now+10,seriesName:'入场',value:[now+10,null]}]);
  assert.match(tooltip,/REST 缓存年龄 60,000 ms（不代表断线时长）/);
  assert.match(tooltip,/长连接在线（经代理）.*距上次 WS 盘口 3,200 ms.*距上次心跳响应 1,000 ms/);
+ assert.match(tooltip,/查询额度预留，补取暂缓.*滚动请求 34.*普通读取上限 46，预留 12/);
  assert.match(tooltip,/上次 REST 失败：HTTP 503/);
  assert.ok(f.calls.every(c=>c.method==='GET'));
 });

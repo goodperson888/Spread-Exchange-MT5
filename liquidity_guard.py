@@ -56,7 +56,7 @@ def sweep(book, side, qty, limit, usage):
 
 
 def assess(book,q,qty,strategy,action,now,*,threshold=None,costs=None,contract=100,
-           mt5_open_fee=0,mt5_close_fee=0):
+           mt5_open_fee=0,mt5_close_fee=0,direction='forward',manual=False):
     out=dict(action=action,ready=False,code='LIQUIDITY_UNAVAILABLE',checked_ms=now,requested=qty)
     try:
         received=book['received_ms'];age=now-received
@@ -72,7 +72,8 @@ def assess(book,q,qty,strategy,action,now,*,threshold=None,costs=None,contract=1
         out.update(book_received_ms=received,book_age_ms=age,max_usage_percent=usage)
         if finite(book.get('offset')):out['book_sequence_offset']=book['offset']
         slip=strategy['max_slippage_usd']/fx
-        sell=action=='open';top=bid if sell else ask;limit=top-slip if sell else top+slip
+        reverse=direction=='reverse'
+        sell=(action=='open')!=reverse;top=bid if sell else ask;limit=top-slip if sell else top+slip
         fill=sweep(book,'sell' if sell else 'buy',qty,limit,usage)
         out.update(fill,top_price=top,limit=limit,code='LIQUIDITY_DEPTH')
         out['ready']=False
@@ -81,12 +82,13 @@ def assess(book,q,qty,strategy,action,now,*,threshold=None,costs=None,contract=1
         out['limit']=fill['worst']
         buffer=strategy.get('liquidity_buffer_usd',.1)*qty
         out.update(buffer_usd=buffer,impact_usd=max(0,(top-fill['vwap'] if sell else fill['vwap']-top)*fx*qty))
-        if not sell:
+        if action=='close':
             out.update(ready=True,code='LIQUIDITY_READY');return out
-        out.update(executable_spread=fill['vwap']*fx-mt['ask'],threshold=threshold)
-        if threshold is None or out['executable_spread']+1e-10<threshold:
+        out.update(executable_spread=(mt['bid']-fill['vwap']*fx if reverse else fill['vwap']*fx-mt['ask']))
+        if threshold is not None:out['threshold']=threshold
+        if not manual and (threshold is None or out['executable_spread']+1e-10<threshold):
             out['code']='LIQUIDITY_SPREAD';return out
-        exit_fill=sweep(book,'buy',qty,ask+slip,usage)
+        exit_fill=sweep(book,'sell' if reverse else 'buy',qty,bid-slip if reverse else ask+slip,usage)
         out.update(exit_available=exit_fill['available'],exit_levels=exit_fill['levels'])
         if not exit_fill['ready']: return out
         out['exit_vwap']=exit_fill['vwap']
@@ -96,7 +98,7 @@ def assess(book,q,qty,strategy,action,now,*,threshold=None,costs=None,contract=1
         exchange_fee=(fill['vwap']+exit_fill['vwap'])*qty*fx*c.get('binance_taker_percent',0)/100
         mt_fee=lots*(mt5_open_fee+mt5_close_fee)
         rebate=exchange_fee*c.get('binance_rebate_percent',0)/100+mt_fee*c.get('mt5_rebate_percent',0)/100
-        target=(out['executable_spread']-strategy['exit_spread_usd'] if strategy['target_mode']=='absolute'
+        target=(out['executable_spread']-(-strategy['exit_spread_usd'] if reverse else strategy['exit_spread_usd']) if strategy['target_mode']=='absolute'
                 else strategy['take_contraction_usd'])
         gross=target*qty;net=gross-exchange_fee-mt_fee+rebate-buffer
         out.update(expected_gross=gross,estimated_round_trip_fees=exchange_fee+mt_fee,
@@ -118,7 +120,7 @@ def close_preview(group, quote, book, remaining, now, *,valid=True):
     protective=group.get('status')=='unwinding' or abs(remaining['mt5']-qty)>1e-8
     budget=strategy.get('unwind_slippage_usd',strategy['max_slippage_usd']) if protective else strategy['max_slippage_usd']
     strategy['max_slippage_usd']=budget
-    result=assess(book,quote,qty,strategy,'close',now,costs=group['costs'])
+    result=assess(book,quote,qty,strategy,'close',now,costs=group['costs'],direction=group.get('direction','forward'))
     if result['code']=='LIQUIDITY_UNAVAILABLE':return dict(state='unavailable',requested=qty)
     result.update(state='ready' if result['ready'] else 'insufficient',slippage_usd=budget,
                   allowed=result['available']*strategy.get('liquidity_max_usage_percent',80)/100)

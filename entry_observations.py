@@ -69,7 +69,7 @@ class EntryObservations:
         rules = {k:s[k] for k in RULES if finite(s.get(k))}
         for d in ('forward','reverse'):
             rules[f'entry_{d}_confirmation_mode']=s.get(f'entry_{d}_confirmation_mode','at_or_better')
-        mode = s.get('direction_mode', 'forward') if native_pair(c) else 'forward'
+        mode = s.get('direction_mode', 'forward')
         rules['direction_mode'] = mode if mode in ('forward', 'reverse', 'auto') else 'unknown'
         rules['dynamic_reference_enabled'] = s.get('dynamic_reference_enabled') is True
         sample = {k:q[k] for k in ('time_ms', 'entry', 'exit') if finite(q.get(k))}
@@ -92,7 +92,7 @@ class EntryObservations:
         from trading_config import pair_key
         key = pair_key(c)
         if q.get('key') is not None: sample['pair_matches'] = q['key'] == key
-        directions = [direction] if direction in ('forward', 'reverse') else (('forward', 'reverse') if native_pair(c) else ('forward',))
+        directions = [direction] if direction in ('forward', 'reverse') else ('forward', 'reverse')
         for d in directions:
             evidence = dict(sample)
             if confirmation and d in confirmation:

@@ -52,6 +52,14 @@ async function fixture(handlers={}) {
     loadTrading(){vm.runInContext(fs.readFileSync(path.join(root,'trading-app.js'),'utf8'),context);}};
 }
 
+test('chart mode and close selectors do not enter config autosave or reset their values',async()=>{
+ const f=await fixture();f.run('dirtyFields.clear()');const before=f.calls.length;
+ f.edit('trade-control-mode','manual');f.edit('manual-close-group','group-one');
+ assert.equal(f.el('trade-control-mode').value,'manual');
+ assert.equal(f.el('manual-close-group').value,'group-one');
+ assert.equal(f.run('dirtyFields.size'),0);await settle();assert.equal(f.calls.length,before);
+});
+
 test('lots preview updates immediately after refresh without a fresh MT5 check',async()=>{
   const f=await fixture();
   assert.equal(f.run('hasResult'),false);
@@ -485,6 +493,21 @@ test('shared entry confirmation saves both combinations and independent profit c
  const body=f.calls.filter(c=>c.url==='/api/config'&&c.body).at(-1).body;
  assert.equal(body.strategy.entry_reverse_confirmation_ticks,5);
  assert.equal(body.strategy.exit_confirmation_ticks,3);
+});
+
+test('serial completion controls save zero price tolerance and mark strategy unsaved',async()=>{
+ const f=await fixture();
+ assert.equal(f.el('entry-completion-on').checked,true);
+ assert.equal(f.el('entry-recovery-ms').value,'5000');
+ f.edit('entry-completion-slippage','0');f.edit('entry-recovery-ms','7500');
+ assert.equal(f.run("dirtyFields.has('entry-recovery-ms')"),true);
+ assert.match(f.el('save-config').textContent,/未保存/);
+ await f.run('saveConfig()');
+ const body=f.calls.filter(c=>c.url==='/api/config'&&c.body).at(-1).body;
+ assert.equal(body.strategy.entry_completion_slippage_usd,0);
+ assert.equal(body.strategy.entry_recovery_ms,7500);assert.equal(body.strategy.entry_completion_enabled,true);
+ f.el('entry-completion-on').checked=false;f.edit('entry-completion-on','');
+ assert.equal(f.run('formConfig().strategy.entry_completion_enabled'),false);
 });
 
 test('legacy differing confirmations display selected combination and unify only on explicit save',async()=>{
