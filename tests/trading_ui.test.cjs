@@ -4,8 +4,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 
-function manualSnapshot(mode='manual_entry') {
- const now=Date.now(),pair={type:'exchange_mt5',exchange:'lighter',short_symbol:'XAU',long_symbol:'XAUUSD'};
+function manualSnapshot(mode='manual_entry',now=Date.now()) {
+ const pair={type:'exchange_mt5',exchange:'lighter',short_symbol:'XAU',long_symbol:'XAUUSD'};
  return {connected:true,pair,control_mode:mode,plan:{lots:.01,qty:1,contract:100},
   quote:{key:'light-pair',pair,time_ms:now,binance:{bid:90,ask:90.1,time_ms:now},mt5:{bid:99.9,ask:100,time_ms:now},entry:-10,exit:-9.8},
   strategy_runtime:{control_mode:mode,direction_mode:'auto',entry_spread_usd:2,entry_lower_usd:-2,max_quote_age_ms:3000},
@@ -15,7 +15,8 @@ function manualSnapshot(mode='manual_entry') {
 test('control mode is explicitly applied and switching never starts automatic entry',async()=>{
  let snapshot=manualSnapshot('auto');
  const f=pageFixture(false,{'/api/trading/status':()=>snapshot,'/api/trading/control-mode':body=>{
-  snapshot=manualSnapshot(body.control_mode);return snapshot;
+  // Keep the response on the fixture clock; loading scripts can be slow on CI.
+  snapshot=manualSnapshot(body.control_mode,f.now());return snapshot;
  }});await f.refresh();
  f.el('trade-control-mode').value='manual';f.el('trade-control-mode').onchange();
  assert.match(f.el('trade-mode-apply').textContent,/未应用/);
