@@ -295,6 +295,21 @@ test('entry threshold can be applied while connected without reconnecting', asyn
   assert.equal(calls.some(x=>x.url==='/api/trading/connect'),false);
 });
 
+test('negative exchange threshold applies to effective label and chart without reconnecting',async()=>{
+ const f=pageFixture(false,{'/api/trading/apply-entry':body=>{
+  assert.equal(body.entry_spread_usd,'-15');
+  return {connected:true,pair:{type:'exchange_mt5',exchange:'lighter'},
+    state:{enabled:false,groups:[],orders:[]},capabilities:{mode:'live',reconciled:true},
+    strategy_runtime:{entry_spread_usd:-15}};
+ }});
+ f.el('entry').value='-15';
+ await f.el('apply-entry').onclick();await flushUI();f.paint();
+ assert.match(f.el('entry-effective').textContent,/当前生效：-15/);
+ const line=f.charts.at(-1).series[0].markLine.data[0];
+ assert.equal(line.yAxis,-15);assert.match(line.label.formatter,/-15\.00/);
+ assert.equal(f.calls.some(x=>x.url==='/api/trading/connect'||x.url==='/api/trading/start'),false);
+});
+
 test('failed reconcile refreshes status and preserves the actionable error', async () => {
   const {el, calls} = pageFixture(true);
   await el('trading-reconcile').onclick();

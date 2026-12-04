@@ -4,6 +4,7 @@ Execution sessions never share read-only quote/account/history work. One engine
 and journal own all groups; pool selection is permission for NEW groups only.
 """
 import copy
+from pipeline_diagnostics import lock_scope
 import math
 import threading
 import time
@@ -257,7 +258,7 @@ class PoolOwner:
     def _history_loop(self):
         r=self.runtime
         while not self.stopped.is_set():
-            with r.lock:
+            with lock_scope(r.lock,'maintenance_publish'):
                 relevant={g['key'] for g in r.engine.state['groups'] if g.get('mode')=='live'
                     and (g['status']!='closed' or not g.get('costs_verified'))}
                 contexts=[c for c in self.contexts.values() if c.engine.key in relevant]
@@ -267,7 +268,7 @@ class PoolOwner:
                 try:ctx.maintenance.step('history')
                 except Exception as exc:
                     for e in ctx.config['pair']['endpoints'].values():self.discard_reader('history',e)
-                    with r.lock:
+                    with lock_scope(r.lock,'maintenance_publish'):
                         ctx.external_close_status=dict(state='failed',checked_ms=stamp(),message=str(exc))
             self.stopped.wait(3)
     def _commission_loop(self):
@@ -286,7 +287,7 @@ class PoolOwner:
                     self.discard_reader('commission',e)
                     references[e['id']]=dict(symbol=e['symbol'],checked_ms=stamp(),state='unavailable',
                         message='佣金历史读取失败，保留手填估算')
-            with r.lock:
+            with lock_scope(r.lock,'maintenance_publish'):
                 if self.stopped.is_set() or r.pool is not self:return
                 for edge,ctx in self.contexts.items():
                     legs={leg:copy.deepcopy(references[e['id']]) for leg,e in ctx.config['pair']['endpoints'].items()
@@ -300,7 +301,7 @@ class PoolOwner:
         while not self.stopped.is_set():
             reader=None
             try:
-                with r.lock: token=self._token(e)
+                with lock_scope(r.lock,'maintenance_publish'): token=self._token(e)
                 reader=self.health_readers.get(e['id'])
                 if reader is None:
                     reader=Terminal(endpoint_settings(self.config,e),self.config['execution']['magic'],read_only=True)
@@ -310,7 +311,7 @@ class PoolOwner:
                 snap=reader.call('snapshot',symbol=e['symbol'])
                 margins={side:reader.call('margin',symbol=e['symbol'],lots=self.config['strategy']['mt5_lots'],native_position_side=side)
                          for side in (0,1)}
-                with r.lock:
+                with lock_scope(r.lock,'maintenance_publish'):
                     if self.stopped.is_set() or r.pool is not self: return
                     if token==self._token(e):
                         self.health[e['id']]=dict(snapshot=snap,margins=margins,checked_ms=stamp(),error='')
@@ -318,7 +319,7 @@ class PoolOwner:
                             r.engine.pause(e['name']+'：平台持仓变化，暂停新开仓并等待历史核对')
                         self.recovery_updated()
             except Exception as exc:
-                with r.lock:
+                with lock_scope(r.lock,'maintenance_publish'):
                     if self.stopped.is_set(): return
                     self.health[e['id']]=dict(checked_ms=stamp(),error=str(exc))
                 with self.resource_lock: reader=self.health_readers.pop(e['id'],None)
@@ -439,7 +440,7 @@ class PoolRuntime:
         c=copy.deepcopy(config);c['mt5_pool']=clean_pool(c['mt5_pool'],complete=True)
         from trading_config import validate
         validate(c);sessions={};owner=None;installed=False
-        with self.lock:
+        with lock_scope(self.lock,'connect'):
             if self._native_connection_pending():raise ValueError('终端池正在连接，请稍候')
             if self.engine.state.get('enabled'):raise ValueError('请先暂停新开仓')
             expected={pair_key(x) for x in candidates(c).values()}
@@ -449,7 +450,7 @@ class PoolRuntime:
         try:
             specs={};snapshots={};initial={};identities=set()
             for e in c['mt5_pool']['endpoints']:
-                with self.lock:self.connection_attempt['stage']='核验 '+e['name']
+                with lock_scope(self.lock,'connect'):self.connection_attempt['stage']='核验 '+e['name']
                 terminal=Terminal(endpoint_settings(c,e),c['execution']['magic']);sessions[e['id']]=terminal
                 snap=terminal.call('snapshot',symbol=e['symbol']);spec=terminal.call('pair_spec',symbol=e['symbol'])
                 account=snap['account']
@@ -467,7 +468,7 @@ class PoolRuntime:
                 book=terminal.call('quote',symbol=e['symbol'])['quote']
                 initial[e['id']]=TickFreshness().observe(book,endpoint_settings(c,e))
             owner=PoolOwner(self,c,sessions,specs,snapshots)
-            with self.lock:
+            with lock_scope(self.lock,'connect'):
                 if self.stop_event.is_set() or self.engine.state.get('enabled'):raise ValueError('连接状态已变化，请重试')
                 if any(g.get('leg_contracts')!=owner.contexts[next(k for k,v in owner.contexts.items() if pair_key(v.config)==g['key'])].plan['leg_contracts']
                        for g in self.engine.active()):raise ValueError('原交易组的合约大小发生变化，禁止重新绑定')
@@ -498,7 +499,7 @@ class PoolRuntime:
             elif owner:owner.close()
             else:
                 for session in sessions.values():session.close()
-            with self.lock:
+            with lock_scope(self.lock,'connect'):
                 self.last_error=str(exc);self.connection_attempt.update(state='failed',message=str(exc),stage='终端池连接失败')
             raise
     def _pool_execution_quote(self,group):
@@ -581,7 +582,7 @@ class PoolRuntime:
         for ctx in owner.contexts.values():ctx.reconciled=True
         self.engine.save('pool_reconciled');return self.snapshot()
     def _pool_start(self,current_config):
-        with self.lock:
+        with lock_scope(self.lock,'start'):
             if not self.connected or not self.pool or (current_config and self.config_changed(current_config)):
                 raise ValueError('请先保存并连接当前终端池')
             self._pool_reconcile()

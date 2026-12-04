@@ -15,10 +15,27 @@ from reference_diagnostics import PROCESS_REFERENCE_DIAGNOSTICS
 from liquidity_guard import safe_evidence as liquidity_evidence
 from quote_health import PROCESS_QUOTE_HEALTH
 from channel_evidence import safe_failure, safe_interruptions, safe_stream_context, stream_evidence
+from pipeline_diagnostics import ObservedRLock, PhaseTrace
 
 
 _CURRENT_CONNECTION = {}
 _CURRENT_ORDER_TRANSPORT = None
+_CURRENT_RUNTIME_LOCK = None
+_CURRENT_QUOTE_PUMP = None
+
+
+def register_runtime_lock(lock):
+    global _CURRENT_RUNTIME_LOCK
+    _CURRENT_RUNTIME_LOCK=lock
+
+
+def pipeline_snapshot():
+    result=dict(schema_version=1,collected_ms=int(time.time()*1000))
+    if isinstance(_CURRENT_RUNTIME_LOCK,ObservedRLock):result['runtime_lock']=_CURRENT_RUNTIME_LOCK.snapshot()
+    from market_push import QuotePump
+    pump=_CURRENT_QUOTE_PUMP
+    if isinstance(pump,QuotePump):result['quote_intake']=pump.timing_snapshot()
+    return result
 
 
 def register_order_transport(stream):
@@ -366,9 +383,10 @@ def build_report(state, events):
 _CURRENT_TRANSPORT=None
 
 
-def register_transport(stream):
-    global _CURRENT_TRANSPORT
+def register_transport(stream,pump=None):
+    global _CURRENT_TRANSPORT, _CURRENT_QUOTE_PUMP
     _CURRENT_TRANSPORT=stream
+    _CURRENT_QUOTE_PUMP=pump
 
 
 def transport_snapshot(stream):
@@ -390,6 +408,8 @@ def transport_snapshot(stream):
     heartbeat=getattr(stream,'heartbeat_snapshot',None)
     if callable(heartbeat):result['heartbeat']=safe_stream_context(heartbeat())
     if callable(getattr(stream,'activity_snapshot',None)):result['activity']=stream_evidence(stream)
+    timing=getattr(stream,'receive_timing',None)
+    if isinstance(timing,PhaseTrace):result['receive_timing']=timing.snapshot()
     return result
 
 
@@ -408,6 +428,8 @@ def export_report(path):
         db.close()
     report=build_report(state,events)
     report['market_transport']=transport_snapshot(_CURRENT_TRANSPORT)
+    report['pipeline_timing']=pipeline_snapshot()
+    report['notes'].append('pipeline_timing与market_transport.receive_timing仅含本机固定操作标签、墙钟时间及单调耗时：接收阶段/解析/盘口应用/通知回调、行情采集、历史写入、REST派发与后台启动/完成、共享锁当前占用及等待者。各阶段保留最近64条慢事件，锁保留96条，REST保留32次完成记录；统计最大值覆盖本对象生命周期。receive包含Socket读取、库内控制帧处理与线程调度等待，不能单独区分平台、代理、网络或本机调度；book_apply旧字段包含回调，新receive_timing分开book与callback。runtime_lock记录外层占用及当前嵌套操作；快照不取得交易锁，不查询平台、不逐报价写数据库。refresh_policy记录提前量、补取间隔与额度预留/退避决策；仅在报价老化或缺失时加快补取，实际派发仍受原额度硬限制及单飞约束，不保证填满所有灰带。报价仍用原接收时间与原有效性限制，不使用新请求时间刷新旧行情。记录跨段不能证明因果；重新连接清空行情诊断，锁诊断随进程清空，淘汰与旧版证据不能追补。')
     report['connection']=connection_snapshot()
     if report['connection'].get('exchange')=='lighter':
         from lighter_broker import REQUEST_BUDGET
@@ -425,7 +447,7 @@ def export_report(path):
     report['notes'].append('exit_observations为本次连接内策略实际检查过的退出条件，最多512段；原因、规则或报价有效性改变及每30秒开启新段，first/latest为该段首末证据，samples累计检查次数，min_exit_spread/max_net为段内极值，极值未必同时出现。仅用限量内存，不增加平台请求或日志提交；重启/重新连接清空。报价无效、恢复等待等提前返回不重新估值，缺少net不能当作零。规则中revision对应当时锁定版本，整篮子按加权入场与篮子净收益检查。图表记录与策略取样独立；未被策略取用的瞬时行情、导出前旧版未采集的瞬间及已淘汰段无法还原。内存与持久化快照不是原子快照，未映射组仅统计数量。')
     report['latency']=PROCESS_LATENCY.snapshot()
     report['quote_health']=PROCESS_QUOTE_HEALTH.snapshot()
-    report['notes'].append('quote_health.schema_version=2：新采集的无效报价和等待段含 exchange_stream，关联当时的连接状态、路由、消息/盘口计数、上次消息类型、距上次消息/盘口/匹配pong的单调耗时及JSON解析/盘口应用耗时。恢复后记录recovered_ms与recovery（有效组合首见时间、采用WS或REST及当时通道证据），恢复后再次无效另起一段；这些时间不等于断线持续时间。a_quote_role=rest_cache时a_age_ms仅为被排除的REST缓存年龄，实际WS停更看since_last_book_ms。refresh_failure含固定异常类型、分类与HTTP状态；refresh_cause保留可取得的底层超时、DNS、TLS等固定分类，不含原始错误、载荷或地址。refresh_trigger表示提前补取因接近年龄/时间差上限或WS不可用，补取复用原有单飞后台线程、间隔和查询额度，失败不使仍可用的WS报价失效。连接在线、pong正常但盘口未更新不能单独确定平台或代理故障；接收前的排队及未同步的平台发送时间不能由本机证据还原。新增证据只在当前连接采集，旧导出不能追补。')
+    report['notes'].append('quote_health.schema_version=2：新采集的无效报价和等待段含 exchange_stream，关联当时的连接状态、路由、消息/盘口计数、上次消息类型、距上次消息/盘口/匹配pong的单调耗时及JSON解析/盘口应用耗时。恢复后记录recovered_ms与recovery（有效组合首见时间、采用WS或REST及当时通道证据），恢复后再次无效另起一段；这些时间不等于断线持续时间。a_quote_role=rest_cache时a_age_ms仅为被排除的REST缓存年龄，实际WS停更看since_last_book_ms。refresh_failure含固定异常类型、分类与HTTP状态；refresh_cause保留可取得的底层超时、DNS、TLS等固定分类，不含原始错误、载荷或地址。refresh_trigger表示提前补取因接近年龄/时间差上限或WS不可用，补取复用原有单飞后台线程和查询额度；Lighter恢复阶段按refresh_policy调整提前量与间隔，失败不使仍可用的WS报价失效。连接在线、pong正常但盘口未更新不能单独确定平台或代理故障；接收前的排队及未同步的平台发送时间不能由本机证据还原。新增证据只在当前连接采集，旧导出不能追补。')
     report['notes'].append('quote_health为当前进程交易所+MT5行情接收端生成的无效报价及刷新等待证据，最多256段；A为交易所腿、B为MT5腿，STALE表示该腿首见报价年龄超限，LOCAL_SKEW表示双边本机接收时间差超限，FUTURE表示本机收到时间异常。stage=waiting_exchange表示未生成价差、等待新鲜交易所报价；refresh_in_flight/refresh_elapsed_ms/refresh_request_ms/refresh_retry_ms分别表示补取中、本次进行中耗时、上次完成请求耗时和重试等待，refresh_requests/failures为本次连接累计次数，refresh_error_code仅固定分类；缓存年龄不是请求耗时。wait_elapsed_ms为持续等待的单调耗时；同状态等待最多每秒采集一次，不算报价确认或策略报价延迟样本。first/latest记录原因、当时限制及两侧年龄；同原因、限制及阶段最多合并30秒，首末之间不保证持续无效，不代表断线时长。P为本字段内部匿名配对编号；不含账号、口令或错误原文。只用限量内存，不增加平台请求或日志提交；重新连接后清空，旧日志与未采集瞬间不能追补。')
     report['notes'].append('latency为当前进程内每阶段最近最多512个样本的中位数、P95、P99、最大值和最新值，重启或重新连接清空，mode区分纸面与实盘；P99少于100个样本时标记p99_low_sample，不可视为稳定结论。不增加平台查询或日志提交。strategy_cycle包含锁内整轮调度，strategy_lock_wait为调度线程取得共享锁的等待；strategy_pass为一次engine.tick，含执行与确认，decision为条件评估及估值。')
     report['notes'].append('quote_pickup为本进程发布双边报价至首次策略取用的单调时钟耗时；quote_wait及两边quote_age沿用本机接收墙钟计算，不能当作跨平台网络延迟。counters中quote_push/poll/unknown为策略首次取用的报价样本传输方式，非收包率；binance/mt5在双MT5模式分别代表A/B腿。')

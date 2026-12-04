@@ -1,6 +1,7 @@
 """One in-flight read per source; a slow fallback never owns quote intake."""
 import threading
 import time
+from collections import deque
 from channel_evidence import failure_evidence, safe_failure
 
 
@@ -20,16 +21,19 @@ class BackgroundRead:
         self.requests = self.failures = 0
         self.source=source
         self.started_ms=self.completed_ms=None
+        self.worker_started_ms=self.worker_queue_ms=None
+        self.history=deque(maxlen=32)
 
-    def read(self, interval):
+    def read(self, interval, *, allowed=True):
         """Return a completed observation, scheduling at most one new read."""
         with self.lock:
             delay = max(interval, self.retry_seconds) if self.error else interval
-            if (not self.stopped.is_set() and not self.busy and
+            if (allowed and not self.stopped.is_set() and not self.busy and
                     (self.completed is None or time.monotonic()-self.completed >= delay)):
                 self.busy = True
                 self.started_counter = time.monotonic()
                 self.started_ms=int(time.time()*1000)
+                self.worker_started_ms=self.worker_queue_ms=None
                 self.requests += 1
                 if self.thread is None:
                     self.thread = threading.Thread(target=self._loop, name=self.name, daemon=True)
@@ -53,11 +57,16 @@ class BackgroundRead:
             if self.request_ms is not None:result['request_ms']=self.request_ms
             if self.started_ms is not None:result['started_ms']=self.started_ms
             if self.completed_ms is not None:result['completed_ms']=self.completed_ms
+            if self.worker_started_ms is not None:result['worker_started_ms']=self.worker_started_ms
+            if self.worker_queue_ms is not None:result['worker_queue_ms']=self.worker_queue_ms
             if self.error:
                 result['failure']=failure_evidence(self.error,self.source)
                 cause=safe_failure(getattr(self.error,'request_failure',None))
                 if cause:result['cause']=cause
             return result
+
+    def history_snapshot(self):
+        with self.lock:return [dict(row) for row in self.history]
 
     def _loop(self):
         while True:
@@ -65,6 +74,9 @@ class BackgroundRead:
             self.requested.clear()
             if self.stopped.is_set(): return
             value = error = None
+            with self.lock:
+                self.worker_started_ms=int(time.time()*1000)
+                self.worker_queue_ms=round(max(0,time.monotonic()-self.started_counter)*1000,3)
             try: value = self.load()
             except Exception as exc: error = exc
             with self.lock:
@@ -74,6 +86,14 @@ class BackgroundRead:
                 self.completed_ms=int(time.time()*1000)
                 self.request_ms=round(max(0,self.completed-self.started_counter)*1000)
                 if error:self.failures+=1
+                row=dict(started_ms=self.started_ms,worker_started_ms=self.worker_started_ms,
+                         completed_ms=self.completed_ms,worker_queue_ms=self.worker_queue_ms,
+                         request_ms=self.request_ms,error_code='READ_FAILED' if error else 'NONE')
+                if error:
+                    row['failure']=failure_evidence(error,self.source)
+                    cause=safe_failure(getattr(error,'request_failure',None))
+                    if cause:row['cause']=cause
+                self.history.append(row)
                 self.busy = False
             self.wake.set()
 

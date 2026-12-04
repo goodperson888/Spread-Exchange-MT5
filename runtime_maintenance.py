@@ -4,6 +4,7 @@ import math
 import threading
 import time
 from maintenance_work import MaintenanceWork
+from pipeline_diagnostics import acquire_lock
 from trading_config import pair_key
 from trading_engine import Engine
 import commission_reference
@@ -61,7 +62,7 @@ class MaintenanceMonitor:
 
     def capture(self, kind):
         r = self.runtime
-        if not r.lock.acquire(blocking=False): return None
+        if not acquire_lock(r.lock,'maintenance_capture',blocking=False): return None
         try:
             if (self.stopped.is_set() or r.stop_event.is_set() or self is not r.maintenance
                     or not r.connected): return None
@@ -162,7 +163,7 @@ class MaintenanceMonitor:
 
     def publish(self, kind, capture, result, started):
         r = self.runtime
-        if not r.lock.acquire(blocking=False): return False
+        if not acquire_lock(r.lock,'maintenance_publish',blocking=False): return False
         try:
             if (self.stopped.is_set() or r.stop_event.is_set() or self is not r.maintenance
                     or not r.connected or r.config!=capture['config']): return False

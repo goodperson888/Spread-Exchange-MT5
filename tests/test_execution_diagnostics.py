@@ -9,6 +9,34 @@ from trading_store import Store
 
 
 class DiagnosticsTests(unittest.TestCase):
+    def test_pipeline_export_returns_while_runtime_is_locked_and_never_queries_platforms(self):
+        import execution_diagnostics as diagnostics
+        from pipeline_diagnostics import ObservedRLock,lock_scope
+        from market_push import QuotePump
+        from test_trading_engine import config
+        from unittest.mock import Mock,patch
+        lock=ObservedRLock();entered=threading.Event();release=threading.Event()
+        def holding():
+            with lock_scope(lock,'reconcile'):entered.set();release.wait(2)
+        worker=threading.Thread(target=holding);worker.start();self.assertTrue(entered.wait(1))
+        exchange=Mock();pump=QuotePump(config(),exchange,Mock(),Mock(),None,None,Mock(),threading.Event())
+        self.addCleanup(pump.close)
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                store=Store(Path(directory)/'state.db')
+                try:
+                    store.commit(dict(groups=[],orders=[]),'boot',{})
+                    with patch.object(diagnostics,'_CURRENT_RUNTIME_LOCK',lock),patch.object(diagnostics,'_CURRENT_QUOTE_PUMP',pump):
+                        report=export_report(store.path)
+                    self.assertFalse(release.is_set())
+                    evidence=report['pipeline_timing']
+                    self.assertEqual(evidence['runtime_lock']['holder']['operation'],'reconcile')
+                    self.assertIn('rest_history',evidence['quote_intake'])
+                    exchange.quote.assert_not_called()
+                    self.assertNotIn('PRIVATE',json.dumps(evidence,allow_nan=False))
+                finally:store.close()
+        finally:release.set();worker.join(2)
+
     def test_quote_health_export_is_bounded_memory_evidence_without_pair_identity(self):
         from quote_health import PROCESS_QUOTE_HEALTH,invalid_evidence
         PROCESS_QUOTE_HEALTH.reset('live');self.addCleanup(PROCESS_QUOTE_HEALTH.reset,'unknown')

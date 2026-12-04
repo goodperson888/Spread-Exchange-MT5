@@ -459,6 +459,14 @@ class HttpTests(unittest.TestCase):
         self.assertEqual(self.request('/api/config', {}, headers={'X-Local-App':'GoldPairLocal','Origin':'https://example.com'})[0], 403)
         self.assertEqual(self.request('/api/config', headers={'Host':'evil.test'})[0], 403)
 
+    def test_exchange_negative_entry_threshold_saves_and_reloads(self):
+        code, result = self.request('/api/config', {'strategy': {'entry_spread_usd': -15}})
+        self.assertEqual(code, 200, result)
+        code, result = self.request('/api/config')
+        self.assertEqual(code, 200, result)
+        self.assertEqual(result['config']['strategy']['entry_spread_usd'], -15)
+        self.assertEqual(result['errors'], [])
+
 
 if __name__ == '__main__': unittest.main()
 
@@ -489,11 +497,31 @@ class RuntimeThresholdTests(unittest.TestCase):
 
     def test_invalid_or_failed_save_does_not_change_effective_threshold(self):
         runtime = self.runtime()
-        for value in (None, '', ' ', True, 'nan', 'inf', -1):
+        for value in (None, '', ' ', True, 'nan', 'inf', -100001, 100001):
             with self.assertRaises(ValueError): runtime.apply_entry_threshold(value)
         with patch.object(server, 'load_config', return_value=copy.deepcopy(runtime.config)), patch.object(server, 'write_config', side_effect=OSError('disk full')):
             with self.assertRaises(OSError): runtime.apply_entry_threshold(3.5)
         self.assertEqual(runtime.config['strategy']['entry_spread_usd'], 5)
+
+    def test_exchange_negative_threshold_applies_without_changing_existing_groups(self):
+        runtime = self.runtime()
+        saved = copy.deepcopy(runtime.config)
+        with patch.object(server, 'load_config', return_value=saved), patch.object(server, 'write_config') as write:
+            runtime.apply_entry_threshold('-15')
+        self.assertEqual(write.call_args.args[0]['strategy']['entry_spread_usd'], -15)
+        self.assertEqual(runtime.config['strategy']['entry_spread_usd'], -15)
+        self.assertTrue(runtime.engine.state['enabled'])
+        self.assertEqual(runtime.engine.state['groups'][0]['parameters']['entry_spread_usd'], 5)
+        runtime.engine.save.assert_called_once_with('entry_threshold_applied',
+            {'value': -15, 'entry_spread_usd': -15})
+
+    def test_failed_negative_threshold_save_keeps_effective_threshold(self):
+        runtime = self.runtime()
+        with patch.object(server, 'load_config', return_value=copy.deepcopy(runtime.config)), \
+                patch.object(server, 'write_config', side_effect=OSError('disk full')):
+            with self.assertRaises(OSError): runtime.apply_entry_threshold('-15')
+        self.assertEqual(runtime.config['strategy']['entry_spread_usd'], 5)
+        runtime.engine.save.assert_not_called()
 
 
     def test_native_applies_both_bounds_without_changing_existing_group_or_mode(self):

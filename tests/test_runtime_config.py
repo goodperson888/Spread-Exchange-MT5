@@ -13,6 +13,29 @@ from test_trading_engine import quote
 
 
 class RuntimeConfigTests(unittest.TestCase):
+    def test_slow_status_file_and_database_reads_do_not_own_strategy_lock(self):
+        from pipeline_diagnostics import ObservedRLock
+        for phase in ('config','events'):
+            with self.subTest(phase=phase):
+                runtime=self.fixture();runtime.lock=ObservedRLock()
+                entered=threading.Event();release=threading.Event();result=[]
+                def slow(value):entered.set();release.wait(2);return value
+                def read():
+                    try:result.append(runtime.snapshot())
+                    except Exception as exc:result.append(exc)
+                loader=Mock(side_effect=lambda:slow(runtime.config)) if phase=='config' else Mock(return_value=runtime.config)
+                if phase=='events':runtime.store.events=lambda:slow([])
+                with patch('server.load_config',loader):
+                    worker=threading.Thread(target=read);worker.start()
+                    try:
+                        self.assertTrue(entered.wait(1))
+                        acquired=runtime.lock.acquire(timeout=.1,operation='strategy')
+                        self.assertTrue(acquired)
+                        if acquired:runtime.lock.release()
+                        self.assertFalse(release.is_set())
+                    finally:release.set();worker.join(2)
+                self.assertEqual(len(result),1);self.assertIsInstance(result[0],dict)
+
     def fixture(self):
         runtime=TradingRuntime.__new__(TradingRuntime)
         runtime.config=config();runtime.config['execution']['mode']='live'

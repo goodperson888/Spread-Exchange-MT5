@@ -32,6 +32,7 @@ from trading_engine import Engine, valid_group_quote
 from channel_evidence import ChannelError, failure_evidence
 from trading_store import Store, storage_error_message
 from maintenance_work import MaintenanceWork
+from pipeline_diagnostics import ObservedRLock, lock_scope, acquire_lock
 from runtime_maintenance import MaintenanceMonitor
 from execution_latency import PROCESS_LATENCY
 from exit_observations import PROCESS_EXIT_OBSERVATIONS
@@ -39,7 +40,7 @@ from entry_observations import PROCESS_ENTRY_OBSERVATIONS
 from entry_confirmation import DEFAULTS as CONFIRMATION_DEFAULTS
 import exchange_fee_reference
 from entry_economics import estimate as estimate_entry_economics
-from execution_diagnostics import export_report,register_transport,register_connection
+from execution_diagnostics import export_report,register_transport,register_connection,register_runtime_lock
 from chart_reference import ReferenceHistory
 import position_adoption
 import exit_rules
@@ -103,7 +104,8 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
     never copied into SQLite events or trading records.
     """
     def __init__(self):
-        self.lock = threading.RLock()
+        self.lock = ObservedRLock()
+        register_runtime_lock(self.lock)
         self.store = Store(TRADING_DB_PATH)
         self.engine = Engine(self.store, PaperBroker())
         self.latency = PROCESS_LATENCY
@@ -236,7 +238,7 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
         if mode == 'live' and exchange_venues.venue(config)=='binance' and (not api_key or not api_secret):
             raise ValueError('实盘连接需要币安 API Key 和 Secret Key；请先保存本机连接配置')
         
-        with self.lock:
+        with lock_scope(self.lock,'connect'):
             progress = self._exchange_progress
             progress('VALIDATE_CONTEXT')
             if self._native_connection_pending():
@@ -424,7 +426,7 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
                 self.maintenance.start()
                 self.quote_events.publish(new_quote)
                 self.connected=True
-                register_transport(new_stream)
+                register_transport(new_stream,new_pump)
                 self.reconciled=mode=='paper'
             except Exception as exc:
                 self.last_error=storage_error_message(exc)
@@ -450,7 +452,7 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
     def _external_capture(self, monitor):
         # A background observer never waits for paired execution or borrows its
         # terminal/client. Recovery groups also need read-only history repair.
-        if not self.lock.acquire(blocking=False): return None
+        if not acquire_lock(self.lock,'external_capture',blocking=False): return None
         try:
             if (self.stop_event.is_set() or monitor.stopped.is_set() or monitor is not getattr(self,'external_monitor',None)
                     or not self.connected or self.config['execution']['mode']!='live'
@@ -464,7 +466,7 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
         finally: self.lock.release()
 
     def _opening_fee_publish(self, monitor, token, order_id, fee):
-        if not self.lock.acquire(blocking=False): return False
+        if not acquire_lock(self.lock,'external_publish',blocking=False): return False
         try:
             if (self.stop_event.is_set() or monitor.stopped.is_set() or not self.connected
                     or monitor is not getattr(self,'external_monitor',None)
@@ -492,7 +494,7 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
         finally: self.lock.release()
 
     def _external_publish(self, monitor, token, phase, proposals, errors, mt5_snapshot=None, history_probe=None, exposure_proof=None):
-        if not self.lock.acquire(blocking=False): return False
+        if not acquire_lock(self.lock,'external_apply',blocking=False): return False
         try:
             if (self.stop_event.is_set() or monitor.stopped.is_set() or not self.connected
                     or monitor is not getattr(self,'external_monitor',None)
@@ -709,7 +711,7 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
         if self.pump: self.pump.bridge = self.push_bridge
 
     def push_setup(self):
-        with self.lock:
+        with lock_scope(self.lock,'push_setup'):
             self._start_push_bridge()
             c = self.config or load_config()
             return dict(port=self.push_bridge.port, token=self.push_bridge.token,
@@ -903,7 +905,7 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
             changed = self.market_wake.wait(.1)
             self.market_wake.clear()
             lock_queued=time.monotonic()
-            with self.lock:
+            with lock_scope(self.lock,'strategy'):
                 latency=getattr(self,'latency',None)
                 if latency: latency.record('strategy_lock_wait_ms',(time.monotonic()-lock_queued)*1000)
                 if not self.connected or not self.config:
@@ -989,7 +991,7 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
     def start(self, current_config=None):
         if getattr(self,'pool',None): return self._pool_start(current_config)
         if self.config and native_pair(self.config): return self._native_start(current_config)
-        with self.lock:
+        with lock_scope(self.lock,'start'):
             if self._native_connection_pending(): raise ValueError('双品种行情仍在连接，暂不能启动新开仓')
             if not self.connected:
                 raise ValueError('请先连接并完成双边规格校验')
@@ -1020,12 +1022,12 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
             return self.snapshot()
 
     def pause(self):
-        with self.lock:
+        with lock_scope(self.lock,'pause'):
             self.engine.pause()
             return self.snapshot()
 
     def apply_exit_rules(self, body):
-        with self.lock:
+        with lock_scope(self.lock,'exit_rules'):
             if not self.connected:raise ValueError('请先连接双边行情')
             if not self.reconciled:raise ValueError('请先完成持仓对账')
             config=self.config
@@ -1048,7 +1050,7 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
         Connection/account changes remain gated by reconnect and reconciliation;
         this setting is safe to change while the quote stream is running.
         """
-        with self.lock:
+        with lock_scope(self.lock,'entry_threshold'):
             if getattr(self,'pool',None):raise ValueError('多终端模式请在连接设置中分别维护每个终端对的阈值，保存后重新连接')
             if not self.connected:
                 raise ValueError('请先连接双边行情，再应用开仓阈值')
@@ -1058,8 +1060,8 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
                 threshold = float(value)
             except (TypeError, ValueError):
                 raise ValueError('开仓阈值必须是数字')
-            if not math.isfinite(threshold) or threshold < (-100000 if native_pair(self.config) else 0) or threshold > 100000:
-                raise ValueError('开仓上限必须在 -100000～100000 之间' if native_pair(self.config) else '开仓阈值必须在 0 到 100000 USD/盎司之间')
+            if not math.isfinite(threshold) or not -100000 <= threshold <= 100000:
+                raise ValueError('开仓阈值必须在 -100000～100000 之间')
             # Persist only this field; never overwrite newer saved credentials
             # or other pending edits with the older runtime configuration.
             saved = load_config()
@@ -1079,7 +1081,7 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
             return self.snapshot()
 
     def close_group(self, group=None, reason='用户请求平仓'):
-        with self.lock:
+        with lock_scope(self.lock,'manual_close'):
             if self.config and self.config['execution']['mode']=='live' and not self.reconciled:
                 raise ValueError('请先完成持仓对账，再请求平仓')
             if not self.quote:
@@ -1165,7 +1167,7 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
 
     def adoption_plan(self, body):
         if self.config and native_pair(self.config): raise ValueError('同一 MT5 双品种暂只管理本程序创建的交易组，不自动接管外部仓位')
-        with self.lock:
+        with lock_scope(self.lock,'adoption_plan'):
             mt5,positions,pending=self._adoption_read()
             tickets=body.get('tickets',[])
             if not isinstance(tickets,list) or any(not isinstance(t,str) for t in tickets):
@@ -1176,7 +1178,7 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
             return {'preview':{k:v for k,v in p.items() if k not in ('fingerprint','binance_key_fingerprint')}}
 
     def adoption_confirm(self, body):
-        with self.lock:
+        with lock_scope(self.lock,'adoption_confirm'):
             token=body.get('preview_id')
             # A lost HTTP response can be retried without importing twice.
             if any(g.get('imported') and g['id']==token for g in self.engine.state['groups']):
@@ -1198,7 +1200,7 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
             return result
 
     def adoption_manage(self, body):
-        with self.lock:
+        with lock_scope(self.lock,'adoption_manage'):
             g=next((g for g in self.engine.active() if g.get('imported') and g['id']==body.get('group')),None)
             if not g: raise ValueError('未找到活动接管篮子')
             if g['status']!='open': raise ValueError('篮子正在平仓或有异常，请先处理订单状态')
@@ -1243,9 +1245,9 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
 
     def reconcile(self):
         if getattr(self,'pool',None):
-            with self.lock:return self._pool_reconcile()
+            with lock_scope(self.lock,'reconcile'):return self._pool_reconcile()
         if self.config and native_pair(self.config): return self._native_reconcile()
-        with self.lock:
+        with lock_scope(self.lock,'reconcile'):
             # 必须先连接才能进行对账
             if not self.connected:
                 raise ValueError('请先连接后再进行对账')
@@ -1365,8 +1367,10 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
             fresh=bool(self.connected and valid_group_quote(quote,pair_key(config),config['strategy'])))
 
     def snapshot(self):
-        with self.lock:
-            saved_config = load_config()
+        # Independent file/DB reads need not delay the strategy on standalone status requests.
+        saved_config = load_config()
+        events = self.store.events()
+        with lock_scope(self.lock,'snapshot'):
             # A valuation snapshot remains available while management is paused,
             # without invoking strategy decisions or changing durable state.
             st = copy.deepcopy(self.engine.state)
@@ -1403,7 +1407,7 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
                 'quote': quote, 'plan': self.plan,
                 'quote_wait':quote_wait,
                 'pool':self._pool_status() if getattr(self,'pool',None) else None,
-                'state': st, 'events': self.store.events(),
+                'state': st, 'events': events,
                 'entry_evaluation': PROCESS_ENTRY_OBSERVATIONS.summary(pair_key(display_config)) if display_config else {},
                 'entry_economics': self._entry_economics(display_config,quote),
                 'auto_values': {**self.market_meta, **({'mt5_transport':self.pump.mt5_transport, 'binance_transport':self.pump.binance_transport,
@@ -1439,7 +1443,7 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
             }
 
     def chart(self, since):
-        with self.lock:
+        with lock_scope(self.lock,'chart'):
             # Keep history available after a page refresh or service restart,
             # before a new connection has established the runtime key.
             config = self.config or load_config()
@@ -1453,7 +1457,7 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
         if not enabled:
             self.reference_history.suspend()
             return {'state':'disabled','samples':[],'message':'历史参考补取已关闭。'}
-        with self.lock:
+        with lock_scope(self.lock,'chart_reference'):
             config=copy.deepcopy(self.config or load_config())
             if getattr(self,'pool',None):config=copy.deepcopy(self.pool.contexts[self.pool.chart_key].config)
             elif pool_pair(config):
@@ -1612,8 +1616,10 @@ def validate_config(config):
         errors.append('数量和规格必须是有限数值')
     for key in ('entry_spread_usd', 'take_contraction_usd', 'max_slippage_usd', 'unwind_slippage_usd', 'entry_spread_slippage_usd'):
         value = float(strategy.get(key, 0))
-        if not math.isfinite(value) or (value < 0 and not (key=='entry_spread_usd' and native_pair(config))):
-            errors.append('价差、目标和滑点应为有限的非负数')
+        if not math.isfinite(value):
+            errors.append(key+' 必须是有限数值')
+        elif value < 0 and key != 'entry_spread_usd':
+            errors.append('收窄目标和滑点应为有限的非负数')
     if float(strategy.get('unwind_slippage_usd', 0)) < float(strategy.get('max_slippage_usd', 0)):
         errors.append('保护性平仓滑点不能小于普通最大滑点')
     window = float(config.get('binance', {}).get('recv_window_ms', 1000))
@@ -1884,7 +1890,7 @@ class Handler(BaseHTTPRequestHandler):
             body = self.read_body()
             if path=='/api/mt5/pool/save':
                 from mt5_pool_config import clean_pool,candidates,seed_rules
-                with TRADING.lock,LOCK:
+                with lock_scope(TRADING.lock,'config'),LOCK:
                     config=load_config()
                     if not pool_pair(config) or body.get('expected_pair_id')!=config['pair']['id']:
                         raise ValueError('当前终端池已变化，请刷新后编辑')
@@ -1909,7 +1915,7 @@ class Handler(BaseHTTPRequestHandler):
                     updated=False
                     if (result.get('connected') and result.get('identity_matches') and
                             result.get('endpoint_ready') and not result.get('blockers') and result.get('symbol')):
-                        with TRADING.lock,LOCK:
+                        with lock_scope(TRADING.lock,'config'),LOCK:
                             latest=load_config()
                             if latest!=config:raise ValueError('检查期间配置有修改，请重新检查')
                             if TRADING.engine.active() and (not endpoint['account'] or not endpoint['server']):
@@ -1921,7 +1927,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json({'ok':True,'result':result,'applied':updated,'config':config});return
                 finally:PROBE_LOCK.release()
             if path=='/api/mt5/pool/chart':
-                with TRADING.lock:
+                with lock_scope(TRADING.lock,'config'):
                     owner=getattr(TRADING,'pool',None)
                     if not owner or body.get('edge') not in owner.contexts:raise ValueError('请先连接并选择有效终端对')
                     owner.chart_key=body['edge'];TRADING.plan=owner.contexts[owner.chart_key].plan
@@ -1930,7 +1936,7 @@ class Handler(BaseHTTPRequestHandler):
                     result=TRADING.snapshot()
                 self.send_json({'ok':True,**result});return
             if path in ('/api/pairs/save','/api/pairs/activate','/api/pairs/delete'):
-                with TRADING.lock, LOCK:
+                with lock_scope(TRADING.lock,'config'), LOCK:
                     config=load_config();catalogue=pair_profiles.catalogue(config,read_json(DATA/'combinations.json',{}))
                     rows=catalogue['profiles'];active=catalogue['active_id']
                     profile=next((x for x in rows if x['id']==body.get('id')),None)

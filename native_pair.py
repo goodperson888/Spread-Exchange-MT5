@@ -4,6 +4,7 @@ The persisted engine quantity is LOTS for these groups. Conversion to native
 contract quantity happens only at the broker boundary; prices stay unscaled.
 """
 import copy
+from pipeline_diagnostics import acquire_lock, lock_scope
 import math
 import threading
 import time
@@ -245,7 +246,7 @@ class NativePairObserver:
         return terminal
     def step(self,lane):
         r=self.runtime
-        if not r.lock.acquire(blocking=False): return
+        if not acquire_lock(r.lock,'maintenance_capture',blocking=False): return
         try:
             if self is not r.maintenance or not r.connected: return
             c=copy.deepcopy(r.config);key=pair_key(c)
@@ -260,7 +261,7 @@ class NativePairObserver:
         snapshots={leg:self._terminal(lane,leg).call('snapshot',symbol=name) for leg,name in
                    (('binance',short_symbol(c)),('mt5',c['mt5']['symbol']))}
         if lane=='account':
-            with r.lock:
+            with lock_scope(r.lock,'maintenance_publish'):
                 if self is not r.maintenance or pair_key(r.config)!=key: return
                 r._native_snapshots=snapshots
                 r._last_mt5_snapshot=snapshots['mt5'];r._last_mt5_snapshot_at=time.monotonic();r._mt5_risk_error=''
@@ -340,7 +341,7 @@ class NativePairObserver:
                 after=self._terminal(lane,leg).call('snapshot',symbol=short_symbol(c) if leg=='binance' else c['mt5']['symbol'])
                 if exposure(after)!=exposure(snapshots[leg]):
                     raise ValueError('MT5 仓位在成交核对期间变化，稍后重查；不会推算平仓')
-        with r.lock:
+        with lock_scope(r.lock,'maintenance_publish'):
             if (self is not r.maintenance or pair_key(r.config)!=key or
                     token!=evidence(r.engine.state,ids)): return
             changed=False
@@ -407,7 +408,7 @@ class NativePairObserver:
             try: self.step(lane)
             except Exception as exc:
                 r=self.runtime
-                with r.lock:
+                with lock_scope(r.lock,'maintenance_publish'):
                     if self is r.maintenance:
                         if lane=='account': r._mt5_risk_error='MT5 账户读取失败：'+str(exc)
                         else: r.external_close_status=dict(state='failed',checked_ms=stamp(),message=str(exc))
@@ -419,7 +420,7 @@ class NativePairRuntime:
         return (getattr(self,'connection_attempt',None) or {}).get('state')=='connecting'
 
     def _connection_status(self):
-        with self.lock:
+        with lock_scope(self.lock,'connect'):
             result=copy.deepcopy(getattr(self,'connection_attempt',None))
             if result and result['state']=='connecting':
                 result['elapsed_ms']=round((time.monotonic()-self._connection_started)*1000)
@@ -429,7 +430,7 @@ class NativePairRuntime:
         c=copy.deepcopy(config);c['symbol']=short_symbol(c)
         c['costs'].update(usdt_usd=1.,usdt_usd_auto=False,binance_fee_auto=False)
         mode=c['execution']['mode'];terminal=None;reader=None;installed=False;pump_installed=False
-        with self.lock:
+        with lock_scope(self.lock,'connect'):
             if self._native_connection_pending(): raise ValueError('双品种行情仍在连接，请等待当前检查完成')
             if self.engine.state.get('enabled'): raise ValueError('先暂停新开仓，再重新连接')
             if any(g['key']!=pair_key(c) for g in self.engine.active()): raise ValueError('仍有其他组合未平仓，禁止切换连接')
@@ -442,11 +443,11 @@ class NativePairRuntime:
             if seconds<=0: raise ValueError('双品种连接检查累计超过 25 秒')
             return min(12,seconds)
         def stage(label,work):
-            with self.lock: self.connection_attempt['stage']=label
+            with lock_scope(self.lock,'connect'): self.connection_attempt['stage']=label
             remaining();started=time.monotonic()
             try: return work()
             finally:
-                with self.lock:
+                with lock_scope(self.lock,'connect'):
                     self.connection_attempt['timings'].append(dict(stage=label,elapsed_ms=round((time.monotonic()-started)*1000)))
         try:
             # Slow native reads must not hold the trading/status lock. Keep any
@@ -464,7 +465,7 @@ class NativePairRuntime:
             pump=NativePairPump(self,reader,c)
             quote=stage('读取双品种首轮报价',lambda:pump.refresh(publish=False,timeout_seconds=remaining()))
             remaining()
-            with self.lock:
+            with lock_scope(self.lock,'connect'):
                 if self.stop_event.is_set(): raise ValueError('程序正在退出，连接已取消')
                 if self.engine.state.get('enabled'): raise ValueError('自动开仓状态发生变化，请先暂停后重新连接')
                 if any(g['key']!=pair_key(c) or g.get('leg_contracts')!=plan['leg_contracts'] for g in self.engine.active()):
@@ -497,7 +498,7 @@ class NativePairRuntime:
                 self.engine.save('native_pair_connect',self._connection_status())
                 return self.snapshot()
         except Exception as exc:
-            with self.lock:
+            with lock_scope(self.lock,'connect'):
                 message='双品种连接失败（'+self.connection_attempt['stage']+'）：'+str(exc)
                 self.connection_attempt.update(state='failed',message=message,elapsed_ms=round((time.monotonic()-self._connection_started)*1000))
                 if installed:
@@ -570,7 +571,7 @@ class NativePairRuntime:
         return True
 
     def _native_start(self,current_config):
-        with self.lock:
+        with lock_scope(self.lock,'start'):
             if self._native_connection_pending(): raise ValueError('双品种行情仍在连接，暂不能启动新开仓')
             if not self.connected or (current_config is not None and self.config_changed(current_config)):
                 raise ValueError('请先保存并连接当前组合')
@@ -583,7 +584,7 @@ class NativePairRuntime:
             return self.snapshot()
 
     def _native_reconcile(self):
-        with self.lock:
+        with lock_scope(self.lock,'reconcile'):
             if not self.connected: raise ValueError('请先连接双品种行情')
             if self.config['execution']['mode']=='paper':
                 for g in self.engine.active(): self.engine.resolve(g,force=True)

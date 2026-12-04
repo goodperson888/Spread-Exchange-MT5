@@ -10,6 +10,7 @@ import threading
 import time
 from execution_latency import LatencyStats, PROCESS_LATENCY
 from quote_fallback import BackgroundRead
+from pipeline_diagnostics import PhaseTrace
 from channel_evidence import ChannelError
 from quote_health import annotate_invalid, invalid_evidence, gap_context, PROCESS_QUOTE_HEALTH
 
@@ -209,6 +210,8 @@ class QuotePump:
         self.wait_signature = None
         self.health_pending = False
         self.refresh_trigger = None
+        self.timing=PhaseTrace();self.history_timing=PhaseTrace()
+        self.refresh_policy={}
         self.sample_wake = threading.Event()
         self.mt5_fallback = BackgroundRead(lambda:self._read_mt5(discard_older=True),self.changed,'pair-mt5-fallback',source='mt5_fallback')
         self.rest_fallback = BackgroundRead(lambda: observed_quote(self.exchange.quote(self.config['symbol'])),
@@ -227,6 +230,35 @@ class QuotePump:
 
     def waiting_snapshot(self):
         with self.lock:return dict(self.waiting) if self.waiting else None
+
+    def timing_snapshot(self):
+        return dict(intake=self.timing.snapshot(),history=self.history_timing.snapshot(),
+                    poll_interval_ms=self._poll_interval_ms(),
+                    rest_refresh=self.rest_fallback.status(self.refresh_policy.get('interval_ms',5000)/1000),
+                    rest_history=self.rest_fallback.history_snapshot(),refresh_policy=dict(self.refresh_policy),
+                    mt5_refresh=self.mt5_fallback.status(1),mt5_history=self.mt5_fallback.history_snapshot())
+
+    def _poll_interval_ms(self):
+        return min(self.config['execution']['poll_ms'],self.config['execution'].get('mt5_quote_poll_ms',50)
+                   if self.config['mt5']['adapter']=='native' else self.config['execution']['poll_ms'])
+
+    def _refresh_settings(self,interval,age,skew):
+        """Recovery-only acceleration; reserve ordinary reads as well as trade slots."""
+        status=self.rest_fallback.status(interval)
+        lead=min(max(500,status.get('request_ms',0)+100),min(age,skew)*.75)
+        allowed=True;reason='NORMAL';policy=dict(lead_ms=round(lead),interval_ms=round(interval*1000),allowed=True)
+        if getattr(self.exchange,'name','')=='Lighter':
+            from lighter_broker import REQUEST_BUDGET
+            budget=REQUEST_BUDGET.status()
+            # At most 34 of 46 ordinary slots; account/history checks keep 12.
+            allowed=not budget['backoff_ms'] and budget['used']<max(0,budget['read_limit']-12)
+            reason='BACKOFF' if budget['backoff_ms'] else 'RESERVE' if not allowed else 'RECOVERY'
+            interval=min(interval,max(.25,min(1,min(age,skew)/2000)))
+            policy.update(budget_used=budget['used'],budget_read_limit=budget['read_limit'],reserved_reads=12,
+                          budget_backoff_ms=budget['backoff_ms'],interval_ms=round(interval*1000),allowed=bool(allowed))
+        policy['reason']=reason
+        self.refresh_policy=policy
+        return interval,bool(allowed),lead
 
     def _sample(self,q,background):
         if self.quote_events:self.quote_events.publish(q)
@@ -257,7 +289,7 @@ class QuotePump:
         health=invalid_evidence(dict(key=key,binance=cached or {},mt5=mt5,
             binance_transport='REST 回退',mt5_transport=self.mt5_transport),key,c['strategy'],now)
         health['stage']='waiting_exchange'
-        health.update(gap_context(self.stream,refresh,role='rest_cache',trigger=self.refresh_trigger))
+        health.update(gap_context(self.stream,refresh,role='rest_cache',trigger=self.refresh_trigger,policy=self.refresh_policy))
         signature=(health['issues'],refresh['in_flight'],refresh['error_code'],refresh.get('requests'))
         if self.waiting and self.wait_signature==signature and now-self.waiting['time_ms']<1000:return
         if self.wait_started_counter is None:self.wait_started_counter=counter
@@ -304,13 +336,16 @@ class QuotePump:
         if mt5 is None:return
         # Read exchange AFTER any blocking terminal read, never pair a fresh MT5 tick with an old cached exchange tick.
         market = self.stream.quote(max_age_ms=age)
+        self.refresh_trigger=None;self.refresh_policy={}
         rest_interval=getattr(self.exchange,'quote_rest_interval',1.)
         if not isinstance(rest_interval,(int,float)):rest_interval=1.
         if market is None:
             self.refresh_trigger='WS_UNAVAILABLE'
             self.binance_transport = 'REST 回退'
             if background:
-                market,error=self.rest_fallback.read(rest_interval)
+                rest_interval,allowed,_lead=self._refresh_settings(rest_interval,age,c['strategy']['max_clock_skew_ms'])
+                self.refresh_policy['needed']=True
+                market,error=self.rest_fallback.read(rest_interval,allowed=allowed)
                 if error:
                     self._wait_exchange(mt5,market,rest_interval,background)
                     raise ChannelError(error,'exchange_rest')
@@ -330,11 +365,15 @@ class QuotePump:
             skew=c['strategy']['max_clock_skew_ms']
             remaining=min(age-(checked-a_at),skew-abs(a_at-b_at))
             headroom=min(500,age/4,skew/4)
+            # Consult only local budget/timing caches, never a platform here.
+            if background and a_at<b_at:
+                rest_interval,allowed,headroom=self._refresh_settings(rest_interval,age,skew)
+                self.refresh_policy['needed']=bool(-1000<=checked-b_at<=age and remaining<=headroom)
             # Prepare one throttled background read before the older exchange
             # leg fails alignment. Never wait here or replace a usable WS book.
             if background and a_at<b_at and -1000<=checked-b_at<=age and remaining<=headroom:
                 self.refresh_trigger='AGE_HEADROOM' if age-(checked-a_at)<=skew-abs(a_at-b_at) else 'ALIGNMENT_HEADROOM'
-                cached,_error=self.rest_fallback.read(rest_interval)
+                cached,_error=self.rest_fallback.read(rest_interval,allowed=allowed)
                 if remaining<0 and cached is not None:
                     from trading_config import pair_key
                     from trading_engine import valid_quote
@@ -359,12 +398,12 @@ class QuotePump:
         checked=milliseconds()
         q['valid'] = valid_quote(q,c,now=checked)
         annotate_invalid(q,q['key'],c['strategy'],checked,context=lambda:gap_context(
-            self.stream,self.rest_fallback.status(rest_interval),trigger=self.refresh_trigger))
+            self.stream,self.rest_fallback.status(rest_interval),trigger=self.refresh_trigger,policy=self.refresh_policy))
         if not q['valid']:self.health_pending=True
         elif self.health_pending:
             recovery=dict(checked_ms=checked,a_transport='rest_poll' if self.binance_transport=='REST 回退' else 'ws_push',
                           a_age_ms=checked-market['observed_ms'],b_age_ms=checked-mt5['observed_ms'])
-            recovery.update(gap_context(self.stream,self.rest_fallback.status(rest_interval),trigger=self.refresh_trigger))
+            recovery.update(gap_context(self.stream,self.rest_fallback.status(rest_interval),trigger=self.refresh_trigger,policy=self.refresh_policy))
             PROCESS_QUOTE_HEALTH.recover(q['key'],recovery)
             self.health_pending=False
         # Keep raw sample IDs unique without rounding the display/strategy to seconds.
@@ -383,21 +422,26 @@ class QuotePump:
             self.sample_wake.wait(.1);self.sample_wake.clear()
             pending=self._take_sample()
             if pending is not None:
+                self.history_timing.enter('history')
                 try:self.publish(pending)
                 except Exception as exc:
                     with self.lock:self.sampling_error=ChannelError(exc,'quote_history',prefix='行情历史写入失败：')
                     self.wake_strategy.set()
+                finally:self.history_timing.enter('idle')
             self.stopped.wait(.1)
+        self.history_timing.enter('closed')
 
     def run(self):
         while not self.stopped.is_set():
             self.changed.clear()
+            self.timing.enter('collect')
             try: self.collect(background=True)
             except Exception as exc:
                 with self.lock: self.error = ChannelError(exc)
                 self.wake_strategy.set()
-            self.changed.wait(min(self.config['execution']['poll_ms'],self.config['execution'].get('mt5_quote_poll_ms',50)
-                                  if self.config['mt5']['adapter']=='native' else self.config['execution']['poll_ms']) / 1000)
+            self.timing.enter('wait')
+            self.changed.wait(self._poll_interval_ms()/1000)
+        self.timing.enter('closed')
 
     def close(self):
         self.stopped.set(); self.changed.set();self.sample_wake.set()

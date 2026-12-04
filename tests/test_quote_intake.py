@@ -25,6 +25,21 @@ def eventually(check, timeout=2):
 
 
 class BackgroundReadTests(unittest.TestCase):
+    def test_denied_schedule_keeps_cache_and_request_history_is_bounded_and_sanitized(self):
+        wake=threading.Event();loader=Mock(side_effect=[ValueError('PRIVATE URL'),*range(40)])
+        source=BackgroundRead(loader,wake,'test-private-name',retry_seconds=0,source='exchange_rest')
+        self.addCleanup(source.close);source.value='cached'
+        for _ in range(10):self.assertEqual(source.read(0,allowed=False),('cached',None))
+        loader.assert_not_called()
+        for _ in range(40):
+            wake.clear();source.read(0);self.assertTrue(wake.wait(1))
+        rows=source.history_snapshot();self.assertEqual(len(rows),32)
+        self.assertEqual(source.status(0)['requests'],40)
+        self.assertGreaterEqual(rows[-1]['worker_queue_ms'],0)
+        self.assertGreaterEqual(rows[-1]['completed_ms'],rows[-1]['worker_started_ms'])
+        import json
+        self.assertNotIn('PRIVATE',json.dumps(rows));self.assertNotIn('test-private-name',json.dumps(rows))
+
     def test_status_is_memory_only_and_records_refresh_wait_and_request_time(self):
         entered=threading.Event();release=threading.Event();wake=threading.Event();clock=[100.]
         def load():entered.set();release.wait(2);return {'bid':1}
@@ -84,6 +99,52 @@ class IntakeTests(unittest.TestCase):
         def delayed(*args,**kwargs):entered.set();release.wait(3);return result
         mock.side_effect=delayed;self.addCleanup(release.set)
         return entered,release
+
+    def test_lighter_recovery_refreshes_before_old_five_second_cooldown_without_touching_ws(self):
+        pump,bridge,stream,terminal,wake,events,history=self.exchange_pump()
+        pump.exchange.name='Lighter';pump.exchange.quote_rest_interval=5
+        pump.config['strategy'].update(max_quote_age_ms=3000,max_clock_skew_ms=2000)
+        at=milliseconds();clock=time.monotonic()
+        bridge.quote.return_value=dict(bid=4300,ask=4300.2,time_ms=at,observed_ms=at)
+        stream.quote.return_value=dict(bid=4306,ask=4306.2,time_ms=at-1100,received_ms=at-1100)
+        pump.rest_fallback.completed=clock-1.1;pump.rest_fallback.request_ms=1000
+        entered,release=self.block(pump.exchange.quote,dict(bid=4307,ask=4307.2,time_ms=at,received_ms=at))
+        budget=dict(used=12,read_limit=46,backoff_ms=0)
+        with patch('lighter_broker.REQUEST_BUDGET.status',return_value=budget):
+            pump.collect(background=True);self.assertTrue(entered.wait(1))
+            for _ in range(30):pump.collect(background=True)
+        self.assertEqual(pump.read()[0]['binance']['bid'],4306)
+        self.assertTrue(pump.read()[0]['valid']);pump.exchange.quote.assert_called_once()
+        self.assertEqual(pump.refresh_policy['interval_ms'],1000)
+        self.assertEqual(pump.refresh_policy['lead_ms'],1100)
+        self.assertFalse(release.is_set());terminal.call.assert_not_called();history.assert_not_called()
+
+    def test_lighter_reserves_budget_and_backoff_blocks_dispatch_but_not_healthy_ws(self):
+        for used,backoff,reason in [(34,0,'RESERVE'),(46,0,'RESERVE'),(1,60000,'BACKOFF')]:
+            with self.subTest(reason=reason,used=used):
+                pump,bridge,stream,terminal,wake,events,history=self.exchange_pump()
+                pump.exchange.name='Lighter';pump.exchange.quote_rest_interval=5;at=milliseconds()
+                pump.config['strategy'].update(max_quote_age_ms=3000,max_clock_skew_ms=2000)
+                bridge.quote.return_value=dict(bid=4300,ask=4300.2,time_ms=at,observed_ms=at)
+                stream.quote.return_value=dict(bid=4306,ask=4306.2,time_ms=at-1600,received_ms=at-1600)
+                with patch('lighter_broker.REQUEST_BUDGET.status',return_value=dict(used=used,read_limit=46,backoff_ms=backoff)):
+                    pump.collect(background=True)
+                    self.assertTrue(pump.read()[0]['valid'])
+                    self.assertEqual(pump.refresh_policy['reason'],reason)
+                    stream.quote.return_value=None;pump.collect(background=True)
+                health=pump.waiting_snapshot()['quote_health']
+                self.assertFalse(health['refresh_policy']['allowed'])
+                self.assertEqual(health['refresh_policy']['reason'],reason)
+                self.assertIsNone(pump.read()[0]);pump.exchange.quote.assert_not_called()
+
+    def test_healthy_lighter_ticks_schedule_no_rest_reads(self):
+        pump,bridge,stream,terminal,wake,events,history=self.exchange_pump()
+        pump.exchange.name='Lighter';pump.exchange.quote_rest_interval=5
+        at=milliseconds();bridge.quote.return_value=dict(bid=4300,ask=4300.2,time_ms=at,observed_ms=at)
+        for n in range(30):
+            stream.quote.return_value=dict(bid=4306,ask=4306.2,time_ms=at+n,received_ms=at+n)
+            pump.collect(background=True)
+        pump.exchange.quote.assert_not_called()
 
     def test_alignment_prefetch_is_early_single_flight_and_never_replaces_usable_ws(self):
         pump,bridge,stream,terminal,wake,events,history=self.exchange_pump()

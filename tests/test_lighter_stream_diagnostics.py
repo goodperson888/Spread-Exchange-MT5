@@ -17,6 +17,27 @@ def snapshot():
 
 @unittest.skipIf(websocket is None,'websocket-client not installed')
 class LighterStreamDiagnosticsTests(unittest.TestCase):
+    def test_slow_receive_and_callback_are_separate_and_gap_timeline_is_exported(self):
+        clock=[10.];first=snapshot();second=snapshot()
+        second.update(type='update/order_book');second['order_book'].update(offset=2,nonce=11,begin_nonce=10)
+        ws=self.socket([(1,json.dumps(first)),(1,json.dumps(second))]);receive=ws.recv_frame.side_effect
+        def delayed_receive():clock[0]+=3;return receive()
+        ws.recv_frame.side_effect=delayed_receive
+        stream=LighterBookTicker(92);calls=[]
+        def callback():
+            clock[0]+=.4;calls.append(1)
+            if len(calls)==2:stream.stop_event.set()
+        stream.on_quote=callback
+        with patch('lighter_broker.time.perf_counter',side_effect=lambda:clock[0]), \
+             patch('lighter_broker.websocket.create_connection',return_value=ws):
+            stream._run();result=transport_snapshot(stream)
+        timing=result['receive_timing']
+        self.assertEqual(timing['timings']['receive']['max_ms'],3000)
+        self.assertEqual(timing['timings']['callback']['max_ms'],400)
+        self.assertTrue(any(r['kind']=='message_gap' and r['elapsed_ms']==3400 for r in timing['events']))
+        self.assertEqual(result['activity']['book_messages'],2)
+        self.assertNotIn('PRIVATE',json.dumps(result,allow_nan=False))
+
     def socket(self,frames):
         ws=websocket.WebSocket(enable_multithread=True);ws.connected=True
         def closed(*args,**kwargs):ws.connected=False

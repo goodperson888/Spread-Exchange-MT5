@@ -199,7 +199,7 @@ function syncConditionalFields(source='') {
   const pool=window.GoldPairPool?.enabled();
   $('native-direction-settings').hidden=!same||pool;$('entry-lower-field').hidden=!same||pool;$('native-reference-settings').hidden=!same||pool;
   $('entry-confirmation-settings').hidden=Boolean(pool);$('exit-confirmation-settings').hidden=Boolean(pool);
-  $('entry').min=same?'-100000':'0';
+  $('entry').min='-100000';
   const mcpAdapter=value('mt5-adapter')==='mcp';
   const incompatible=live && mcpAdapter;
   const compatibility=$('mode-compatibility');

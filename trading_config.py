@@ -121,7 +121,7 @@ def validate(c):
         raise ValueError('entry_spread_guard_enabled 必须是开关')
     bounds = {
         'mt5_lots': (0.000001, 10000), 'max_groups': (1, 50), 'cooldown_seconds': (1, 86400),
-        'max_total_lots': (0.000001, 10000), 'entry_spread_usd': (0, 100000),
+        'max_total_lots': (0.000001, 10000), 'entry_spread_usd': (-100000, 100000),
         'grid_spacing_usd': (0.000001, 100000), 'grid_max_adds': (0, 49),
         'take_contraction_usd': (0.000001, 100000), 'exit_spread_usd': (-100000, 100000),
         'min_net_profit_usd': (0, 1e9), 'group_max_loss_usd': (0.01, 1e9), 'total_max_loss_usd': (0.01, 1e9),
@@ -134,7 +134,6 @@ def validate(c):
         'entry_spread_slippage_usd': (0.01, 1000),
         'liquidity_max_usage_percent': (1, 100), 'liquidity_buffer_usd': (0, 1000),
     }
-    if native_pair(c): bounds['entry_spread_usd']=(-100000,100000)
     for k, (lo, hi) in bounds.items():
         v = s[k]
         if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or not lo <= v <= hi:

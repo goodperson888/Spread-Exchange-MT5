@@ -99,14 +99,21 @@ class InvalidQuoteObservations:
 PROCESS_QUOTE_HEALTH=InvalidQuoteObservations()
 
 
-def gap_context(stream,refresh,*,role='selected_quote',trigger=None):
+def gap_context(stream,refresh,*,role='selected_quote',trigger=None,policy=None):
     result=dict(exchange_stream=stream_evidence(stream),a_quote_role=role)
     if trigger in ('AGE_HEADROOM','ALIGNMENT_HEADROOM','WS_UNAVAILABLE'):result['refresh_trigger']=trigger
-    for field in ('in_flight','elapsed_ms','request_ms','retry_ms','requests','failures','started_ms','completed_ms','error_code'):
+    for field in ('in_flight','elapsed_ms','request_ms','retry_ms','requests','failures','started_ms','completed_ms','error_code','worker_queue_ms','worker_started_ms'):
         if field in refresh:result['refresh_'+field]=refresh[field]
     for field in ('failure','cause'):
         clean=safe_failure(refresh.get(field))
         if clean:result['refresh_'+field]=clean
+    if isinstance(policy,dict):
+        clean={k:v for k,v in policy.items() if k in ('lead_ms','interval_ms','budget_used','budget_read_limit',
+            'reserved_reads','budget_backoff_ms') and type(v) in (int,float) and 0<=v<=1e12}
+        if type(policy.get('allowed')) is bool:clean['allowed']=policy['allowed']
+        if type(policy.get('needed')) is bool:clean['needed']=policy['needed']
+        if policy.get('reason') in ('NORMAL','RECOVERY','BACKOFF','RESERVE'):clean['reason']=policy['reason']
+        result['refresh_policy']=clean
     return result
 
 

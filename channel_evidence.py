@@ -17,7 +17,7 @@ TYPES={'TimeoutError','ConnectionError','ConnectionResetError','ConnectionRefuse
        'WebSocketPayloadException','UnicodeDecodeError','SSLError','SSLCertVerificationError','gaierror','OTHER'}
 
 STREAM_ENUMS={
-    'phase':{'connect','subscribe','receive','decode','validate_message','heartbeat','book'},
+    'phase':{'connect','subscribe','receive','decode','validate_message','heartbeat','book','callback','idle','reconnect','closed'},
     'payload_type':{'text','bytes','bytearray','other'},
     'payload_shape':{'empty','whitespace_prefix','object_like','array_like','markup_like','other'},
     'message_type':{'ping','pong','subscribed/order_book','update/order_book','error','other','missing'},
@@ -33,7 +33,7 @@ STREAM_TIMINGS=('connect_ms','subscribe_ms','connection_elapsed_ms','since_last_
     'since_last_book_ms','message_gap_ms','retry_delay_ms','ping_interval_ms','ping_timeout_ms',
     'last_ping_ms','last_pong_ms','pending_ping_ms','heartbeat_rtt_ms',
     'connected_ms','last_message_ms','last_book_ms','book_gap_ms','max_book_gap_ms',
-    'max_message_gap_ms','decode_ms','book_apply_ms','pong_age_ms')
+    'max_message_gap_ms','decode_ms','book_apply_ms','pong_age_ms','phase_started_ms','phase_age_ms')
 
 
 def safe_stream_context(row):
@@ -47,7 +47,7 @@ def safe_stream_context(row):
         if type(value) is int and 0<=value<2**64:result[key]=value
     for key in STREAM_TIMINGS:
         value=row.get(key)
-        ceiling=2**53-1 if key in ('connected_ms','last_message_ms','last_book_ms','last_ping_ms','last_pong_ms') else 1e12
+        ceiling=2**53-1 if key in ('connected_ms','last_message_ms','last_book_ms','last_ping_ms','last_pong_ms','phase_started_ms') else 1e12
         if type(value) in (int,float) and 0<=value<=ceiling and math.isfinite(value):result[key]=value
     if type(row.get('opcode')) is int and row['opcode'] in (0,1,2,8,9,10):result['opcode']=row['opcode']
     if type(row.get('close_code')) is int and 0<=row['close_code']<65536:result['close_code']=row['close_code']

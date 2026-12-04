@@ -454,6 +454,19 @@ test('configuration saves carry the pair identity and independent directional fi
  assert.match(f.el('config-status').textContent,/组合乙/);
 });
 
+test('exchange entry threshold accepts and saves a signed value for either venue',async()=>{
+ for(const exchange of ['binance','lighter']) {
+  const f=await fixture();
+  f.run(`populate({...formConfig(),pair:{id:"negative-${exchange}",type:"exchange_mt5",exchange:"${exchange}"}})`);
+  assert.equal(f.el('entry').min,'-100000');
+  f.edit('entry','-15');
+  await f.run('saveConfig()');
+  const body=f.calls.filter(c=>c.url==='/api/config'&&c.body).at(-1).body;
+  assert.equal(body.strategy.entry_spread_usd,-15);
+  assert.equal(body.expected_pair_id,`negative-${exchange}`);
+ }
+});
+
 test('shared entry confirmation saves both combinations and independent profit confirmation',async()=>{
  const f=await fixture();
  assert.equal(f.el('entry-confirm-mode').value,'at_or_better');

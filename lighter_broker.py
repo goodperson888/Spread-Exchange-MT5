@@ -19,6 +19,7 @@ from urllib.request import build_opener, ProxyHandler, Request
 from trading_brokers import ApiError, BinanceBookTicker, Binance, websocket
 from execution_evidence import capture_receipt
 from channel_evidence import failure_evidence, request_cause, stream_message_evidence, safe_stream_context
+from pipeline_diagnostics import PhaseTrace
 
 BASE='https://mainnet.zklighter.elliot.ai'
 _ORDER_TIMINGS=ContextVar('lighter_order_timings',default=None)
@@ -690,21 +691,24 @@ class LighterBookTicker(BinanceBookTicker):
         self.heartbeat={}
         self.activity={}
         self.activity_times={}
+        self.receive_timing=PhaseTrace()
 
     def heartbeat_snapshot(self):
         with self.lock:return dict(self.heartbeat)
 
     def activity_snapshot(self):
         """Memory-only receive evidence, including idle but connected sockets."""
+        trace=self.receive_timing.snapshot()
         with self.lock:
             result=dict(self.activity);result.update(self.heartbeat)
+            result.update({k:trace[k] for k in ('phase','phase_started_ms','phase_age_ms') if k in trace})
             now=time.perf_counter()
             for name,field in (('message','since_last_message_ms'),('book','since_last_book_ms'),
                                ('pong','pong_age_ms'),('ping','pending_ping_ms')):
                 if name in self.activity_times:result[field]=round(max(0,now-self.activity_times[name])*1000,3)
             return result
 
-    def handle(self,message,*,received_counter=None):
+    def handle(self,message,*,received_counter=None,received_ms=None):
         received_counter=time.perf_counter() if received_counter is None else received_counter
         kind=message.get('type')
         if kind not in ('subscribed/order_book','update/order_book'):return False
@@ -728,7 +732,7 @@ class LighterBookTicker(BinanceBookTicker):
         if stamp is None:stamp=now
         if isinstance(stamp,bool) or not isinstance(stamp,(int,float)) or not math.isfinite(stamp):raise ValueError('盘口时间无效')
         q=dict(bid=float(b),ask=float(a),bid_qty=float(levels['bids'][b]),ask_qty=float(levels['asks'][a]),
-               time_ms=int(stamp),received_ms=now,source_sequence=f'{offset}:{nonce}',time_basis='source' if message.get('timestamp') else 'receipt_only',
+               time_ms=int(stamp),received_ms=now if received_ms is None else received_ms,source_sequence=f'{offset}:{nonce}',time_basis='source' if message.get('timestamp') else 'receipt_only',
                _push_received_perf_counter=received_counter)
         with self.lock:
             previous=self.activity_times.get('book')
@@ -743,7 +747,10 @@ class LighterBookTicker(BinanceBookTicker):
                 self.interruptions[-1]=dict(self.interruptions[-1],recovered_ms=now)
                 self._interrupted=False
         self.ready.set()
-        if self.on_quote:self.on_quote()
+        self.receive_timing.enter('callback')
+        try:
+            if self.on_quote:self.on_quote()
+        finally:self.receive_timing.enter('idle')
         return True
 
     def depth_snapshot(self):
@@ -778,7 +785,9 @@ class LighterBookTicker(BinanceBookTicker):
         while not self.stop_event.is_set():
             ws=None
             phase='connect';opcode=raw=message=None
+            self.receive_timing.enter('connect')
             started=time.perf_counter();last_message=last_book=message_gap=None
+            outside_started=None
             connect_ms=subscribe_ms=None;data_messages=book_messages=app_pings=0
             client_pings=control_pings=control_pongs=0;pending_ping=None;ping_sent=None
             heartbeat=dict(ping_interval_ms=20000,ping_timeout_ms=20000,client_pings=0,control_pings=0,control_pongs=0)
@@ -795,6 +804,7 @@ class LighterBookTicker(BinanceBookTicker):
                                        data_messages=0,book_messages=0,app_pings=0)
                     self.activity_times={}
                 phase='subscribe';subscribe_started=time.perf_counter()
+                self.receive_timing.enter('subscribe')
                 ws.send(json.dumps(dict(type='subscribe',channel=f'order_book/{self.market_id}')));ws.settimeout(5)
                 subscribe_ms=round((time.perf_counter()-subscribe_started)*1000,3)
                 subscribed=last_ping=time.perf_counter()
@@ -804,6 +814,7 @@ class LighterBookTicker(BinanceBookTicker):
                     # The low-level WS client has no automatic client keepalive.
                     # Use control frames; acknowledgements never renew book age.
                     phase='heartbeat';now=time.perf_counter()
+                    self.receive_timing.enter('heartbeat')
                     if pending_ping is not None and now-ping_sent>=20:
                         raise ApiError('HEARTBEAT_TIMEOUT','Lighter WebSocket 保活响应超时',kind='timeout')
                     if pending_ping is None and now-last_ping>=20:
@@ -813,6 +824,10 @@ class LighterBookTicker(BinanceBookTicker):
                         with self.lock:
                             self.heartbeat=dict(heartbeat);self.activity_times['ping']=ping_sent
                     phase='receive';opcode=raw=message=message_gap=None
+                    if outside_started is not None:
+                        self.receive_timing.measure('outside_receive',(time.perf_counter()-outside_started)*1000)
+                        outside_started=None
+                    self.receive_timing.enter('receive')
                     # Preserve recv()'s read lock and the library's existing
                     # ping/pong and fragmentation handling, retaining opcode.
                     try:
@@ -821,7 +836,11 @@ class LighterBookTicker(BinanceBookTicker):
                         if time.perf_counter()-(last_message if last_message is not None else subscribed)>=30:raise
                         continue
                     received_counter=time.perf_counter()
+                    outside_started=received_counter
+                    received_ms=int(time.time()*1000)
+                    self.receive_timing.enter('validate_message')
                     message_gap=(received_counter-last_message)*1000 if last_message is not None else None
+                    self.receive_timing.gap(message_gap)
                     last_message=received_counter
                     with self.lock:
                         self.activity_times['message']=received_counter
@@ -847,26 +866,30 @@ class LighterBookTicker(BinanceBookTicker):
                         continue
                     if opcode not in (1,2):raise ApiError('UNEXPECTED_FRAME','Lighter WebSocket 消息类型异常',kind='invalid_response')
                     data_messages+=1;phase='decode'
+                    self.receive_timing.enter('decode')
                     if isinstance(raw,(str,bytes,bytearray)) and not raw:
                         raise ApiError('EMPTY_MESSAGE','Lighter WebSocket 收到空消息',kind='invalid_response')
                     decoded=raw.decode('utf-8') if opcode==1 and isinstance(raw,bytes) else raw
                     message=json.loads(decoded)
                     with self.lock:self.activity['decode_ms']=round(max(0,time.perf_counter()-received_counter)*1000,3)
                     phase='validate_message'
+                    self.receive_timing.enter('validate_message')
                     if not isinstance(message,dict):raise ApiError('MESSAGE_NOT_OBJECT','Lighter WebSocket 消息结构异常',kind='invalid_response')
                     if message.get('type')=='ping':
                         with self.lock:
                             self.activity.update(app_pings=self.activity['app_pings']+1,last_message_type='application_ping')
-                        app_pings+=1;phase='heartbeat';ws.send(json.dumps(dict(type='pong')));continue
+                        app_pings+=1;phase='heartbeat';self.receive_timing.enter('heartbeat');ws.send(json.dumps(dict(type='pong')));continue
                     if message.get('error') or message.get('type')=='error':raise ValueError('订阅失败')
                     phase='book'
+                    self.receive_timing.enter('book')
                     apply_started=time.perf_counter()
-                    if self.handle(message,received_counter=received_counter):
+                    if self.handle(message,received_counter=received_counter,received_ms=received_ms):
                         backoff=1;book_messages+=1;last_book=received_counter
                         with self.lock:
                             self.activity.update(last_message_type='book_snapshot' if message['type']=='subscribed/order_book' else 'book_update',
                                                  book_apply_ms=round(max(0,time.perf_counter()-apply_started)*1000,3))
             except Exception as exc:
+                self.receive_timing.enter('reconnect')
                 now=time.perf_counter()
                 context=stream_message_evidence(exc,phase,opcode,raw,message)
                 context.update(connect_ms=connect_ms,subscribe_ms=subscribe_ms,
@@ -890,9 +913,12 @@ class LighterBookTicker(BinanceBookTicker):
                     self.error=('Lighter 返回地区限制（20558），请核对平台服务范围与账户资格' if code==20558 else
                                 f'Lighter WebSocket 中断（{type(exc).__name__}），自动重新订阅')
             finally:
+                if outside_started is not None:
+                    self.receive_timing.measure('outside_receive',(time.perf_counter()-outside_started)*1000)
                 with self.lock:self.socket=None
                 try:
                     if ws:ws.close()
                 except Exception:pass
             if self.stop_event.wait(backoff):break
             backoff=min(30,backoff*2)
+        self.receive_timing.enter('closed')
