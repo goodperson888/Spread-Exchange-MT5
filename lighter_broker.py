@@ -19,13 +19,41 @@ from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 from urllib.parse import urlencode, urlsplit
 from urllib.request import build_opener, ProxyHandler, Request
 from trading_brokers import ApiError, BinanceBookTicker, Binance, websocket
-from execution_evidence import capture_receipt
+from execution_evidence import capture_receipt, sdk_failure_evidence
 from channel_evidence import failure_evidence, request_cause, stream_message_evidence, safe_stream_context
 from pipeline_diagnostics import PhaseTrace
 
 BASE='https://mainnet.zklighter.elliot.ai'
 _ORDER_TIMINGS=ContextVar('lighter_order_timings',default=None)
 _ORDER_PROGRESS=ContextVar('lighter_order_progress',default=None)
+_ORDER_PLAN=ContextVar('lighter_order_plan',default=None)
+
+
+class _SubmissionExpired(Exception):
+    """The SDK has not entered send_tx; no signed payload may leave this call."""
+
+
+def _check_submission_deadline():
+    plan=_ORDER_PLAN.get()
+    if plan is None:return
+    now=time.monotonic()
+    reason=('deadline' if now>=plan['deadline'] else
+            'quote_expired' if now>=plan.get('quote_deadline',math.inf) else None)
+    if reason:
+        plan.setdefault('_progress',{}).update(stage='expired_before_send',blocked_reason=reason,
+            blocked_ms=int(wall_time()*1000))
+        raise _SubmissionExpired()
+
+
+def _sdk_failure(plan,error,phase):
+    row=request_cause(error,'runtime')
+    row.update(phase=phase,exception_type=type(error).__name__ if type(error).__name__ in (
+        'ApiException','BadRequestException','UnauthorizedException','ForbiddenException',
+        'NotFoundException','ServiceException','UnprocessableEntityException') else row['exception_type'])
+    status=getattr(error,'status',None)
+    if type(status) is int and 100<=status<=599:row.update(http_status=status,error_kind='exchange')
+    if isinstance(error,asyncio.CancelledError):row['exception_type']='CancelledError'
+    plan['_sdk_failure']=sdk_failure_evidence(row)
 
 
 class _OrderTimingMixin:
@@ -39,17 +67,36 @@ class _OrderTimingMixin:
         if evidence is None:return super().sign_create_order(*args,**kwargs)
         progress=_ORDER_PROGRESS.get()
         if progress is not None:progress['stage']='signing'
+        plan=_ORDER_PLAN.get()
+        # The pinned SDK reserves its nonce before invoking this method. Keep
+        # only the key locally so an unsent abort can release that reservation.
+        if plan is not None and type(kwargs.get('api_key_index')) is int:
+            plan['_reserved_nonce_key']=kwargs['api_key_index']
+        _check_submission_deadline()
         started=time.monotonic()
-        try:return super().sign_create_order(*args,**kwargs)
+        try:
+            result=super().sign_create_order(*args,**kwargs)
+        except Exception as exc:
+            if plan is not None:_sdk_failure(plan,exc,'signing')
+            raise
         finally:evidence['lighter_sign_ms']=round((time.monotonic()-started)*1000,3)
+        _check_submission_deadline()
+        return result
 
     async def send_tx(self,*args,**kwargs):
         evidence=_ORDER_TIMINGS.get()
         if evidence is None:return await super().send_tx(*args,**kwargs)
+        # A synchronous native signature can block asyncio's timeout callback.
+        # Recheck at the actual transport boundary, not just before create_order.
+        _check_submission_deadline()
         progress=_ORDER_PROGRESS.get()
         if progress is not None:progress.update(stage='sending',send_started_ms=int(wall_time()*1000))
         started=time.monotonic()
         try:return await super().send_tx(*args,**kwargs)
+        except BaseException as exc:
+            plan=_ORDER_PLAN.get()
+            if plan is not None:_sdk_failure(plan,exc,'sending')
+            raise
         finally:
             evidence['lighter_send_tx_ms']=round((time.monotonic()-started)*1000,3)
             if progress is not None:progress['send_completed_ms']=int(wall_time()*1000)
@@ -115,9 +162,17 @@ def order_plan(order,spec):
             qty>decimal(f['maxQty']) or price<=0): raise ValueError('Lighter 订单数量或保护价不符合规格')
     if qty*price<decimal(spec['filters']['MIN_NOTIONAL']['notional']):
         raise ValueError('Lighter 订单金额低于最小名义金额')
-    return dict(market_index=spec['market_id'],base_amount=int(qty*scale),price=int(price*price_scale),
+    plan=dict(market_index=spec['market_id'],base_amount=int(qty*scale),price=int(price*price_scale),
                 qty=qty,limit=price,is_ask=ask,reduce_only=order['action']=='close',
                 deadline=order.get('_submit_deadline_monotonic',time.monotonic()+1.5))
+    if order['action']=='open':
+        observed=[side.get('observed_ms',side.get('time_ms')) for side in order.get('quote_context',{}).values() if isinstance(side,dict)]
+        observed=[at for at in observed if type(at) in (int,float) and math.isfinite(at)]
+        age=order.get('max_depth_age_ms',3000)
+        if observed and type(age) in (int,float) and math.isfinite(age):
+            remaining=age-max(0,wall_time()*1000-min(observed))
+            plan['quote_deadline']=time.monotonic()+max(0,remaining)/1000
+    return plan
 
 
 def terminal_receipt(row,plan,account,index):
@@ -187,7 +242,23 @@ class SDKSession:
         """Copy only local stages/timings, including a send that outlived its caller."""
         plan=getattr(self,'order_progress',{}).get((market,index))
         if plan is None:return {}
-        return dict(dispatch_progress=dict(plan.get('_progress',{})),timings=dict(plan.get('_evidence',{})))
+        result=dict(dispatch_progress=dict(plan.get('_progress',{})),timings=dict(plan.get('_evidence',{})))
+        failure=sdk_failure_evidence(plan.get('_sdk_failure'))
+        if failure:result['sdk_failure']=failure
+        return result
+
+    def unsent(self,market,index):
+        """Only a completed local abort proves no transaction was submitted."""
+        plan=getattr(self,'order_progress',{}).get((market,index),{})
+        result=plan.get('_unsent_result')
+        return dict(result) if result is not None else None
+
+    @staticmethod
+    def _not_sent(plan,code='DISPATCH_NOT_STARTED',**extra):
+        result=dict(status='done',qty=0,price=0,accepted=False,submitted=False,error_code=code,
+            error_kind='local_validation',error='Lighter 本机拦截，订单未发送',**extra)
+        plan['_unsent_result']=result
+        return dict(result)
 
     def auth(self):
         token,error=self.sdk.create_auth_token_with_expiry(api_key_index=self.key_index)
@@ -293,29 +364,54 @@ class SDKSession:
         async with self.write_lock:
             plan.setdefault('_evidence',{})['lighter_signer_queue_ms']=round((time.monotonic()-queued)*1000,3)
             if time.monotonic()>=plan['deadline']:
-                progress['stage']='expired_before_send';return dict(accepted=False,submitted=False)
+                progress.update(stage='expired_before_send',blocked_reason='deadline',blocked_ms=int(wall_time()*1000))
+                return self._not_sent(plan)
+            if getattr(self,'_nonce_invalid',False):
+                progress.update(stage='expired_before_send',blocked_reason='nonce_recovery')
+                return self._not_sent(plan)
             try:self.budget.take(priority=True)
             except ApiError:
-                progress['stage']='rate_limited';return dict(accepted=False,submitted=False,rate_limited=True)
+                progress['stage']='rate_limited';return self._not_sent(plan,rate_limited=True)
             started=time.monotonic()
             progress.update(stage='sdk',sdk_started_ms=int(wall_time()*1000))
             timing_token=_ORDER_TIMINGS.set(plan['_evidence'])
             progress_token=_ORDER_PROGRESS.set(progress)
+            plan_token=_ORDER_PLAN.set(plan)
             try:
                 _,response,error=await asyncio.wait_for(self.sdk.create_order(market_index=plan['market_index'],
                     client_order_index=index,base_amount=plan['base_amount'],price=plan['price'],is_ask=plan['is_ask'],
                     order_type=self.sdk.ORDER_TYPE_LIMIT,time_in_force=self.sdk.ORDER_TIME_IN_FORCE_IMMEDIATE_OR_CANCEL,
                     reduce_only=plan['reduce_only'],order_expiry=self.sdk.DEFAULT_IOC_EXPIRY),15)
-            except Exception:
+            except _SubmissionExpired:
+                plan['_sdk_failure']=dict(phase='before_send',error_code='TIMEOUT',
+                    error_kind='local_validation',exception_type='TimeoutError')
+                # The SDK decorator does not catch our local abort. Release its
+                # reserved nonce with the official manager while still holding
+                # the account write lock; never adjust nonce counters ourselves.
+                key=plan.get('_reserved_nonce_key')
+                if type(key) is int:
+                    try:self.sdk.nonce_manager.acknowledge_failure(key)
+                    except Exception as exc:
+                        self._nonce_invalid=True
+                        _sdk_failure(plan,exc,'nonce_recovery')
+                return self._not_sent(plan,'STALE_EXECUTION_QUOTE' if progress.get('blocked_reason')=='quote_expired' else 'DISPATCH_NOT_STARTED')
+            except BaseException as exc:
+                if '_sdk_failure' not in plan:
+                    _sdk_failure(plan,exc,'nonce' if progress.get('stage')=='sdk' else 'sdk')
                 progress['stage']='sdk_failed'
                 raise
             finally:
                 _ORDER_TIMINGS.reset(timing_token)
                 _ORDER_PROGRESS.reset(progress_token)
+                _ORDER_PLAN.reset(plan_token)
                 plan['_evidence']['lighter_sdk_send_ms']=round((time.monotonic()-started)*1000,3)
                 progress['sdk_completed_ms']=int(wall_time()*1000)
             # Error strings and signed payloads never leave this session.
             accepted=bool(not error and response and as_dict(response).get('code')==200)
+            if not accepted and '_sdk_failure' not in plan:
+                plan['_sdk_failure']=sdk_failure_evidence(dict(phase='response',error_code='UNKNOWN',
+                    error_kind='exchange',error_present=bool(error),
+                    response_code=as_dict(response).get('code') if response is not None else None))
             progress['stage']='awaiting_fill' if accepted else 'not_accepted'
             return dict(accepted=accepted,submitted=True)
 
@@ -578,6 +674,8 @@ class Lighter:
         def measured(result):
             result['timings']={key:value for key,value in evidence.copy().items() if key.endswith('_ms')}
             result['dispatch_progress']=dict(plan.get('_progress',{}))
+            failure=sdk_failure_evidence(plan.get('_sdk_failure'))
+            if failure:result['sdk_failure']=failure
             if 'confirmation_source' in evidence:result['confirmation_source']=evidence['confirmation_source']
             return result
         if order.get('depth_guard'):
@@ -602,8 +700,12 @@ class Lighter:
             try:accepted=session.call(session.send(plan,index),timeout=min(18,max(.05,remaining)),mutation=True)
             finally:evidence['lighter_send_wait_ms']=round((time.monotonic()-started)*1000,3)
             if isinstance(accepted,dict):
-                if accepted.get('submitted') is False:return dict(status='done',qty=0,price=0,submitted=False,error=(
-                    'Lighter 请求额度暂不足，未发送订单' if accepted.get('rate_limited') else 'Lighter 等待签名通道期间报价或开仓时限已过期'))
+                if accepted.get('submitted') is False:
+                    error=('Lighter 请求额度暂不足，未发送订单' if accepted.get('rate_limited') else
+                        'Lighter 签名序号恢复失败，未发送订单；请重新连接后核对' if plan.get('_progress',{}).get('blocked_reason')=='nonce_recovery' else
+                        'Lighter 等待签名或发送通道期间报价或开仓时限已过期，未发送订单')
+                    return measured(dict(status='done',qty=0,price=0,submitted=False,
+                        error_code=accepted.get('error_code','DISPATCH_NOT_STARTED'),error=error))
                 if accepted.get('terminal') is not None:
                     return measured(terminal_receipt(accepted['terminal'],plan,self.account,index))
                 accepted=accepted.get('accepted',False)
@@ -631,11 +733,15 @@ class Lighter:
             receipt['timings']={**{k:v for k,v in progress.get('timings',{}).items() if k.endswith('_ms')},
                 'lighter_confirmation_wait_ms':round((time.monotonic()-started)*1000,3)}
             receipt['dispatch_progress']=progress.get('dispatch_progress',{})
+            if progress.get('sdk_failure'):receipt['sdk_failure']=progress['sdk_failure']
             if 'confirmation_source' in evidence:receipt['confirmation_source']=evidence['confirmation_source']
             return receipt
         try:
             spec=self.spec(order['symbol']);plan=order_plan(order,spec);index=client_index(self.account,order['id'])
             session=self.sdk();budget=max(.05,min(12,float(order.get('query_timeout_ms',12000))/1000))
+            if isinstance(session,SDKSession):
+                unsent=session.unsent(spec['market_id'],index)
+                if unsent is not None:return measured(unsent)
             started=time.monotonic()
             row=session.call(session.find(spec['market_id'],index,evidence),timeout=budget)
             receipt=terminal_receipt(row,plan,self.account,index)

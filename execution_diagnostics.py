@@ -450,6 +450,7 @@ def export_report(path):
     report['pipeline_timing']=pipeline_snapshot()
     report['notes'].append('pipeline_timing与market_transport.receive_timing仅含本机固定操作标签、墙钟时间及单调耗时：接收阶段/解析/盘口应用/通知回调、行情采集、历史写入、REST派发与后台启动/完成、共享锁当前占用及等待者。各阶段保留最近64条慢事件，锁保留96条，REST保留32次完成记录；统计最大值覆盖本对象生命周期。receive包含Socket读取、库内控制帧处理与线程调度等待，不能单独区分平台、代理、网络或本机调度；book_apply旧字段包含回调，新receive_timing分开book与callback。runtime_lock记录外层占用及当前嵌套操作；快照不取得交易锁，不查询平台、不逐报价写数据库。refresh_policy记录提前量、补取间隔与额度预留/退避决策；仅在报价老化或缺失时加快补取，实际派发仍受原额度硬限制及单飞约束，不保证填满所有灰带。报价仍用原接收时间与原有效性限制，不使用新请求时间刷新旧行情。记录跨段不能证明因果；重新连接清空行情诊断，锁诊断随进程清空，淘汰与旧版证据不能追补。')
     report['notes'].append('refresh_policy.urgent 表示报价已失效后的恢复补取：Lighter 日常补取保留12个普通查询位，恢复时保留6个；原普通/交易优先硬额度及退避不变。dispatch_progress保留Lighter本机SDK、签名/发送阶段及已有私有成交推送到达时间；后续核对复用仍在运行的原发送记录，不重发、不增加查询。仅保留本会话最近128次发送，重启或淘汰后不追补；stage为采样瞬间状态，时间差包含本机调度，不能单独确定平台或代理耗时。')
+    report['notes'].append('Lighter在签名前后及实际send_tx前复查原请求时限，开仓还复查原报价有效期。expired_before_send及blocked_reason=deadline/quote_expired表示已在本机发送前拦截；submitted=false只在能够证明没有进入发送时记录，可在后续原单核对中回填。nonce_recovery表示未使用的SDK签名序号释放失败，本会话后续下单被拦截，需重新连接。已进入发送的请求仍核对原ID，空查询结果不证明未成交。sdk_failure仅保留nonce/signing/before_send/sending/response/sdk/nonce_recovery等固定阶段、白名单异常类型、可取得的HTTP或SDK数字状态及错误有无，不含错误正文、签名或凭据；缺失不表示没有异常。')
     report['connection']=connection_snapshot()
     if report['connection'].get('exchange')=='lighter':
         from lighter_broker import REQUEST_BUDGET

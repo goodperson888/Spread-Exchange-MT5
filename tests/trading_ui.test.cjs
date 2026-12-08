@@ -592,6 +592,34 @@ function monitoredSnapshot(now=Date.now()) {
     state:{groups:[],orders:[]}};
 }
 
+test('opening markers distinguish trigger and unknown orders from confirmed dual fills',async()=>{
+ const now=Date.now(),snapshot=monitoredSnapshot(now);
+ const group=(id,status,extra={})=>({id,key:'a',status,mode:'live',opened_ms:now-1000,entry:3,
+   qty:1,lots:.01,contract:100,parameters:{},costs:{},valuation:{remaining:{binance:0,mt5:0}},...extra});
+ snapshot.state.groups=[group('failed','closed'),group('waiting<img>','opening'),group('recovery','unwinding'),
+   group('zero','closed'),group('partial','closed'),group('legacy','open'),group('filled','closed'),
+   group('confirmed','closed',{execution_open:{confirmed_ms:now-500}}),
+   group('invalid-confirmation','closed',{execution_open:{confirmed_ms:0}}),
+   group('imported','open',{imported:true})];
+ const order=(id,g,leg,status,qty)=>({id,group:g,action:'open',leg,requested:1,result:{status,qty,price:100}});
+ snapshot.state.orders=[order('wait','waiting<img>','binance','pending',0),order('unknown','recovery','binance','unknown',0),
+   order('zero','zero','binance','done',0),order('partial-a','partial','binance','done',1),
+   order('partial-b','partial','mt5','done',.5),order('fill-a','filled','binance','done',1),order('fill-b','filled','mt5','done',1)];
+ const f=pageFixture(false,{'/api/trading/status':()=>snapshot,
+   '/api/trading/chart?minutes=60':()=>({samples:[{...snapshot.quote,time_ms:now-2000},snapshot.quote]})});
+ f.el('chart-window').value='60';await f.refresh();
+ const chart=f.charts.at(-1),series=id=>chart.series.find(s=>s.id===id);
+ assert.deepEqual(Array.from(series('open').data,x=>x.name).sort(),['#confirmed','#filled','#legacy']);
+ assert.equal(series('open').symbol,'triangle');
+ assert.equal(series('open').data.find(x=>x.name==='#confirmed').value[0],now-500);
+ assert.deepEqual(Array.from(series('open-attempt').data,x=>x.name).sort(),['#failed','#invalid-confirmation','#partial','#zero']);
+ assert.deepEqual(Array.from(series('open-unconfirmed').data,x=>x.name).sort(),['#recovery','#waiting<img>']);
+ assert.equal(series('open-unconfirmed').symbol,'emptyRect');
+ const point=series('open-unconfirmed').data.find(x=>x.name==='#waiting<img>');
+ const hint=chart.tooltip.formatter([{seriesId:'open-unconfirmed',seriesName:'开仓待确认／未配平',value:point.value,data:point}]);
+ assert.match(hint,/#waiting&lt;img&gt;.*不代表开仓成功/);assert.doesNotMatch(hint,/<img>|undefined|NaN/);
+});
+
 test('a later channel pause never borrows the cause of an earlier failed exchange reconnect',async()=>{
  const now=Date.now(),snapshot=monitoredSnapshot(now);
  snapshot.state={...snapshot.state,enabled:false,boot_ms:now-1000000,last_start_ms:now-500000,

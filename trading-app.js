@@ -1347,7 +1347,29 @@
     text('chart-gaps',gaps.length?`发现 ${gaps.length} 处无有效采样区间，已用灰色标出；最近一处 ${date(latestGap.start)} 至 ${date(latestGap.end)}。${latestGap.reason==='本机采样缺失'?'该区间没有本机采样记录。':gapDetail} 可悬浮查看区间原因；停机或断线期间未采集的报价无法补造。`:'当前已加载的采样未发现明显缺口；停留后台后会自动补读本机记录。');
     const nearest=(at,field)=>{let best=null,distance=Infinity;for(const x of samples){const d=Math.abs(x.time_ms-at);if(d<distance){best=x;distance=d;}}return best&&Number.isFinite(best[field])?[at,best[field]]:null;};
     const firstTime=samples[0]?.time_ms??0,lastTime=samples.at(-1)?.time_ms??0;
-    const opened=groups.filter(g=>!g.imported&&g.opened_ms>=firstTime&&g.opened_ms<=lastTime).map(g=>({name:'#'+g.id,value:[g.opened_ms,canonical(g,g.entry)]}));
+    const openingOrders=new Map();
+    for(const o of last?.state?.orders||[])if(o.action==='open'){
+      if(!openingOrders.has(o.group))openingOrders.set(o.group,[]);
+      openingOrders.get(o.group).push(o);
+    }
+    const opened=[],attempted=[],unconfirmed=[];
+    for(const g of groups.filter(g=>!g.imported)) {
+      const orders=openingOrders.get(g.id)||[];
+      const fullLeg=leg=>orders.some(o=>o.leg===leg&&o.result?.status==='done'&&
+        Number.isFinite(o.requested)&&o.requested>0&&Number.isFinite(o.result?.qty)&&
+        Math.abs(o.result.qty-o.requested)<1e-8&&o.result.valid!==false&&
+        Number.isFinite(o.result.price)&&o.result.price>0);
+      const confirmedAt=g.execution_open?.confirmed_ms;
+      const hasConfirmation=Number.isFinite(confirmedAt)&&confirmedAt>0;
+      const confirmed=hasConfirmation||g.status==='open'||fullLeg('binance')&&fullLeg('mt5');
+      const at=hasConfirmation?confirmedAt:g.opened_ms;
+      const value=canonical(g,g.entry);
+      if(!(at>=firstTime&&at<=lastTime&&Number.isFinite(value)))continue;
+      const pending=!confirmed&&g.status!=='closed'&&
+        (orders.some(o=>o.result?.status!=='done')||['opening','unwinding','attention'].includes(g.status));
+      const detail=confirmed?'双边成交已确认':pending?'开仓待确认或双边尚未配平，不代表开仓成功':'仅触发过开仓，未确认双边成交';
+      (confirmed?opened:pending?unconfirmed:attempted).push({name:'#'+g.id,value:[at,value],detail});
+    }
     const closed=groups.filter(g=>g.closed_ms>=firstTime&&g.closed_ms<=lastTime).map(g=>({name:'#'+g.id,value:[g.closed_ms,Number.isFinite(g.exit)?canonical(g,g.exit):nearest(g.closed_ms,'exit')?.[1]]})).filter(x=>Number.isFinite(x.value[1]));
     const entries=samples.map(x=>x.entry).filter(Number.isFinite), exits=samples.map(x=>x.exit).filter(Number.isFinite);
     const average=values=>values.length?values.reduce((a,b)=>a+b,0)/values.length:null;
@@ -1428,7 +1450,8 @@
       {name:'可成交价差带',data:bandLow},{name:'可成交价差带',data:bandHigh},{name:'中间价差（参考）',data:middleData,marks:midpointMarks},
       {name:dynamicNames.entry,data:dynamicEntryReference},{name:dynamicNames.upper,data:dynamicEntryThreshold},
       {name:dynamicNames.exit,data:dynamicExitReference},{name:dynamicNames.lower,data:dynamicExitThreshold},
-      {name:'历史参考（收盘价，点线）',data:referenceLines},{name:'策略开仓',data:opened,line:false},{name:'策略平仓',data:closed,line:false}];
+      {name:'历史参考（收盘价，点线）',data:referenceLines},{name:'双边开仓已确认',data:opened,line:false},
+      {name:'开仓触发／未完成',data:attempted,line:false},{name:'开仓待确认／未配平',data:unconfirmed,line:false},{name:'策略平仓',data:closed,line:false}];
     const visibleMarks=scaleLines.filter(s=>previousLegendSelection?.[s.name]!==false).flatMap(s=>s.marks||[]).filter(m=>Number.isFinite(m.yAxis));
     const visibleBounds=visibleMarks.map(m=>m.yAxis);
     const zoomScale=zoomed?window.GoldPairQuotes?.chartAxisScale?.(scaleLines,chartView,previousLegendSelection):null;
@@ -1471,15 +1494,17 @@
       const items=Array.isArray(params)?params:[params],point=items[0];
       if(!point)return '';
       const at=Number(point.axisValue??point.value?.[0]);
-      const body=originalTooltip?originalTooltip(params):escape(dateTime(at))+'<br>'+items.map(p=>
+      let body=originalTooltip?originalTooltip(params):escape(dateTime(at))+'<br>'+items.map(p=>
         escape(p.seriesName)+'：'+chartValue(p.value?.[1])).join('<br>');
+      for(const p of items)if(['open','open-attempt','open-unconfirmed'].includes(p.seriesId)&&p.data?.detail)
+        body+='<br>'+escape(p.data.name)+'：'+escape(p.data.detail);
       const gap=gaps.find(g=>g.start<=at&&at<=g.end);
       if(!gap)return body;
       return body+'<br>区间内存在：'+escape(gap.quote_health?quoteHealthText(gap.quote_health):gap.reason)+
         (Number.isFinite(gap.quote_health?.checked_ms)?'<br>最近无效采样：'+escape(dateTime(gap.quote_health.checked_ms)):'');
     };
     const dynamicLegendNames=[...(hasDynamicEntry?[dynamicNames.entry,dynamicNames.upper]:[]),...(hasDynamicExit?[dynamicNames.exit,dynamicNames.lower]:[])];
-    const legendNames=[...(midpoint?['中间价差（参考）','可成交价差带']:[]),...(showEntry?[entryName]:[]),...(showExit?[exitName]:[]),...dynamicLegendNames,...(referenceLines.length?['历史参考（收盘价，点线）']:[]),...(opened.length?['策略开仓']:[]),...(closed.length?['策略平仓']:[])];
+    const legendNames=[...(midpoint?['中间价差（参考）','可成交价差带']:[]),...(showEntry?[entryName]:[]),...(showExit?[exitName]:[]),...dynamicLegendNames,...(referenceLines.length?['历史参考（收盘价，点线）']:[]),...(opened.length?['双边开仓已确认']:[]),...(attempted.length?['开仓触发／未完成']:[]),...(unconfirmed.length?['开仓待确认／未配平']:[]),...(closed.length?['策略平仓']:[])];
     const legend={top:5,type:'scroll',...(native?{data:legendNames.map(name=>name==='可成交价差带'?{name,icon:'roundRect',itemStyle:{color:'#cbdfe9',opacity:1},lineStyle:{opacity:0}}:name)}:{})};
     if(previousLegendSelection&&typeof previousLegendSelection==='object')legend.selected={...previousLegendSelection};
     const yAxis={type:'value',scale:true,name:native?'价差 USD/报价单位':'价差 USD/盎司',
@@ -1499,7 +1524,9 @@
       {id:'dynamic-exit-reference',name:dynamicNames.exit,type:'line',showSymbol:false,connectNulls:false,data:dynamicExitReference,itemStyle:{color:'#8063a8'},lineStyle:{width:1.5,type:'solid'},z:2},
       {id:'dynamic-exit-threshold',name:dynamicNames.lower,type:'line',showSymbol:false,connectNulls:false,data:dynamicExitThreshold,itemStyle:{color:'#9462a2'},lineStyle:{width:1.5,type:'dashed'},z:2},
       {id:'reference',name:'历史参考（收盘价，点线）',type:'line',showSymbol:false,connectNulls:false,data:referenceLines,itemStyle:{color:'#8063a8'},lineStyle:{width:1.5,type:'dotted'},z:1},
-      {id:'open',name:'策略开仓',type:'scatter',symbol:'triangle',symbolSize:12,itemStyle:{color:'#b75e24'},data:opened},
+      {id:'open',name:'双边开仓已确认',type:'scatter',symbol:'triangle',symbolSize:12,itemStyle:{color:'#b75e24'},data:opened},
+      {id:'open-attempt',name:'开仓触发／未完成',type:'scatter',symbol:'emptyCircle',symbolSize:12,itemStyle:{color:'#64748b'},data:attempted},
+      {id:'open-unconfirmed',name:'开仓待确认／未配平',type:'scatter',symbol:'emptyRect',symbolSize:12,itemStyle:{color:'#c48b2b'},data:unconfirmed},
       {id:'close',name:'策略平仓',type:'scatter',symbol:'diamond',symbolSize:12,itemStyle:{color:'#6b50a6'},data:closed}
     ]},{notMerge:true,lazyUpdate:true});
   }

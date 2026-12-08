@@ -145,6 +145,21 @@ class CompletionTests(unittest.TestCase):
         self.assertTrue(all(o['id']==oid for o in self.b.read))
         self.assertFalse(self.e.state['enabled'])
 
+    def test_late_proven_unsent_closes_empty_group_without_second_leg_or_success_checkpoint(self):
+        g=self.unknown_first();oid=self.opens()[0]['id']
+        self.b.confirmation=lambda o:dict(status='unknown',qty=0,price=0)
+        self.clock.advance(6500);self.e.reconcile_pending(self.c)
+        self.assertEqual(g['status'],'unwinding')
+        self.b.confirmation=lambda o:dict(status='done',qty=0,price=0,submitted=False,
+            error_code='DISPATCH_NOT_STARTED',error='Lighter 本机拦截，订单未发送',
+            dispatch_progress=dict(stage='expired_before_send',blocked_reason='deadline'))
+        self.clock.advance(1000);self.e.tick(self.c,self.p,self.market())
+        self.assertEqual(g['status'],'closed');self.assertEqual(len(self.b.sent),1)
+        self.assertTrue(all(o['id']==oid for o in self.b.read));self.assertFalse(self.e.uncertain(g))
+        self.assertNotIn('confirmed_ms',g['execution_open']);self.assertFalse(self.e.state['enabled'])
+        self.assertFalse(self.e.state['orders'][0]['result']['submitted'])
+        self.assertEqual(self.e.state['orders'][0]['result']['error_code'],'DISPATCH_NOT_STARTED')
+
     def test_manual_pause_or_close_request_invalidates_unsubmitted_second(self):
         for action in ('pause','request_close'):
             with self.subTest(action=action):

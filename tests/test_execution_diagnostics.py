@@ -9,6 +9,30 @@ from trading_store import Store
 
 
 class DiagnosticsTests(unittest.TestCase):
+    def test_sdk_abort_and_failure_evidence_survives_export_without_private_text(self):
+        from execution_evidence import result_evidence
+        result=dict(status='done',qty=0,price=0,submitted=False,error_code='DISPATCH_NOT_STARTED',
+            dispatch_progress=dict(stage='expired_before_send',blocked_reason='deadline',blocked_ms=3000,private='PRIVATE'),
+            sdk_failure=dict(phase='before_send',error_code='TIMEOUT',error_kind='local_validation',
+                exception_type='TimeoutError',body='PRIVATE',url='PRIVATE',api_key_index=3))
+        clean=result_evidence(result)
+        self.assertEqual(clean['dispatch_progress'],dict(stage='expired_before_send',blocked_reason='deadline',blocked_ms=3000))
+        self.assertEqual(clean['sdk_failure']['phase'],'before_send')
+        order=dict(id='private-order',group='private-group',leg='binance',action='open',requested=1,
+            result=result,initial_result=result,reconcile=dict(last_query=result))
+        report=build_report(dict(groups=[dict(id='private-group',status='closed')],orders=[order]),[])
+        for field in ('result','initial_result'):
+            self.assertEqual(report['orders'][0][field]['sdk_failure'],clean['sdk_failure'])
+            self.assertFalse(report['orders'][0][field]['submitted'])
+        self.assertEqual(report['orders'][0]['reconcile']['last_query']['sdk_failure'],clean['sdk_failure'])
+        self.assertNotIn('PRIVATE',json.dumps(report,allow_nan=False))
+        for invalid in (-1,True,float('nan'),float('inf'),'PRIVATE'):
+            bad=result_evidence(dict(sdk_failure=dict(phase='PRIVATE',exception_type='PRIVATE',http_status=invalid,
+                response_code=invalid,error_present=invalid),dispatch_progress=dict(blocked_ms=invalid,blocked_reason='PRIVATE')))
+            expected={'response_code':-1} if type(invalid) is int else {'error_present':True} if invalid is True else {}
+            self.assertEqual(bad.get('sdk_failure',{}),expected)
+            self.assertEqual(bad.get('dispatch_progress',{}),{});self.assertNotIn('PRIVATE',json.dumps(bad))
+
     def test_pipeline_export_returns_while_runtime_is_locked_and_never_queries_platforms(self):
         import execution_diagnostics as diagnostics
         from pipeline_diagnostics import ObservedRLock,lock_scope

@@ -95,6 +95,23 @@ MT5_STAGES = {'positions_unavailable','identity_unresolved','deals_missing','pen
               'confirmed','query_exception'}
 MT5_READS = {'deals_ticket','deals_position','deals_range','pending_ticket','orders_ticket','orders_range'}
 
+
+def sdk_failure_evidence(row):
+    """Fixed SDK stages and typed failures, never error text or signed data."""
+    from channel_evidence import safe_failure
+    if not isinstance(row,dict):return {}
+    clean=safe_failure(row)
+    clean.pop('source',None)
+    if row.get('phase') in ('nonce','signing','before_send','sending','response','sdk','nonce_recovery'):
+        clean['phase']=row['phase']
+    if row.get('exception_type') in ('CancelledError','ApiException','BadRequestException',
+            'UnauthorizedException','ForbiddenException','NotFoundException','ServiceException',
+            'UnprocessableEntityException'):clean['exception_type']=row['exception_type']
+    if type(row.get('response_code')) is int and -2**31<=row['response_code']<2**31:
+        clean['response_code']=row['response_code']
+    if type(row.get('error_present')) is bool:clean['error_present']=row['error_present']
+    return clean
+
 # Capture only fixed fields from an already received reply. Never retain the
 # arbitrary payload, native request echo, broker comment, or platform IDs.
 RECEIPT_NUMBERS = {
@@ -253,11 +270,15 @@ def result_evidence(result):
     timings=result.get('timings')
     progress=result.get('dispatch_progress')
     if isinstance(progress,dict):
-        clean={k:progress[k] for k in ('started_ms','sdk_started_ms','sdk_completed_ms','send_started_ms','send_completed_ms','terminal_received_ms')
+        clean={k:progress[k] for k in ('started_ms','sdk_started_ms','sdk_completed_ms','send_started_ms','send_completed_ms','terminal_received_ms','blocked_ms')
                if type(progress.get(k)) in (int,float) and math.isfinite(progress[k]) and 0<=progress[k]<=2**53-1}
         if progress.get('stage') in ('queued','sdk','signing','sending','awaiting_fill','not_accepted','sdk_failed','expired_before_send','rate_limited'):
             clean['stage']=progress['stage']
+        if progress.get('blocked_reason') in ('deadline','quote_expired','nonce_recovery'):
+            clean['blocked_reason']=progress['blocked_reason']
         if clean:data['dispatch_progress']=clean
+    failure=sdk_failure_evidence(result.get('sdk_failure'))
+    if failure:data['sdk_failure']=failure
     precheck=result.get('execution_precheck')
     if isinstance(precheck,dict):
         data['execution_precheck']={key:precheck[key] for key in ('bid','ask','price','limit','slippage','point','tick_time_ms')
