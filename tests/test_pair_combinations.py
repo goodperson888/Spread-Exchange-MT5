@@ -166,11 +166,17 @@ class NativePairEngineTests(unittest.TestCase):
             calls.append(o)
             return self.pending_native_ack(o) if o['leg']=='binance' else PaperBroker.submit(self.b,o)
         self.b.submit=submit;self.b.query=lambda o:{**PaperBroker.submit(self.b,o),'ticket':'500'}
+        def market():
+            # Journal writes can take seconds on Windows. Quote freshness and
+            # confirmation backoff must share the same simulated clock.
+            q=self.market();q['time_ms']=clock.wall()
+            for leg in ('binance','mt5'):q[leg].update(time_ms=clock.wall(),observed_ms=clock.wall())
+            return q
         with patch('trading_engine.time.monotonic',lambda:clock.now),patch('trading_engine.stamp',clock.wall):
-            self.e.tick(self.c,self.p,self.market());g=self.e.active()[0]
+            self.e.tick(self.c,self.p,market());g=self.e.active()[0]
             self.assertEqual(g['status'],'opening');self.assertTrue(self.e.state['enabled'])
             self.assertEqual(self.e._entry_deadlines[g['id']],101.5)
-            clock.advance(.11);self.e.tick(self.c,self.p,self.market())
+            clock.advance(.11);self.e.tick(self.c,self.p,market())
             self.assertEqual(g['status'],'open');self.assertEqual(len(calls),2)
 
     def test_native_short_close_ack_gets_same_bounded_grace_as_long_leg(self):
