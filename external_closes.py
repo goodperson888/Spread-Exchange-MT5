@@ -39,7 +39,8 @@ def observation_state(state):
     start = min((g['opened_ms'] for g in active),default=float('inf'))
     peers = [{k:g.get(k) for k in ('id','key','status','opened_ms','closed_ms','exit_rules_revision')}
              for g in state['groups'] if g['id'] not in ids and g.get('closed_ms',0)>=start]
-    return dict(groups=active+peers,orders=[o for o in state['orders'] if o['group'] in ids],recovery=bool(state.get('recovery')))
+    return dict(groups=active+peers,orders=[o for o in state['orders'] if o['group'] in ids],
+                recovery=bool(state.get('recovery')),enabled=bool(state.get('enabled')))
 
 
 def fingerprint(state):
@@ -339,6 +340,7 @@ class ExternalCloseMonitor:
         self.history_token = None; self.history_retry_at = 0.; self.history_attempts = 0
         self.history_errors = []
         self.fee_retry_at = {}
+        self.old_probe_token=None;self.old_probe_after=0.
         if start: self.start()
 
     def start(self):
@@ -373,6 +375,27 @@ class ExternalCloseMonitor:
                 pass
             break
 
+    def check_old_unknown(self, state, config, token):
+        # Original order lookups stay owned by Engine.resolve. This observer
+        # only checks current exposure, outside the trading/runtime lock.
+        import flat_recovery
+        try:group=flat_recovery._candidate(state,config)
+        except ValueError:return
+        if not flat_recovery.history_missing(state,group):
+            self.old_probe_token=None;self.old_probe_after=0.
+            return
+        if self.old_probe_token!=token:
+            self.old_probe_token=token;self.old_probe_after=0.
+        if time.monotonic()<self.old_probe_after:return
+        self.old_probe_after=time.monotonic()+flat_recovery.AUTO_PROBE_INTERVAL
+        proof={'verified':False,'checked_ms':int(time.time()*1000),
+               'history_key':flat_recovery.history_key(state,group)}
+        try:
+            proof.update(flat_recovery.read_flat_clients(config,self.client,self.terminal),verified=True)
+        except Exception as exc:
+            proof['error_code']='LIGHTER_RATE_LIMIT' if getattr(exc,'code',None)=='LIGHTER_RATE_LIMIT' else 'FLAT_CHECK_FAILED'
+        self.runtime._external_publish(self,token,'old_unknown_probe',[],[],exposure_proof=proof)
+
     def step(self):
         capture = self.runtime._external_capture(self)
         if not capture: return
@@ -383,8 +406,12 @@ class ExternalCloseMonitor:
             if unknown:
                 # Query original intents first. Never cancel or submit through
                 # this observer, and never treat a vanished position as a fill.
-                resolved=[]
+                resolved=[];queried=False
                 for order in unknown:
+                    # The execution engine owns old unknown lookups and their
+                    # backoff. Do not start a second REST loop in this observer.
+                    if order.get('reconcile',{}).get('background'): continue
+                    queried=True
                     try:
                         result=(self.client.query(order) if order['leg']=='binance' else
                                 self.terminal.call('query',order=order))
@@ -392,7 +419,8 @@ class ExternalCloseMonitor:
                                 and result['qty']>=order['result'].get('qty',0)):
                             resolved.append(dict(id=order['id'],result=result))
                     except Exception: pass
-                self.runtime._external_publish(self,token,'resolved',resolved,[])
+                if queried:self.runtime._external_publish(self,token,'resolved',resolved,[])
+                else:self.check_old_unknown(state,config,token)
                 return
             mode = self.client.refresh_position_mode()
             positions = self.client.positions(config['symbol']); orders = self.client.open_orders(config['symbol'])

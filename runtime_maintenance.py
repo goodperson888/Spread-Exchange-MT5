@@ -74,6 +74,7 @@ class MaintenanceMonitor:
             if kind=='costs':
                 eligible = [g for g in state['groups'] if g.get('mode')=='live'
                     and g.get('key')==pair_key(r.config) and g['status']=='closed'
+                    and not g.get('flat_archive')
                     and not g.get('import_closing_costs_checked' if g.get('imported') else 'costs_verified')
                     and int(time.time()*1000)-g.get('import_cost_check_ms' if g.get('imported') else 'cost_check_ms', 0)>=60000]
             target = min(eligible, key=lambda g:g.get('import_cost_check_ms' if g.get('imported') else 'cost_check_ms', 0)) if eligible else None

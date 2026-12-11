@@ -67,6 +67,32 @@ class ExternalCloseTests(unittest.TestCase):
 
     def external(self):return [o for o in self.e.state['orders'] if o.get('source')=='external']
 
+    def test_old_unknown_schedule_is_owned_by_engine_without_duplicate_monitor_queries(self):
+        self.bo['result']=dict(status='unknown',qty=0,price=0,error_code='ORDER_LOOKUP_EMPTY')
+        self.bo['reconcile']=dict(background=True,interval_ms=60000,next_ms=int(time.time()*1000)+60000)
+        self.e.state.update(enabled=False,recovery=True)
+        self.monitor.step();self.monitor.step()
+        self.client.query.assert_not_called();self.terminal.call.assert_not_called()
+        self.assertEqual(self.bo['result']['status'],'unknown')
+        self.assertIsNone(self.r.external_close_status)
+        self.broker.submit.assert_not_called();self.client.submit.assert_not_called()
+
+    def test_terminal_zero_fill_is_automatically_reconciled_without_manual_confirmation(self):
+        self.e.state['orders']=[self.bo]
+        self.bo['result']=dict(status='unknown',qty=0,price=0)
+        self.bo['initial_result']=dict(status='unknown',qty=0,price=0)
+        self.g.update(status='unwinding');self.e.state.update(enabled=False,recovery=True)
+        self.client.query.return_value=dict(status='done',qty=0,price=0)
+        self.client.query.side_effect=None
+        self.monitor.step()
+        self.assertEqual(self.bo['result']['status'],'done')
+        self.monitor.step()
+        self.assertEqual(self.g['status'],'closed');self.assertTrue(self.r.reconciled)
+        self.assertFalse(self.e.state['recovery']);self.assertFalse(self.e.state['enabled'])
+        self.assertNotIn('flat_archive',self.g)
+        self.assertEqual(self.external(),[])
+        self.broker.submit.assert_not_called();self.client.submit.assert_not_called()
+
     def test_manual_both_flat_is_durable_actual_and_never_submits(self):
         self.monitor.step()
         self.assertEqual(self.g['status'],'closed');self.assertEqual(len(self.external()),2)

@@ -176,6 +176,8 @@ def build_report(state, events):
         if margin.get('phase') in ('connect','start'): clean['phase']=margin['phase']
         report['runtime']['entry_margin']=clean
     report['notes'].extend([
+        'flat_archive 表示后台连续复核当前双边空仓及无挂单后，用户经实时预览和再次读取确认归档，原发送任务已结束；status=closed 仅表示退出运行管理，不证明历史未成交。原订单仍可为 unknown；无 closed_ms、无合成平仓成交，历史收益与费用不计入统计。',
+        'reconcile.empty_lookups/first_empty_ms/last_empty_ms为原订单连续成功查询仍未匹配的次数及首末时间，网络、频率限制等失败不计入且会重置；至少3次、跨度至少20秒后才后台核验当前持仓与挂单。flat_recovery_check及old_unknown_auto_check记录空仓复核进度，间隔至少30秒连续两次通过才提供人工归档确认；核验过期、连接变化或历史查询连续性中断后须重新核验。历史未知不等于已确认未成交。',
         'pair.exchange=lighter 表示 Lighter 主网 USDC 永续；兼容字段 leg=binance 代表交易所腿，usdt_usd/commissions_usdt 在该组按 USDC/USD 和 USDC 费用解释。未核验的非零 fee tick 保留估算，不当作实付手续费。',
         'pair.type=mt5_mt5 表示同一 MT5 的相同手数组合；兼容字段 leg=binance 在此类组中代表 MT5 品种 A，leg=mt5 代表 MT5 品种 B；direction=forward 为卖 A 买 B，reverse 为买 A 卖 B，旧组缺失时为 forward。执行价差按实际卖出腿−买入腿归一化，反向组为 B−A，图表统一显示 A−B；parameters.exit_spread_usd 和 exit_decision.target_spread 仍为配置的 A−B 绝对阈值。quantity_unit=lot 时 requested/qty/remaining 均为手数，leg_contracts 为各自每手合约大小；platform=mt5，native_position_side=1 为空头、0 为多头。价差使用原始同报价单位价格相减，盈亏各乘各自合约大小。并发适配器调用不代表同一 MT5 终端能并发撮合。',
         'result.close_cause为已确认外部成交的固定原因证据：MT5保留原reason数字码，6表示Stop Out；币安仅将已签名LIQUIDATION强平订单与原成交编号、方向、数量、均价精确匹配后标记强平。liquidation_protection_armed仅表示已安排保护性平仓，不证明已经双平；liquidation_recovery记录本机发现/安排时间和当时剩余数量。缺失原因不等于手动平仓，平台原始时间不用于推算本机耗时。',
@@ -211,6 +213,19 @@ def build_report(state, events):
              'second_leg':choice(g,'second_leg',('binance','mt5')),
              **numbers(g,'opened_ms closed_ms qty lots contract entry entry_signal exit exit_signal entry_threshold grid_index retry_limit')}
         if g.get('reason'): row.update(safe_reason(g))
+        if isinstance(g.get('flat_archive'),dict):
+            archive=g['flat_archive']
+            row['flat_archive']={**numbers(archive,'checked_ms preview_checked_ms'),
+                'historical_status':'unknown','user_confirmed':archive.get('user_confirmed') is True,
+                'previous_status':choice(archive,'previous_status',('opening','unwinding','attention')),
+                'previous_reason':safe_reason({'reason':archive.get('previous_reason')}),
+                **{k:archive.get(k) is True for k in ('exchange_flat','exchange_no_orders','mt5_flat','mt5_no_orders','no_inflight_sends')}}
+        if isinstance(g.get('flat_recovery_check'),dict):
+            check=g['flat_recovery_check']
+            row['flat_recovery_check']={**numbers(check,'checked_ms checks'),
+                'state':choice(check,'state',('checking_positions','retrying','manual_confirmation'))}
+            if check.get('error_code') in ('LIGHTER_RATE_LIMIT','FLAT_CHECK_FAILED'):
+                row['flat_recovery_check']['error_code']=check['error_code']
         if g.get('commission_reference'):
             row['commission_reference']=safe_references(g['commission_reference'])
         if g.get('commission_estimates'):
@@ -310,8 +325,9 @@ def build_report(state, events):
         row['quote_context']={leg:numbers(o.get('quote_context',{}).get(leg,{}),
             'bid ask bid_qty ask_qty time_ms observed_ms source_time_ms') for leg in ('binance','mt5')}
         if isinstance(o.get('entry_completion'),dict):row['entry_completion']=completion_evidence(o['entry_completion'])
-        row['reconcile']=numbers(o.get('reconcile',{}),'attempts started_ms next_ms cancel_attempts')
+        row['reconcile']=numbers(o.get('reconcile',{}),'attempts started_ms next_ms cancel_attempts interval_ms empty_lookups first_empty_ms last_empty_ms')
         rec=o.get('reconcile',{})
+        if type(rec.get('background')) is bool: row['reconcile']['background']=rec['background']
         if type(rec.get('cancel_sent')) is bool: row['reconcile']['cancel_sent']=rec['cancel_sent']
         for key in ('first_cancel','last_cancel'):
             if isinstance(rec.get(key),dict):
@@ -360,7 +376,15 @@ def build_report(state, events):
             if gid: row['data']['group']=gid
             report['events'].append(row)
             continue
-        if event.get('kind') in ('external_position_changed','external_close_backfilled','external_orders_resolved','recovery_flat_confirmed','liquidation_protection_armed'):
+        if event.get('kind')=='old_unknown_auto_check':
+            related=[group_ids[x] for x in data.get('groups',[]) if x in group_ids]
+            if related:
+                check={**numbers(data,'checked_ms checks'),'groups':related,
+                    'state':choice(data,'state',('checking_positions','retrying','manual_confirmation'))}
+                if data.get('error_code') in ('LIGHTER_RATE_LIMIT','FLAT_CHECK_FAILED'):check['error_code']=data['error_code']
+                report['events'].append({'kind':event['kind'],**numbers(event,'time'),'data':check})
+            continue
+        if event.get('kind') in ('external_position_changed','external_close_backfilled','external_orders_resolved','recovery_flat_confirmed','liquidation_protection_armed','old_unknown_flat_archived'):
             related=[group_ids[x] for x in data.get('groups',[]) if x in group_ids]
             if related: report['events'].append({'kind':event['kind'],**numbers(event,'time'),'data':{'groups':related}})
             continue
@@ -460,6 +484,7 @@ def export_report(path):
     report['exchange_fee_reference']=exchange_fee_reference.snapshot()
     report['notes'].append('exchange_fee_reference为当前连接采用的单边百分比费率及来源：verified=账户核验、manual=手填、fallback=自动读取失败后备用估算、estimate=纸面估算；error_code仅为固定分类。盘口证据中的fee_basis与费用拆分记录当次判断依据，非实际扣费。后台核验仅供后续新组，已有组费用保持锁定；不含账户、凭据、原始回执或错误原文。')
     report['notes'].append('connection为本进程最近一次交易所/MT5连接尝试，stage为当前步骤，timings为已结束步骤耗时，elapsed_ms为本机单调总耗时；失败可保留旧连接。exchange_request_budget为 Lighter 本地滚动限流计数与等待时间，不代表平台额度。runtime是数据库最后提交状态，旧暂停原因不代表本次连接错误；不含配置原文、凭据或错误原文，不增加平台查询。')
+    report['notes'].append('长期未知、零成交且本组无已确认剩余敞口的原订单逐步每10/30/60秒后台核对；reconcile.interval_ms和next_ms为本轮调度，background表示已进入旧单低频核对。已知部分成交、挂单及本组已确认敞口继续快速处理。ORDER_LOOKUP_EMPTY只表示查询未匹配原订单，不证明未发送或未成交；LIGHTER_RATE_LIMIT和retry_after_ms为本机查询频率保护。background_limit/background_retry_ms为旧单后台查询的较低预算上限及等待时间，不占用为普通账户检查和近期订单保留的全部额度。')
     report['notes'].append('market_transport为导出时当前连接的内存行情通道状态、重连次数及固定错误分类；Lighter新采集的interruptions最多保留本次行情连接最近32次异常时间、固定原因及后续首轮有效盘口恢复时间。context仅在异常时记录接收阶段、消息类型与长度、是否为空、固定内容形态、解析错误位置、关闭码、原因长度及固定分类、连接及上次消息/盘口时间间隔和序列校验数值；字节载荷以字节计、文本以字符计，无原文或前缀，形态不证明故障来源。REMOTE_CLOSE为收到关闭帧，EMPTY_MESSAGE为空数据消息；关闭码不能单独确定平台或代理故障。data_messages/book_messages/app_pings为本次socket连接的数据消息/有效盘口/应用心跳数，不是连续报价确认次数。heartbeat为当前socket的协议保活计数及本机时间，client_pings/control_pings/control_pongs分别为主动发送ping、收到协议ping及pong次数，heartbeat_rtt_ms只统计匹配本次ping的响应；HEARTBEAT_TIMEOUT表示匹配响应超时。协议心跳不刷新盘口年龄、不触发报价通知，关闭原因分类仅匹配timeout或shutdown字样，不单独证明故障来源。该历史仅在内存，重启或重新连接整个组合清空；不新增平台请求，不含原始错误、代理地址或凭据，旧日志与已淘汰历史不能追补。runtime.last_pause.cause及pause事件为暂停时记录的异常来源、固定错误分类、类型及可取得的HTTP状态码，复用原有暂停事务；行情恢复不会改写该次原因，缺字段不代表没有错误。')
     report['storage']=storage_snapshot(path)
     report['notes'].append('storage为导出时数据所在磁盘的可用空间及数据库/WAL/SHM大小，单位字节；按需读取，不增加下单路径的磁盘检查，不含数据目录路径。')

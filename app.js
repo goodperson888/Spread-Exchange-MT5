@@ -20,7 +20,7 @@ const sectionFields = {
   risk_alerts: new Set(Object.values(bindings.risk_alerts)),
 };
 let credentialsDirty = false;
-let configPairId='legacy',configPairName='当前组合';
+let configPairId='legacy',configPairName='当前组合',configContext='';
 let saveQueue = Promise.resolve();
 let revision = 0, busy = false, loaded = false, hasResult = false, planTimer, planGeneration=0, saveTimer, autoSaving=false, publicIpValue='';
 let pollBusy = false;
@@ -137,6 +137,12 @@ function removeDraftFields(ids) {
   } catch (_) {}
 }
 function populate(c) {
+  const context=JSON.stringify([c.pair?.id||'legacy',c.pair?.type||'exchange_mt5',c.pair?.exchange||'binance',c.symbol,c.mt5?.symbol]);
+  if(context!==configContext) {
+    message('binance-result','当前组合的交易所连接尚未检查。');
+    publicIpValue='';message('public-ip-result','尚未检测。');
+    configContext=context;
+  }
   configPairId=c.pair?.id||'legacy';configPairName=c.pair?.name||`${c.symbol} × ${c.mt5.symbol}`;
   for (const [section, fields] of Object.entries(bindings)) {
     for (const [key, id] of Object.entries(fields)) $(id).value = c[section]?.[key] ?? '';
@@ -655,6 +661,12 @@ async function refresh() {
   } catch (error) { message('connection','本机服务未连接',true); }
   finally { pollBusy = false; }
 }
-loadInitialConfig(); refresh(); setInterval(()=>{loadInitialConfig();refresh();},5000);
+function startPage() {
+  loadInitialConfig(); refresh(); setInterval(()=>{loadInitialConfig();refresh();},5000);
+}
+// Later scripts install pair/venue modules. Wait until all parser scripts have
+// run so a fast local config reply cannot leave the default Binance form active.
+if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',startPage,{once:true});
+else startPage();
 window.addEventListener('pagehide',saveDraft);
 window.addEventListener('beforeunload',saveDraft);

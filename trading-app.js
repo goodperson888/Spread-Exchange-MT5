@@ -9,10 +9,11 @@
     }
   };
   const unconfirmed = (g,orders) => orders.filter(o=>o.group===g.id&&o.result?.status!=='done');
+  const blockingOrders=state=>(state?.orders||[]).filter(o=>o.result?.status!=='done'&&!(state.groups||[]).some(g=>g.id===o.group&&g.flat_archive));
   const expandedRules=new Set();
   const recordPages={groups:1,orders:1,'binance-positions':1,'mt5-positions':1,'binance-orders':1};
   const recordPageSize=10;
-  const valuationPending=(g,orders)=>g.status!=='closed'&&(!last?.connected||g.valuation_status==='unverified'||g.status!=='open'||g.external_attention||unconfirmed(g,orders).length>0||last?.state?.recovery||last.capabilities?.mode==='live'&&!last.capabilities.reconciled);
+  const valuationPending=(g,orders)=>Boolean(g.flat_archive)||g.status!=='closed'&&(!last?.connected||g.valuation_status==='unverified'||g.status!=='open'||g.external_attention||unconfirmed(g,orders).length>0||last?.state?.recovery||last.capabilities?.mode==='live'&&!last.capabilities.reconciled);
   const n = x => Number(x).toLocaleString('zh-CN',{maximumFractionDigits:3});
   const date = t => t ? new Date(t).toLocaleTimeString() : '—';
   const dateTime = t => t ? new Date(t).toLocaleString('zh-CN') : '—';
@@ -115,7 +116,7 @@
     replacement?.focus({preventScroll:true});
     container.querySelector?.(`[data-record-scroll="${key}"]`)?.scrollTo?.({top:0});
   });
-  const eventLabels={opening_fee_verified:'开仓成交手续费已核验',boot:'程序启动',start:'启动自动开仓',pause:'暂停自动开仓',entry_preflight_blocked:'开仓预检暂未通过',entry_skipped:'跳过本次开仓',group_opening:'准备开仓',group_opened:'双边开仓完成',group_closed:'交易组已结束',order_intent:'准备发送订单',order_result:'订单回报',order_reconciled:'订单对账完成',entry_recovered:'延迟回报已确认，双边开仓完成',order_reconcile_retry:'订单对账重试',order_reconcile_exhausted:'快速确认结束，继续低频对账',close_requested:'请求平仓',close_attempt:'尝试平仓',exit_signal:'触发退出条件',entry_threshold_applied:'开仓阈值已更新',reconciled:'持仓对账通过',paper_reconciled:'纸面持仓对账通过',auto_reconciled_flat:'空仓自动对账通过',costs_verified:'费用已核验',cost_verification_pending:'等待费用核验',exit_rules_updated:'已有组退出规则已修改',external_orders_resolved:'原订单成交已核对',recovery_flat_confirmed:'已确认旧组双边平仓',external_position_changed:'发现平台持仓变化，已暂停交易',external_close_backfilled:'平台外部平仓记录已回补',adoption_management:'已有仓位管理状态变更',adoption_closing_costs_checked:'接管仓位平仓费用已核验'};
+  const eventLabels={old_unknown_auto_check:'旧请求后台空仓核验',old_unknown_flat_archived:'旧记录已核验空仓并归档（历史待查）',opening_fee_verified:'开仓成交手续费已核验',boot:'程序启动',start:'启动自动开仓',pause:'暂停自动开仓',entry_preflight_blocked:'开仓预检暂未通过',entry_skipped:'跳过本次开仓',group_opening:'准备开仓',group_opened:'双边开仓完成',group_closed:'交易组已结束',order_intent:'准备发送订单',order_result:'订单回报',order_reconciled:'订单对账完成',entry_recovered:'延迟回报已确认，双边开仓完成',order_reconcile_retry:'订单对账重试',order_reconcile_exhausted:'快速确认结束，继续低频对账',close_requested:'请求平仓',close_attempt:'尝试平仓',exit_signal:'触发退出条件',entry_threshold_applied:'开仓阈值已更新',reconciled:'持仓对账通过',paper_reconciled:'纸面持仓对账通过',auto_reconciled_flat:'空仓自动对账通过',costs_verified:'费用已核验',cost_verification_pending:'等待费用核验',exit_rules_updated:'已有组退出规则已修改',external_orders_resolved:'原订单成交已核对',recovery_flat_confirmed:'已确认旧组双边平仓',external_position_changed:'发现平台持仓变化，已暂停交易',external_close_backfilled:'平台外部平仓记录已回补',adoption_management:'已有仓位管理状态变更',adoption_closing_costs_checked:'接管仓位平仓费用已核验'};
   eventLabels.liquidation_protection_armed='平台确认强平，安排保护性平仓';
   const eventFields={request_ms:'下单回报耗时（毫秒）',query_ms:'订单查询耗时（毫秒）',query_timeout_ms:'查询超时预算（毫秒）',error_kind:'错误分类',reason_code:'暂停原因代码',reason_label:'暂停原因',time_ms:'记录时间（毫秒）',enabled_before:'暂停前开仓已启用',keep_entry:'保留原确认时限',threshold:'开仓阈值',reason:'原因',state:'状态',group:'交易组',id:'订单标识',leg:'平台',action:'操作',qty:'数量',price:'价格',status:'回报状态',error:'说明',result:'回报',mode:'模式',entry:'开仓价差',value:'数值',attempt:'尝试次数',net:'净收益',net_estimate:'预估净收益',signal_spread:'触发价差',binance_qty:'交易所数量',mt5_lots:'MT5手数',position_mode:'持仓模式',enabled:'启用',code:'原因代码',ticket:'订单号',submitted:'已发送',raw_status:'交易所状态',error_code:'错误码',fee:'手续费',changes:'修改项',before:'原规则',after:'新规则',revision:'规则版本',contraction:'触发收窄量',target_contraction:'目标收窄量',target_spread:'目标退出价差',min_net_profit:'最低净收益',estimated_net:'触发预估净收益',estimated_net_before_rebate:'触发不含返佣净收益',estimated_gross:'触发预估毛收益',estimated_exit_fee:'触发预计平仓费',estimated_rebate:'触发预计返佣',valuation_fx:'收益换算汇率',entry_spread:'开仓价差',basket_estimated_net:'篮子触发预估净收益',target_mode:'止盈方式',take_contraction_usd:'收窄量',exit_spread_usd:'退出价差',require_net_profit:'要求最低净收益',min_net_profit_usd:'最低净收益',group_loss_enabled:'单组亏损限制启用',group_max_loss_usd:'单组最大亏损',max_hold_minutes:'从原开仓计持仓时限（分钟）'};
   const eventValues={waiting:'等待检查',checking:'检查中',expired:'已过期',failed:'失败',ready:'通过',done:'已结束',pending:'待确认',unknown:'未知',binance:'交易所',mt5:'MT5',open:'开仓',close:'平仓',paper:'纸面',live:'实盘',hedge:'双向持仓',one_way:'单向持仓',contraction:'价差收窄',absolute:'绝对退出价差'};
@@ -367,6 +368,7 @@
     const states={opening:'开仓中',open:'持仓中',closing:'平仓中',unwinding:'异常撤回',attention:'需人工处理',closed:'已平仓'};
     const page=recordPage('groups',groups.slice().reverse(),'交易组收益记录');
     const rows=page.items.map(g => {
+      if(g.flat_archive)return `<tr><td><strong>#${escape(g.id)}</strong><br>${dateTime(g.opened_ms)}<br>归档 ${dateTime(g.flat_archive.checked_ms)}</td><td>${recordHint('空仓已归档 · 历史待查','用户确认归档；当时双边空仓及无挂单已核验。历史成交仍未确认；此记录不再阻止新开仓。',g.id+'-status')}</td><td>历史成交待查</td><td colspan="3">历史收益及费用待查，未计入统计</td><td>归档核验时双边空仓<br>核验不证明历史未成交</td><td>原请求保留在订单流水</td></tr>`;
       if(isNative(g))return nativeGroupRow(g,orders,states);
       const same=isNative(g),a=legLabel(g,'binance'),b=legLabel(g,'mt5'),unit=same?'手':'盎司';
       const v=g.valuation||{}, remaining=v.remaining||{};
@@ -383,6 +385,10 @@
       const abnormalClosed=g.status==='closed'&&/拒单|异常|敞口|部分/.test(String(g.reason||''));
       const action=g.status==='closed'?'':g.status==='closing'?`<button disabled>${pending.length?'核对成交后继续平仓':'平仓处理中…'}</button>`:`<button data-close="${escape(g.id)}"${busy?' disabled':''}>${pending.length?'请求核对后平仓':g.status==='attention'?'重试平仓':'平仓'}</button>`;
       const editAction=g.status==='open'&&!g.imported&&!pending.length?`<button data-edit-exit="${escape(g.id)}" type="button"${busy?' disabled':''}>调整退出条件与返佣</button>`:'';
+      const archiveAction=last.flat_recovery?.eligible&&last.flat_recovery.group===g.id?`<button data-archive-flat="${escape(g.id)}" type="button"${busy?' disabled':''}>确认归档旧记录</button>`:'';
+      const recoveryCheck=last.flat_recovery?.group===g.id?last.flat_recovery:null;
+      const recoveryLabels={checking_history:'自动查历史',checking_positions:recoveryCheck?.checks===1?'空仓复核 1/2':'自动核验空仓',retrying:'自动核验重试',manual_confirmation:'自动核验完成 · 待确认'};
+      const recoveryHint=recoveryCheck?.state?'<br>'+recordHint(recoveryLabels[recoveryCheck.state]||'自动核对',recoveryCheck.message||'',g.id+'-auto-check'):'';
       const entryLabel=g.open_binance && Number.isFinite(Number(g.entry))?`<br><span class="muted" title="币安开仓成交价 × 该笔记录的 USDT/USD − MT5 开仓成交价；双边成交可能不在同一时刻">A−B 开仓成交价差 ${n(canonical(g,g.entry))} USD/盎司</span>`:'';
       const gridLabel=Number(g.grid_index||0)>0?`<br><span class="muted">网格补仓第 ${Number(g.grid_index)} 次</span>`:'';
       const exitFee=Number(v.estimated_exit_fee||0), exitBinance=Number(v.estimated_exit_fee_binance||0), exitMt5=Number(v.estimated_exit_fee_mt5||0);
@@ -398,14 +404,14 @@
       const haltDetail=halt?` 上次自动减仓停止：${haltLeg}平仓请求达到本组每个平台 ${n(halt.retry_limit)} 次上限；当时剩余币安 ${n(halt.remaining_binance)} XAU、MT5 ${n(halt.remaining_mt5)} 盎司。${g.status==='closed'?'当前已确认本组双边平仓。':'请核对平台后使用重试平仓。'}`:'';
       const protectionDetail=g.close_protection?` 单边剩余敞口使用本组保护滑点 ${n(g.parameters?.unwind_slippage_usd??g.parameters?.max_slippage_usd)} USD/盎司；价格限制不保证成交。`:'';
       const exposureDetail=`${a} ${remainingLabel('binance')} ${same?'手':'XAU'}；${b} ${remainingLabel('mt5')} ${unit}。${unverified?'当前仅有本机日志，实际持仓须核对平台。':''}${g.reason?'原因：'+g.reason:'暂无额外原因。'}${exitDetail}${haltDetail}${protectionDetail}`;
-      const statusCell=recordHint(pending.length?'成交待确认':stateLabel,statusDetail,g.id+'-status')+exitConfirmationHint(g);
+      const statusCell=recordHint(pending.length?'成交待确认':stateLabel,statusDetail,g.id+'-status')+exitConfirmationHint(g)+recoveryHint;
       const exposureCell=recordHint(`${a} ${unverified?'待核对':unknownLegs.has('binance')?'待确认':n(remaining.binance||0)}`,exposureDetail,g.id+'-binance')+'<br>'+recordHint(`${b} ${unverified?'待核对':unknownLegs.has('mt5')?'待确认':n(remaining.mt5||0)}`,exposureDetail,g.id+'-mt5');
-      const pnlLabel=unverified?'收益待核对':g.status==='closed'?(abnormalClosed?'异常撤回净结果':'平仓净收益')+(g.mode==='paper'?'（纸面模拟）':g.imported?'（含接管历史估算）':v.costs_verified?'':'（估算／待费用复核）'):'实时净收益（估算）';
+      const pnlLabel=g.flat_archive?'历史收益待查 · 未计入统计':unverified?'收益待核对':g.status==='closed'?(abnormalClosed?'异常撤回净结果':'平仓净收益')+(g.mode==='paper'?'（纸面模拟）':g.imported?'（含接管历史估算）':v.costs_verified?'':'（估算／待费用复核）'):'实时净收益（估算）';
       const feeLabel=g.mode==='paper'?'模拟成交手续费':v.costs_verified||v.fees_verified?'已核验成交手续费':'成交手续费（含估算）';
       const feeTitle=g.mode==='paper'?'按纸面配置模拟，不读取实盘成交费用':v.costs_verified||v.fees_verified?'已用平台成交记录核验；预计平仓费另列':'已发生成交缺少费用记录时暂按费率或每手佣金估算；持仓稳定后后台核验，接管前成本为用户录入';
       const s=g.parameters||{},ruleNumber=value=>Number.isFinite(value)?n(value):'—',ruleLabel=s.target_mode==='absolute'?`退出价差 ${reverse(g)?'≥':'≤'} ${ruleNumber(s.exit_spread_usd)}`:`收窄 ≥ ${ruleNumber(s.take_contraction_usd)}`;
       const savedRules=`<details class="help-details" data-group-rules="${escape(g.id)}"${expandedRules.has(g.id)?' open':''}><summary>${g.imported?'本组当前规则':'本组已锁定规则'}</summary><p class="note">止盈：${ruleLabel} USD/盎司${s.require_net_profit?'；净收益至少 '+usd(s.min_net_profit_usd):''}<br>止盈连续新报价：${n(s.exit_confirmation_ticks??1)} 次<br>单组亏损限制：${s.group_loss_enabled?usd(s.group_max_loss_usd):'未启用'}<br>持仓时限：${Number(s.max_hold_minutes)>0?n(s.max_hold_minutes)+' 分钟':'未启用'}<br>预计手续费返佣：币安 ${n(g.costs?.binance_rebate_percent||0)}% / MT5 ${n(g.costs?.mt5_rebate_percent||0)}%（计入净收益，非到账）<br>普通 / 保护滑点：${ruleNumber(s.max_slippage_usd)} / ${ruleNumber(s.unwind_slippage_usd)} USD/盎司<br>${completionRules(g)}<br>组合价差滑移保护：${s.entry_spread_guard_enabled!==true?'关闭':'开启，允许恶化 '+ruleNumber(s.entry_spread_slippage_usd??s.max_slippage_usd)+' USD/报价单位'}<br>主页面改值不会覆盖本组规则；普通组可在下方退出条件入口单独预览确认。全策略总亏损限制按当前引擎参数执行。${g.imported?'接管组退出规则可在旧仓管理区单独修改。':''}</p></details>`;
-      return exchangeCopy(`<tr><td><strong>#${escape(g.id)}</strong>${gridLabel}<br><span class="muted">${dateTime(g.opened_ms)}${g.closed_ms?'<br>→ '+dateTime(g.closed_ms):''}</span></td><td>${statusCell}</td><td>${n(g.lots)} 手 / ${n(g.qty)} 盎司<br>${escape(reverse(g)?nativeLabels(g).buy:nativeLabels(g).sell)}${g.entry_source==='manual'?' · 手动开仓':''}${entryLabel}<br><span class="muted">币安 ${amount('binance').toFixed(2)} USDT<br>MT5 ${amount('mt5').toFixed(2)} USD</span></td><td>毛收益 ${unverified?'待核对':usd(v.gross)}<br><span title="${feeTitle}">${feeLabel} ${usd(-Number(v.fees||0))}</span>${feeDetail}${rebateDetail}</td><td>${carryDetail}</td><td class="${Number(v.net)>=0?'pnl-positive':'pnl-negative'}"><strong>${unverified?'—':usd(v.net)}</strong><br><span class="muted">${pnlLabel}${hasRebate&&!unverified?' · 含预计返佣':''}${fundingPending?' · 资金费待核对':''}</span></td><td>${exposureCell}</td><td>${action}${closeCapacityHint(g)}${editAction}${savedRules}</td></tr>`,g);
+      return exchangeCopy(`<tr><td><strong>#${escape(g.id)}</strong>${gridLabel}<br><span class="muted">${dateTime(g.opened_ms)}${g.closed_ms?'<br>→ '+dateTime(g.closed_ms):''}</span></td><td>${statusCell}</td><td>${n(g.lots)} 手 / ${n(g.qty)} 盎司<br>${escape(reverse(g)?nativeLabels(g).buy:nativeLabels(g).sell)}${g.entry_source==='manual'?' · 手动开仓':''}${entryLabel}<br><span class="muted">币安 ${amount('binance').toFixed(2)} USDT<br>MT5 ${amount('mt5').toFixed(2)} USD</span></td><td>毛收益 ${unverified?'待核对':usd(v.gross)}<br><span title="${feeTitle}">${feeLabel} ${usd(-Number(v.fees||0))}</span>${feeDetail}${rebateDetail}</td><td>${carryDetail}</td><td class="${Number(v.net)>=0?'pnl-positive':'pnl-negative'}"><strong>${unverified?'—':usd(v.net)}</strong><br><span class="muted">${pnlLabel}${hasRebate&&!unverified?' · 含预计返佣':''}${fundingPending?' · 资金费待核对':''}</span></td><td>${exposureCell}</td><td>${action}${archiveAction}${closeCapacityHint(g)}${editAction}${savedRules}</td></tr>`,g);
     }).join('');
     return recordTable(`<table class="records-table"><thead><tr><th>交易组 / 时间</th><th>状态</th><th>配平量 / 开仓金额</th><th>交易收益与手续费</th><th>资金费 / Swap</th><th>净收益</th><th>剩余敞口 / 原因</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table>`,page);
   }
@@ -425,7 +431,7 @@
       const selling=isNative(g)?((o.native_position_side===1)===(o.action==='open')):((o.leg==='binance')===(o.action==='open'));
       const direction=selling?'卖出':'买入';
       const quantity=isNative(g)?`${n(filled)} 手 / ${n(filled*g.leg_contracts[o.leg])} 合约数量`:o.leg==='mt5'&&g?`${n(filled)} 盎司 / ${n(filled/g.contract)} 手`:`${n(filled)} XAU`;
-      const status=o.source==='external'?'平台外部平仓 · 已回补':o.imported?'原持仓成本登记（本次未下单）':r.status==='done'?(filled>0?'已成交':'未成交'):(r.status==='pending'?'待确认':'状态未知');
+      const status=g?.flat_archive?'历史待查 · 空仓已归档':o.source==='external'?'平台外部平仓 · 已回补':o.imported?'原持仓成本登记（本次未下单）':r.status==='done'?(filled>0?'已成交':'未成交'):(r.status==='pending'?'待确认':'状态未知');
       const currency=isNative(g)?'USD':o.leg==='binance'?(g?.pair?.exchange==='lighter'?'USDC':'USDT'):'USD';
       const zeroRate=g?.pair?.exchange==='lighter'&&g?.costs?.binance_taker_percent===0;
       const fee=o.imported?'历史费用见接管汇总':r.fee!=null&&Number.isFinite(Number(r.fee))?`${Number(r.fee).toFixed(4)} ${currency}${r.fee_verified?' · 已核验':''}`:zeroRate?'锁定费率 0% · 成交费用待核对':'成交费用待核对';
@@ -451,7 +457,7 @@
       const signal=Number.isFinite(o.signal_spread)?n(canonical(g,o.signal_spread)):'—';
       const openingLegs=openingLegsByGroup.get(o.group)||new Set();
       const neverSent=['binance','mt5'].find(leg=>!openingLegs.has(leg));
-      const actual=Number.isFinite(o.actual_spread)?n(canonical(g,o.actual_spread)):
+      const actual=g?.flat_archive?'历史成交价差待查':Number.isFinite(o.actual_spread)?n(canonical(g,o.actual_spread)):
         g?.status==='closed'?(g.entry_skipped?'本组未开仓':openingLegs.size===1&&!g.imported?`保护性撤回完成，${legLabel(g,neverSent)} 未下单`:'双边成交价差未核验'):'等待双边成交';
       const delta=canonical(g,o.spread_slippage);
       const spreadDelta=Number.isFinite(delta)?`${delta>=0?'+':''}${n(delta)}`:'—';
@@ -467,7 +473,13 @@
       executionDetails.push('组价差偏移是双腿合计结果，同组两行重复展示，不能相加；串行第二腿的采样→调用按其重新取到的报价计时，不包含等待第一腿的时间。并发发出不保证同时成交。');
       const spreadDetail=recordHint(`组偏移 ${spreadDelta}`,executionDetails.join(' '),o.id+'-execution');
       const slipWarning=o.slippage_exceeded?'<br><span class="error">本腿超设定滑点</span>':'';
-      return `<tr><td>${dateTime(o.created_ms)}${timing}</td><td>#${escape(o.group)}</td><td>${escape(legLabel(g,o.leg))}<br>${escape(o.symbol)}</td><td>${o.action==='open'?'开仓':'平仓'} · ${direction}</td><td>${o.source==='external'?'外部成交':'申请'} ${n(o.requested)} ${isNative(g)?'手':'盎司'}<br>${r.status==='done'?'成交 '+quantity:'成交待确认（已确认 '+quantity+'）'}</td><td>${price?`${n(price)}<br>${(filled*price*(isNative(g)?g.leg_contracts[o.leg]:1)).toFixed(2)} ${currency}`:'—'}</td><td>${signal}<br><span class="muted">${actual}</span><br>${spreadDetail}${slipWarning}</td><td>${fee}</td><td>${status}${r.error?'<br>'+escape(r.error):''}<br><span class="muted">${escape(r.ticket||o.id)}</span></td></tr>`;
+      const rec=o.reconcile||{},lookup=r.error_code==='ORDER_LOOKUP_EMPTY'?'尚未查到原订单，仍保留待确认':r.error_code==='LIGHTER_RATE_LIMIT'?'本机查询次数已达保护上限，等待重试':'';
+      const recovery=!g?.flat_archive&&r.status!=='done'&&rec.background?'<br>'+recordHint('旧单后台核对',[
+        `本组 #${o.group}，原订单创建于 ${dateTime(o.created_ms)}`,
+        `本轮已查询 ${Number(rec.attempts||0)} 次，核对间隔约 ${Math.ceil(Number(rec.interval_ms||0)/1000)} 秒`,
+        `下次核对时间 ${dateTime(rec.next_ms)}`,lookup,'确认完成前暂停新开仓，不重复发送原订单'
+      ].filter(Boolean).join('；'),o.id+'-reconcile'):'';
+      return `<tr><td>${dateTime(o.created_ms)}${timing}</td><td>#${escape(o.group)}</td><td>${escape(legLabel(g,o.leg))}<br>${escape(o.symbol)}</td><td>${o.action==='open'?'开仓':'平仓'} · ${direction}</td><td>${o.source==='external'?'外部成交':'申请'} ${n(o.requested)} ${isNative(g)?'手':'盎司'}<br>${r.status==='done'?'成交 '+quantity:'成交待确认（已确认 '+quantity+'）'}</td><td>${price?`${n(price)}<br>${(filled*price*(isNative(g)?g.leg_contracts[o.leg]:1)).toFixed(2)} ${currency}`:'—'}</td><td>${signal}<br><span class="muted">${actual}</span><br>${spreadDetail}${slipWarning}</td><td>${fee}</td><td>${status}${r.error?'<br>'+escape(r.error):lookup?'<br>'+lookup:''}${recovery}<br><span class="muted">${escape(r.ticket||o.id)}</span></td></tr>`;
     }).join('');
     return recordTable(`<table class="records-table"><thead><tr><th>时间</th><th>交易组</th><th>平台 / 品种</th><th>动作</th><th>申请 / 成交数量</th><th>成交价 / 金额</th><th>监控价差<br>实际成交价差<br>偏移</th><th>成交手续费</th><th>状态 / 票据</th></tr></thead><tbody>${rows}</tbody></table>`,page);
   }
@@ -618,7 +630,7 @@
       (isNative(last)?`两腿各 ${n(p.lots)} 手`:`${legLabel(last,'binance')} ${n(p.qty)} ${last?.symbol||last?.pair?.short_symbol||'XAU'} / MT5 ${n(p.lots)} 手`):'连接后显示当前组合、平台与每腿数量。');
     const age=last?.strategy_runtime?.max_quote_age_ms||3000;
     const fresh=q&&!last?.quote_wait&&['binance','mt5'].every(leg=>{const at=q[leg]?.observed_ms??q[leg]?.time_ms;return Number.isFinite(at)&&Date.now()-at>=-1000&&Date.now()-at<=age;});
-    const blocked=(state.groups||[]).some(g=>g.status!=='closed'&&g.status!=='open')||(state.orders||[]).some(o=>o.result?.status!=='done');
+    const blocked=(state.groups||[]).some(g=>g.status!=='closed'&&g.status!=='open')||blockingOrders(state).length>0;
     const reason=!connected?'请先连接双边行情':!reconciled||state.recovery?'请先完成持仓对账':pending?'配置尚未连接生效':mode==='auto'?'请先切换到手动开仓模式':state.enabled?'请先暂停自动开仓':blocked?'订单正在执行或等待核对':!fresh?'等待有效双边新报价':busy?'正在处理操作':null;
     const peers=(state.groups||[]).filter(g=>g.status!=='closed'&&g.key===q?.key);
     for(const d of ['forward','reverse']) {
@@ -654,7 +666,7 @@
   function updateWorkflow() {
     const state=last?.state||{}, connected=Boolean(last?.connected), reconciled=last?.capabilities?.reconciled===true;
     const connecting=last?.connection_attempt?.state==='connecting';
-    const blocked=(state.groups||[]).some(g=>['opening','unwinding','closing','attention'].includes(g.status))||(state.orders||[]).some(o=>o.result?.status!=='done');
+    const blocked=(state.groups||[]).some(g=>['opening','unwinding','closing','attention'].includes(g.status))||blockingOrders(state).length>0;
     const connectionNotice=connectionConfigNotice();
     const pending=connected&&(Boolean(connectionNotice)||last?.config_pending===true || typeof dirtyFields!=='undefined'&&[...dirtyFields].some(id=>!id.startsWith('risk-')));
     const controlMode=last?.control_mode||last?.strategy_runtime?.control_mode||'auto';
@@ -695,7 +707,7 @@
     const stale=!q||q.valid===false||['mt5','binance'].some(side=>Date.now()-Number(q[side]?.observed_ms||q[side]?.time_ms||0)>Number(last.strategy_runtime?.max_quote_age_ms||3000));
     const age=Number.isFinite(report?.time_ms)?Math.max(0,Math.floor((Date.now()-report.time_ms)/1000)):null;
     let value=!last.connected?'未连接：已有仓位未恢复自动管理。':last.capabilities?.mode==='paper'?'纸面模式：收益随模拟行情估算，不读取实盘持仓。':
-      (state.orders||[]).some(o=>o.result?.status!=='done')?'成交待确认：剩余数量与收益等待核对。':
+      blockingOrders(state).length>0?'成交待确认：剩余数量与收益等待核对。':
       state.recovery||!last.capabilities?.reconciled?'等待完整持仓对账：报价估值不代表平台仓位已核实。':
       `${stale?'报价已过期，收益仅按最后收到的报价估算。':'收益随报价估算；'}${age!==null?'上次完整对账 '+dateTime(report.time_ms)+'（'+age+' 秒前）。':'尚无完整对账时间记录。'}完整对账非持续进行；后台仅按成交历史回补可归属的外部平仓。`;
     const monitor=last.external_close_status;
@@ -992,7 +1004,7 @@
     }));
   }
   function exitDraftCurrent() {
-    if(!exitDraft||!last?.connected||!last.capabilities?.reconciled||last.state?.recovery||(last.state?.orders||[]).some(o=>o.result?.status!=='done'))return false;
+    if(!exitDraft||!last?.connected||!last.capabilities?.reconciled||last.state?.recovery||blockingOrders(last.state).length>0)return false;
     const current=exitChoices().find(c=>c.value===exitDraft.choice);
     return Boolean(current&&current.groups.length===exitDraft.groups.length&&current.groups.every(g=>
       exitDraft.groups.some(old=>old.id===g.id&&old.revision===(g.exit_rules_revision||0)&&JSON.stringify(old.rules)===JSON.stringify(savedExitRules(g))&&JSON.stringify(old.rebates)===JSON.stringify(savedRebates(g)))));
@@ -1004,7 +1016,7 @@
       select.innerHTML='<option value="">请选择已有组</option>'+options.map(x=>`<option value="${escape(x.value)}">${escape(x.label)}</option>`).join('');
       select.value=options.some(x=>x.value===value)?value:'';exitChoicesSignature=signature;
     }
-    const available=Boolean(last?.connected&&last.capabilities?.reconciled&&!last.state?.recovery&&!(last.state?.orders||[]).some(o=>o.result?.status!=='done'));
+    const available=Boolean(last?.connected&&last.capabilities?.reconciled&&!last.state?.recovery&&blockingOrders(last.state).length===0);
     el('exit-rule-load').disabled=busy||!available||!select.value;
     const current=exitDraftCurrent();
     el('exit-rule-preview').disabled=busy||!current;
@@ -1068,13 +1080,15 @@
     const waiting=currentQuoteWait();
     const guarded=raw.map(g=>valuationPending(g,orders)||(waiting&&g.status!=='closed'&&g.key===waiting.key)?{...g,valuation_status:'unverified'}:g);
     const groups=window.GoldPairQuotes?.markGroups?window.GoldPairQuotes.markGroups(guarded,last.quote,q):guarded;
-    const active=groups.filter(g=>g.status!=='closed'),closed=groups.filter(g=>g.status==='closed');
+    const accounted=groups.filter(g=>!g.flat_archive),archived=groups.length-accounted.length;
+    const active=accounted.filter(g=>g.status!=='closed'),closed=accounted.filter(g=>g.status==='closed');
     const sum=(items,key)=>items.reduce((total,g)=>total+Number(g.valuation?.[key]||0),0);
-    const allCarry=sum(groups,'carry'),allFees=sum(groups,'fees'),exitFees=sum(active,'estimated_exit_fee');
+    const allCarry=sum(accounted,'carry'),allFees=sum(accounted,'fees'),exitFees=sum(active,'estimated_exit_fee');
     const pending=active.some(g=>valuationPending(g,orders));
     const activeRebate=sum(active,'estimated_rebate'),closedRebate=sum(closed,'estimated_rebate');
-    const feeEstimated=groups.some(g=>g.mode==='paper'||(!g.valuation?.costs_verified&&!g.valuation?.fees_verified));
+    const feeEstimated=accounted.some(g=>g.mode==='paper'||(!g.valuation?.costs_verified&&!g.valuation?.fees_verified));
     const stats=[[pending?'收益待核对':activeRebate>0?'实时净收益（含预计返佣）':'实时净收益',pending?'—':usd(sum(active,'net'))],['已平仓净收益'+(closedRebate>0?'（含预计返佣）':''),usd(sum(closed,'net'))],['累计资金费 + Swap（含已平仓）',usd(allCarry)],['累计成交手续费'+(feeEstimated?'（含估算）':'（已核验）'),pending?'待核对':usd(-allFees)],['当前持仓预计平仓费',pending?'待核对':usd(-exitFees)]];
+    if(archived)stats.push(['空仓归档 · 历史收益未计入',archived+' 组']);
     if(activeRebate+closedRebate>0||groups.some(g=>Number(g.costs?.binance_rebate_percent)>0||Number(g.costs?.mt5_rebate_percent)>0))stats.push(['预计返佣（未确认到账）',pending?'待核对':usd(activeRebate+closedRebate)]);
     el('pnl-stats').innerHTML=stats.map(([label,value])=>`<div class="stat"><span>${label}</span><strong>${value}</strong></div>`).join('');
     const container=el('groups');
@@ -1095,6 +1109,12 @@
     }
     if(activeRecordHint&&!retainedHint)hideRecordHint();
     for(const button of el('groups').querySelectorAll('[data-close]')) button.onclick=()=>action(()=>closeOne(button.dataset.close),'group-close','平仓请求处理中；尚未确认双平…');
+    for(const button of el('groups').querySelectorAll('[data-archive-flat]')) button.onclick=()=>action(async()=>{
+      const preview=await request('/api/trading/recovery-flat/preview',{group:button.dataset.archiveFlat});
+      if(!window.confirm(preview.message))return;
+      const result=await request('/api/trading/recovery-flat/confirm',{preview_id:preview.preview_id});
+      render(result);text('trading-result',result.message);text('records-feedback',result.message);
+    },'group-archive-flat','正在重新核验平台空仓…');
     for(const button of el('groups').querySelectorAll('[data-edit-exit]')) button.onclick=()=>{
       const group=(last.state?.groups||[]).find(g=>g.id===button.dataset.editExit);if(!group)return;
       const panel=el('exit-rules-panel');panel.open=true;
@@ -1370,7 +1390,7 @@
       const detail=confirmed?'双边成交已确认':pending?'开仓待确认或双边尚未配平，不代表开仓成功':'仅触发过开仓，未确认双边成交';
       (confirmed?opened:pending?unconfirmed:attempted).push({name:'#'+g.id,value:[at,value],detail});
     }
-    const closed=groups.filter(g=>g.closed_ms>=firstTime&&g.closed_ms<=lastTime).map(g=>({name:'#'+g.id,value:[g.closed_ms,Number.isFinite(g.exit)?canonical(g,g.exit):nearest(g.closed_ms,'exit')?.[1]]})).filter(x=>Number.isFinite(x.value[1]));
+    const closed=groups.filter(g=>!g.flat_archive&&g.closed_ms>=firstTime&&g.closed_ms<=lastTime).map(g=>({name:'#'+g.id,value:[g.closed_ms,Number.isFinite(g.exit)?canonical(g,g.exit):nearest(g.closed_ms,'exit')?.[1]]})).filter(x=>Number.isFinite(x.value[1]));
     const entries=samples.map(x=>x.entry).filter(Number.isFinite), exits=samples.map(x=>x.exit).filter(Number.isFinite);
     const average=values=>values.length?values.reduce((a,b)=>a+b,0)/values.length:null;
     const live=latestLive&&last?.quote&&latestLive.key===last.quote.key&&latestLive.time_ms>last.quote.time_ms?latestLive:last?.quote;

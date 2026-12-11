@@ -197,6 +197,82 @@ class VenueTests(unittest.TestCase):
         self.assertEqual(b.status()['read_retry_ms'],0)
         b.backoff();self.assertEqual(b.status()['read_retry_ms'],60000)
 
+    def test_old_lookup_budget_leaves_room_for_connection_and_recent_trade_reads(self):
+        now=[100.];b=RequestBudget(lambda:now[0])
+        for _ in range(30):b.take(priority=True,background=True)
+        with self.assertRaisesRegex(Exception,'额度'):b.take(priority=True,background=True)
+        self.assertEqual(b.status()['background_retry_ms'],60000)
+        self.assertEqual(b.status()['read_retry_ms'],0)
+        for _ in range(16):b.take()
+        for _ in range(10):b.take(priority=True)
+        self.assertEqual(b.status()['used'],56)
+        now[0]=160.;b.take(background=True)
+        self.assertEqual(b.status()['used'],1)
+
+    def test_missing_order_stays_unknown_with_explicit_empty_lookup_evidence(self):
+        l=Lighter(dict(account_index=123));l.spec=Mock(return_value=spec())
+        sdk=Mock();l.sdk=Mock(return_value=sdk);sdk.call.return_value=None
+        result=l.query(intent(reconcile_background=True))
+        self.assertEqual(result['status'],'unknown');self.assertEqual(result['qty'],0)
+        self.assertEqual(result['error_code'],'ORDER_LOOKUP_EMPTY')
+        self.assertTrue(sdk.find.call_args.kwargs['background'])
+        sdk.send.assert_not_called();sdk.cancel.assert_not_called()
+
+    def test_flat_recovery_reads_signed_open_orders_and_checks_inflight_before_and_after(self):
+        l=Lighter(dict(account_index=123));l.spec=Mock(return_value=spec())
+        l.account_info=Mock(return_value=dict(account_index=123,positions=[]))
+        session=NS(sends=set(),active=AsyncMock(return_value=[]))
+        session.call=lambda coro:asyncio.run(coro)
+        l.sdk=Mock(return_value=session)
+        proof=l.recovery_flat_snapshot('XAU')
+        self.assertEqual(proof,dict(account_index=123,flat=True,no_open_orders=True,no_inflight_sends=True))
+        session.active.assert_awaited_once_with(None)
+        task=Mock();task.done.return_value=False;session.sends.add(task)
+        with self.assertRaisesRegex(ValueError,'发送任务'):l.recovery_flat_snapshot('XAU')
+        session.sends.clear()
+        async def late_order(_):session.sends.add(task);return []
+        session.active.side_effect=late_order
+        self.assertFalse(l.recovery_flat_snapshot('XAU')['no_inflight_sends'])
+
+    def test_flat_recovery_does_not_treat_missing_positions_or_open_orders_as_empty(self):
+        l=Lighter(dict(account_index=123));l.spec=Mock(return_value=spec())
+        session=NS(sends=set(),active=AsyncMock(return_value=[]))
+        session.call=lambda coro:asyncio.run(coro);l.sdk=Mock(return_value=session)
+        for positions in (None,[{}],[{'market_id':'92'}]):
+            l.account_info=Mock(return_value=dict(account_index=123,positions=positions))
+            with self.assertRaises(ValueError):l.recovery_flat_snapshot('XAU')
+        l.account_info=Mock(return_value=dict(account_index=123,positions=[]))
+        session.active.return_value=None
+        with self.assertRaisesRegex(ValueError,'挂单字段'):l.recovery_flat_snapshot('XAU')
+        session.active.return_value=[{'order_index':1}]
+        self.assertFalse(l.recovery_flat_snapshot('XAU')['no_open_orders'])
+        session.active.return_value=[]
+        l.account_info.return_value['positions']=[dict(market_id=92,position='1',sign=-1,
+            position_value='3500',avg_entry_price='3500',liquidation_price='10000',unrealized_pnl='0')]
+        self.assertFalse(l.recovery_flat_snapshot('XAU')['flat'])
+
+    def test_rate_limited_lookup_keeps_local_cause_and_retry_time(self):
+        from trading_brokers import ApiError
+        l=Lighter(dict(account_index=123));l.spec=Mock(return_value=spec())
+        sdk=Mock();l.sdk=Mock(return_value=sdk)
+        sdk.call.side_effect=ApiError('LIGHTER_RATE_LIMIT','local rate limit')
+        l.budget=RequestBudget(lambda:100.)
+        for _ in range(30):l.budget.take(background=True)
+        result=l.query(intent(reconcile_background=True))
+        self.assertEqual(result['status'],'unknown')
+        self.assertEqual(result['error_code'],'LIGHTER_RATE_LIMIT')
+        self.assertEqual(result['retry_after_ms'],60000)
+
+    def test_read_session_preserves_local_rate_limit_instead_of_wrapping_as_network_failure(self):
+        from concurrent.futures import Future
+        from trading_brokers import ApiError
+        s=SDKSession.__new__(SDKSession);s.loop=object();s.pending=set()
+        future=Future();future.set_exception(ApiError('LIGHTER_RATE_LIMIT','local rate limit'))
+        with patch('lighter_broker.asyncio.run_coroutine_threadsafe',return_value=future):
+            with self.assertRaises(ApiError) as raised:s.call(object())
+        self.assertEqual(raised.exception.code,'LIGHTER_RATE_LIMIT')
+        self.assertFalse(s.pending)
+
     def test_risk_uses_cross_equity_not_deposited_collateral(self):
         account=dict(collateral='1000',cross_asset_value='50',cross_maintenance_margin_requirement='45',available_balance='5')
         self.assertEqual(Lighter.risk_account(account)['totalMarginBalance'],50)
@@ -323,7 +399,7 @@ class PrivatePushTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_private_confirmation_wins_slow_rest_and_cancels_only_read(self):
         s=self.session();cancelled=asyncio.Event()
-        async def rest(market,index):
+        async def rest(market,index,background=False):
             try:await asyncio.Event().wait()
             finally:cancelled.set()
         async def pushed(market,index):await asyncio.sleep(0);return row()
@@ -359,6 +435,20 @@ class PrivatePushTests(unittest.IsolatedAsyncioTestCase):
         s.stream=NS(order=lambda *a:None,wait_order=pushed);s.find_rest=AsyncMock(return_value=None)
         self.assertIsNone(await asyncio.wait_for(s.find(92,7),.1))
         self.assertTrue(cancelled.is_set())
+
+    async def test_background_original_lookup_does_not_consume_read_or_trade_reserve(self):
+        s=self.session();s.auth=lambda:'token'
+        s.sdk.order_api=NS(account_inactive_orders=AsyncMock(return_value=dict(code=200,orders=[])),
+            account_active_orders=AsyncMock(return_value=dict(code=200,orders=[])))
+        index=client_index(123,'persisted-123')
+        self.assertIsNone(await s.find_rest(92,index,background=True))
+        self.assertEqual(len(s.budget.calls),2)
+        for _ in range(28):s.budget.take(background=True)
+        with self.assertRaisesRegex(Exception,'额度'):await s.find_rest(92,index,background=True)
+        self.assertEqual(s.sdk.order_api.account_inactive_orders.await_count,1)
+        for _ in range(16):s.budget.take()
+        s.sdk.order_api.account_inactive_orders.return_value=dict(code=200,orders=[row()])
+        self.assertEqual(await s.find_rest(92,index),row())
 
     async def test_terminal_push_is_armed_and_validated_before_releasing_hedge(self):
         from lighter_order_stream import LighterOrderStream

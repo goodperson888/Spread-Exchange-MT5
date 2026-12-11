@@ -63,7 +63,7 @@ class Engine:
         self.state['boot_ms']=stamp()
         for g in self.state['groups']:
             if g.get('imported'): g['management_enabled']=False
-            if (g.get('status')=='closed' and g.get('valuation',{}).get('pnl_schema_version')!=2
+            if (g.get('status')=='closed' and not g.get('flat_archive') and g.get('valuation',{}).get('pnl_schema_version')!=2
                     and not self.uncertain(g) and max(self.amounts(g).values())<1e-8):
                 g['valuation']=self.valuation(g,dict(binance=dict(ask=0),mt5=dict(bid=0)))
         self.state['recovery']=any(g['status']!='closed' for g in self.state['groups'])
@@ -620,6 +620,19 @@ class Engine:
                     math.isfinite(price) and (qty==0 or price>0))
         except (ValueError,TypeError): return False
 
+    def _old_unknown_delay(self, g, o, now_ms):
+        """Only slow zero-fill unknown groups; known exposure and live entries stay fast."""
+        if o['result'].get('status')!='unknown' or o['result'].get('qty',0)>0 or self._price_only_full_fill(o):
+            return 0
+        if any(qty>1e-8 for qty in self.amounts(g).values()): return 0
+        deadline=self._entry_deadline(g)
+        if deadline is not None and deadline>time.monotonic(): return 0
+        started=o.get('reconcile',{}).get('started_ms',o.get('created_ms',now_ms))
+        age=max(0,now_ms-int(started))
+        for minimum,delay in ((1800000,60000),(300000,30000),(60000,10000)):
+            if age>=minimum: return delay
+        return 0
+
     def resolve(self, g, force=False):
         now_ms=stamp()
         for o in self.uncertain(g):
@@ -629,6 +642,8 @@ class Engine:
                 reconcile['exhausted']=False
                 reconcile['attempts']=0
                 reconcile['next_ms']=now_ms
+            if reconcile.get('background') and not self._old_unknown_delay(g,o,now_ms):
+                reconcile.update(next_ms=now_ms,background=False)
             if now_ms < int(reconcile.get('next_ms',0)):
                 continue
             confirmed_cancel=None
@@ -658,6 +673,8 @@ class Engine:
                     reconcile.setdefault('first_cancel',copy.deepcopy(cancel))
             reconcile['attempts']=int(reconcile.get('attempts',0))+1
             query_order=copy.deepcopy(o)
+            old_delay=self._old_unknown_delay(g,o,now_ms)
+            query_order['reconcile_background']=bool(old_delay and not force)
             deadline=self._entry_deadline(g)
             query_order['query_timeout_ms']=self.QUERY_TIMEOUT_MS
             if deadline is not None:
@@ -687,6 +704,14 @@ class Engine:
                 evidence['validation_issues']=validation_issues(r,o['requested'])
             elif not valid: evidence['validation_issues']=['identity_mismatch' if ticket_mismatch else 'quantity_regressed']
             reconcile['last_query']={**evidence,'time_ms':stamp(),'query_ms':query_ms,'query_timeout_ms':query_budget}
+            if valid and r.get('status')=='unknown' and r.get('error_code')=='ORDER_LOOKUP_EMPTY':
+                reconcile['empty_lookups']=int(reconcile.get('empty_lookups',0))+1
+                reconcile.setdefault('first_empty_ms',stamp())
+                reconcile['last_empty_ms']=stamp()
+            else:
+                # Network/rate-limit failures are not successful empty reads;
+                # neither can a previous empty response override later evidence.
+                for key in ('empty_lookups','first_empty_ms','last_empty_ms'):reconcile.pop(key,None)
             if valid:
                 merged={**o['result'],**r}
                 if r.get('status')=='done' and not r.get('error'):
@@ -713,24 +738,35 @@ class Engine:
             if isinstance(r,dict) and r.get('error'): data['error']=str(r['error'])
             reconcile.setdefault('first_unconfirmed_query',{'time_ms':stamp(),**reconcile['last_query']})
             first_exhausted=not reconcile.get('exhausted') and reconcile['attempts']>=len(self.RECONCILE_DELAYS_MS)
-            if reconcile['attempts']>=len(self.RECONCILE_DELAYS_MS):
+            old_delay=self._old_unknown_delay(g,o,stamp())
+            if old_delay or reconcile['attempts']>=len(self.RECONCILE_DELAYS_MS):
                 reconcile['exhausted']=True
                 # Attempt count must never invalidate an unexpired entry
                 # deadline. A confirmed first fill may still be assessed for
                 # completion; recent unknown orders need prompt bounded reads.
                 recent=stamp()-reconcile['started_ms']<self.RECENT_RECONCILE_MS
-                reconcile['next_ms']=stamp()+(500 if recent else 2000)
+                delay=old_delay or (500 if recent else 2000)
+                reconcile['interval_ms']=delay
+                reconcile['background']=bool(old_delay)
+                reconcile['next_ms']=stamp()+delay
                 kind='order_reconcile_exhausted'
             else:
                 reconcile['next_ms']=max(stamp()+100,reconcile['started_ms']+
                     self.RECONCILE_DELAYS_MS[reconcile['attempts']])
                 kind='order_reconcile_retry'
+                reconcile['interval_ms']=max(0,reconcile['next_ms']-stamp())
+                reconcile['background']=False
+            retry_after=r.get('retry_after_ms',0) if isinstance(r,dict) else 0
+            if old_delay and isinstance(retry_after,(int,float)) and not isinstance(retry_after,bool) and math.isfinite(retry_after) and retry_after>0:
+                reconcile['next_ms']=max(reconcile['next_ms'],stamp()+min(60000,retry_after)+100)
+                reconcile['interval_ms']=max(reconcile['interval_ms'],reconcile['next_ms']-stamp())
             # Stable unknown reads need no synchronous journal commit every
             # two seconds. Persist all fill/identity/stage changes immediately,
             # plus a periodic heartbeat; intent/result durability is unchanged.
             identity=tuple(str(o['result'].get(k,'')) for k in ('ticket','deal','position','position_identifier'))
             cancel=reconcile.get('last_cancel',{})
-            signature=(evidence,identity,cancel.get('returned'),cancel.get('result'))
+            stable_evidence={k:v for k,v in evidence.items() if k not in ('timings','request_ms','retry_after_ms')}
+            signature=(stable_evidence,identity,cancel.get('returned'),cancel.get('result'),bool(old_delay))
             previous=self._reconcile_notices.get(o['id'])
             checked=time.monotonic()
             if (force or first_exhausted or previous is None or previous[0]!=signature or

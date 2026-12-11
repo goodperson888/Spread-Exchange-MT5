@@ -256,7 +256,7 @@ class PublicReceiveTimingTests(unittest.TestCase):
         broker=Lighter(dict(account_index=123));broker.sdk=Mock(return_value=session);broker.spec=Mock(return_value=spec())
         result=broker.query(order)
         self.assertEqual(result['status'],'unknown');self.assertNotIn('submitted',result)
-        session.call.assert_called_once();session.find.assert_called_once_with(92,index,{})
+        session.call.assert_called_once();session.find.assert_called_once_with(92,index,{},background=False)
 
     def test_mutation_timeout_keeps_original_future_and_reports_timeout(self):
         from concurrent.futures import TimeoutError as FutureTimeout

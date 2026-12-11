@@ -12,6 +12,25 @@ function manualSnapshot(mode='manual_entry',now=Date.now()) {
   capabilities:{mode:'paper',reconciled:true},state:{enabled:false,recovery:false,groups:[],orders:[]}};
 }
 
+test('old unresolved order shows the blocking group and scheduled lookup without claiming an empty fill',async()=>{
+ const snapshot=manualSnapshot(),now=snapshot.quote.time_ms;
+ snapshot.state.recovery=true;snapshot.capabilities.reconciled=false;
+ snapshot.state.groups=[{id:'old-group',key:'light-pair',status:'unwinding',mode:'live',pair:snapshot.pair,
+   parameters:{},costs:{},valuation:{remaining:{binance:0,mt5:0}}}];
+ snapshot.state.orders=[{id:'old-order',group:'old-group',leg:'binance',action:'open',symbol:'XAU',
+   requested:1,created_ms:now-3*86400000,result:{status:'unknown',qty:0,price:0,error_code:'ORDER_LOOKUP_EMPTY'},
+   reconcile:{background:true,attempts:259,interval_ms:60000,next_ms:now+60000}}];
+ const f=pageFixture(false,{'/api/trading/status':()=>snapshot});await f.refresh();
+ const html=f.el('orders').innerHTML;
+ assert.match(html,/旧单后台核对/);assert.match(html,/old-group/);
+ const details=[...html.matchAll(/data-record-hint="([^"]*)"/g)].map(x=>x[1]).join(' ');
+ assert.match(html+details,/259/);assert.match(html+details,/60 秒/);
+ assert.match(html+details,/尚未查到原订单/);
+ assert.doesNotMatch(html,/>未成交</);
+ assert.equal(f.el('trading-toggle').disabled,true);
+ assert.ok(f.calls.every(c=>c.method==='GET'));
+});
+
 test('control mode is explicitly applied and switching never starts automatic entry',async()=>{
  let snapshot=manualSnapshot('auto');
  const f=pageFixture(false,{'/api/trading/status':()=>snapshot,'/api/trading/control-mode':body=>{
@@ -28,6 +47,66 @@ test('control mode is explicitly applied and switching never starts automatic en
  assert.equal(f.el('manual-open-reverse').disabled,false);
  assert.match(f.el('manual-open-reverse').textContent,/买 Lighter XAU.*卖 MT5 XAUUSD/);
  assert.equal(f.calls.filter(c=>c.url==='/api/trading/start').length,0);
+});
+
+test('automatic lookup and flat-check progress never asks for manual queries or sends a request',async()=>{
+ const snapshot=manualSnapshot();snapshot.capabilities={mode:'live',reconciled:false};snapshot.state.recovery=true;
+ snapshot.state.groups=[{id:'old',status:'unwinding',mode:'live',pair:snapshot.pair,parameters:{},costs:{}}];
+ snapshot.state.orders=[{id:'request',group:'old',leg:'binance',action:'open',result:{status:'unknown',qty:0,price:0}}];
+ const f=pageFixture(false,{'/api/trading/status':()=>snapshot});
+ for(const [state,label] of [['checking_history','自动查历史'],['checking_positions','空仓复核 1/2'],['retrying','自动核验重试']]) {
+  snapshot.flat_recovery={eligible:false,group:'old',state,checks:1,message:'后台自动处理，无需手动查询'};
+  await f.refresh();assert.match(f.el('groups').innerHTML,new RegExp(label));
+  assert.doesNotMatch(f.el('groups').innerHTML,/data-archive-flat/);
+ }
+ assert.ok(f.calls.every(c=>c.method==='GET'));
+});
+
+test('flat archive needs a fresh preview and user confirmation and never starts trading',async()=>{
+ const snapshot=manualSnapshot();snapshot.capabilities={mode:'live',reconciled:false};snapshot.state.recovery=true;
+ snapshot.flat_recovery={eligible:true,group:'old-group'};
+ snapshot.state.groups=[{id:'old-group',key:'light-pair',status:'unwinding',mode:'live',pair:snapshot.pair,
+   parameters:{},costs:{},valuation:{remaining:{binance:0,mt5:0}}}];
+ snapshot.state.orders=[{id:'old-order',group:'old-group',leg:'binance',action:'open',requested:1,
+   result:{status:'unknown',qty:0,price:0}}];
+ let confirmedMessage='';
+ const f=pageFixture(false,{'/api/trading/status':()=>snapshot,
+  '/api/trading/recovery-flat/preview':body=>{
+   assert.equal(body.group,'old-group');return {preview_id:'proof',message:'历史成交仍未确认；是否归档？'};
+  },confirm:message=>{confirmedMessage=message;return true;},
+  '/api/trading/recovery-flat/confirm':body=>{
+   assert.equal(body.preview_id,'proof');
+   Object.assign(snapshot,{flat_recovery:{eligible:false},state:{...snapshot.state,recovery:false,
+    groups:[{...snapshot.state.groups[0],status:'closed',flat_archive:{checked_ms:Date.now()},valuation:{net:999}}]},
+    message:'请点击持仓对账，通过后手动启动'});return snapshot;
+  }});
+ await f.refresh();assert.match(f.el('groups').innerHTML,/确认归档旧记录/);
+ assert.equal(f.calls.filter(c=>c.method==='POST').length,0);
+ await f.el('groups').querySelectorAll('[data-archive-flat]')[0].onclick();
+ assert.match(confirmedMessage,/历史成交仍未确认/);
+ assert.match(f.el('groups').innerHTML,/空仓已归档 · 历史待查/);
+ assert.match(f.el('groups').innerHTML,/历史收益及费用待查，未计入统计/);
+ assert.match(f.el('orders').innerHTML,/历史待查 · 空仓已归档/);
+ assert.doesNotMatch(f.el('pnl-stats').innerHTML,/999/);
+ assert.match(f.el('pnl-stats').innerHTML,/历史收益未计入/);
+ assert.match(f.el('records-feedback').textContent,/持仓对账/);
+ assert.equal(f.el('trading-toggle').disabled,true);
+ assert.deepEqual(f.calls.filter(c=>c.method==='POST').map(c=>c.url),[
+  '/api/trading/recovery-flat/preview','/api/trading/recovery-flat/confirm']);
+ snapshot.control_mode='auto';snapshot.capabilities.reconciled=true;await f.refresh();
+ assert.equal(f.el('trading-toggle').disabled,false);
+ assert.equal(snapshot.state.orders[0].result.status,'unknown');
+});
+
+test('canceling an empty-position archive preserves the original unresolved group',async()=>{
+ const snapshot=manualSnapshot();snapshot.flat_recovery={eligible:true,group:'old'};
+ snapshot.state.groups=[{id:'old',status:'unwinding',mode:'live',pair:snapshot.pair,parameters:{},costs:{}}];
+ snapshot.state.orders=[{id:'request',group:'old',leg:'binance',action:'open',result:{status:'unknown',qty:0,price:0}}];
+ const f=pageFixture(false,{'/api/trading/status':()=>snapshot,confirm:()=>false,
+  '/api/trading/recovery-flat/preview':()=>({preview_id:'proof',message:'确认？'})});
+ await f.refresh();await f.el('groups').querySelectorAll('[data-archive-flat]')[0].onclick();
+ assert.deepEqual(f.calls.filter(c=>c.method==='POST').map(c=>c.url),['/api/trading/recovery-flat/preview']);
+ assert.match(f.el('groups').innerHTML,/成交待确认/);
 });
 
 test('manual entry sends selected platforms key and direction without arming automatic entry',async()=>{
@@ -165,6 +244,14 @@ function pageFixture(reconcileFails = false, handlers = {}) {
           }
           return this.editButtons||[];
         }
+        if(id==='groups'&&selector==='[data-archive-flat]'){
+          if(this.archiveButtonsHTML!==this.innerHTML){
+            this.archiveButtonsHTML=this.innerHTML;
+            this.archiveButtons=[...this.innerHTML.matchAll(/<button data-archive-flat="([^"]+)"([^>]*)>/g)]
+              .map(m=>({dataset:{archiveFlat:m[1]},disabled:m[2].includes('disabled')}));
+          }
+          return this.archiveButtons||[];
+        }
         if(id!=='groups'||selector!=='[data-close]')return [];
         if(this.buttonsHTML!==this.innerHTML){
           this.buttonsHTML=this.innerHTML;
@@ -180,7 +267,7 @@ function pageFixture(reconcileFails = false, handlers = {}) {
   const snapshot = () => ({connected:true, state:{enabled, groups:[], orders:[]},
     capabilities:{mode:'live', reconciled}});
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../trading-app.js'), 'utf8'), {
-    document:doc, window:{innerWidth:1280,innerHeight:900,addEventListener(name,fn){addListener(windowListeners,name,fn);},EventSource:FakeStream,GoldPairQuotes:require('../quote-stream.js')},
+    document:doc, window:{confirm:message=>handlers.confirm?.(message)??true,innerWidth:1280,innerHeight:900,addEventListener(name,fn){addListener(windowListeners,name,fn);},EventSource:FakeStream,GoldPairQuotes:require('../quote-stream.js')},
     loaded:false, saveConfig:async()=>{}, AbortController,
     Date:TestDate,setTimeout(fn,ms){const id=++paintId;if(ms<=200)paintCallbacks.set(id,fn);return id;},
     clearTimeout(id){paintCallbacks.delete(id);},setInterval(fn,ms){intervals.push({fn,ms});},

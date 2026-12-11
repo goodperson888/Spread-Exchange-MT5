@@ -46,6 +46,7 @@ from chart_reference import ReferenceHistory
 import position_adoption
 import exit_rules
 import external_closes
+import flat_recovery
 import close_cause
 from market_push import PushBridge, QuoteEvents, QuotePump, TickFreshness, observed_quote
 from quote_health import PROCESS_QUOTE_HEALTH
@@ -502,6 +503,40 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
                     or monitor is not getattr(self,'external_monitor',None)
                     or token!=external_closes.fingerprint(self.engine.state)): return False
             active = self.engine.active(); at = now_ms()
+            if phase=='old_unknown_probe':
+                try:group=flat_recovery.candidate(self)
+                except ValueError:return False
+                if not flat_recovery.history_missing(self.engine.state,group):return False
+                proof=exposure_proof if isinstance(exposure_proof,dict) else {}
+                if proof.get('history_key')!=flat_recovery.history_key(self.engine.state,group):return False
+                verified=proof.get('verified') is True and all(proof.get(key) is True for key in (
+                    'exchange_flat','exchange_no_orders','mt5_flat','mt5_no_orders','no_inflight_sends'))
+                previous=getattr(self,'_flat_recovery_auto',None);observed=time.monotonic()
+                same=(previous and previous['fingerprint']==token
+                      and previous.get('history_key')==flat_recovery.history_key(self.engine.state,group)
+                      and previous['connection']==(self.binance,self.terminal)
+                      and previous.get('monitor') is monitor
+                      and 0<=observed-previous['observed']<=flat_recovery.AUTO_PROOF_TTL)
+                if same and observed-previous['observed']<flat_recovery.AUTO_PROBE_INTERVAL:return False
+                checks=min(2,(previous['checks'] if same else 0)+1) if verified else 0
+                state='manual_confirmation' if checks>=2 else 'checking_positions' if verified else 'retrying'
+                message=('多轮历史未匹配；后台已连续核验双边空仓及无挂单，原发送任务已结束，仅需确认是否归档历史待查记录' if checks>=2 else
+                         '后台首次空仓核验通过，等待下一轮独立复核；无需手动查询' if verified else
+                         '后台空仓核验暂未通过，正在自动重试；不会将查询失败视为空仓')
+                record=dict(state=state,checks=checks,checked_ms=at,message=message)
+                if proof.get('error_code') in ('LIGHTER_RATE_LIMIT','FLAT_CHECK_FAILED'):record['error_code']=proof['error_code']
+                before=copy.deepcopy(self.engine.state)
+                try:
+                    group['flat_recovery_check']=copy.deepcopy(record)
+                    self.engine.save('old_unknown_auto_check',{'groups':[group['id']],**record})
+                except Exception:
+                    self.engine.state=before;self._flat_recovery_auto=None
+                    raise
+                self._flat_recovery_auto={**record,'fingerprint':token,'key':pair_key(self.config),
+                    'history_key':flat_recovery.history_key(self.engine.state,group),
+                    'connection':(self.binance,self.terminal),'monitor':monitor,'observed':observed}
+                self.external_close_status=dict(time_ms=at,level='warning',message=message)
+                return True
             waiting = any(g.get('external_attention') for g in active)
             probe_changed = history_probe is not None and history_probe != self.engine.state.get('mt5_history_probe')
             if probe_changed:
@@ -1320,6 +1355,15 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
                     return False
         return True
 
+    def preview_flat_recovery(self, body):
+        with lock_scope(self.lock,'flat_recovery'):
+            return flat_recovery.preview(self,body)
+
+    def confirm_flat_recovery(self, body):
+        with lock_scope(self.lock,'flat_recovery'):
+            result=flat_recovery.confirm(self,body)
+            return {**self.snapshot(),**result}
+
     def reconcile(self):
         if getattr(self,'pool',None):
             with lock_scope(self.lock,'reconcile'):return self._pool_reconcile()
@@ -1506,6 +1550,7 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
                 'auto_values': {**self.market_meta, **({'mt5_transport':self.pump.mt5_transport, 'binance_transport':self.pump.binance_transport,
                     'exchange_stream_status':self.market_stream.status() if hasattr(getattr(self,'market_stream',None),'status') else {}} if getattr(self,'pump',None) else {})},
                 'position_report': self.position_report,
+                'flat_recovery':flat_recovery.availability(self),
                 'external_close_status': copy.deepcopy(getattr(self,'external_close_status',None)),
                 'strategy_runtime': {'entry_spread_usd': display_config['strategy']['entry_spread_usd'],
                                      'entry_confirmation': self.engine.entry_confirmations.snapshot(pair_key(display_config),max_age_ms=display_config['strategy']['max_quote_age_ms']),
@@ -2201,6 +2246,12 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == '/api/trading/reconcile':
                 self.send_json({'ok': True, **TRADING.reconcile()})
+                return
+            if path == '/api/trading/recovery-flat/preview':
+                self.send_json({'ok':True,**TRADING.preview_flat_recovery(body)})
+                return
+            if path == '/api/trading/recovery-flat/confirm':
+                self.send_json({'ok':True,**TRADING.confirm_flat_recovery(body)})
                 return
             if path == '/api/trading/adoption/preview':
                 self.send_json({'ok': True, **TRADING.adoption_plan(body)})

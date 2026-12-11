@@ -111,12 +111,17 @@ class RequestBudget:
     def __init__(self,clock=time.monotonic):
         self.clock=clock;self.lock=threading.Lock();self.calls=deque();self.blocked_until=0
 
-    def take(self,priority=False):
+    BACKGROUND_LIMIT=30
+    READ_LIMIT=46
+    PRIORITY_LIMIT=56
+
+    def take(self,priority=False,background=False):
         with self.lock:
             now=self.clock()
             while self.calls and self.calls[0]<=now-60:self.calls.popleft()
-            if now<self.blocked_until or len(self.calls)>=(56 if priority else 46):
-                raise ApiError('LIGHTER_RATE_LIMIT','Lighter 查询额度暂不足，请等待自动重试；本次未发送请求')
+            limit=self.BACKGROUND_LIMIT if background else self.PRIORITY_LIMIT if priority else self.READ_LIMIT
+            if now<self.blocked_until or len(self.calls)>=limit:
+                raise ApiError('LIGHTER_RATE_LIMIT','Lighter 本机查询额度暂不足（请求次数限制），请等待自动重试；本次未发送请求')
             self.calls.append(now)
 
     def backoff(self):
@@ -128,9 +133,12 @@ class RequestBudget:
             now=self.clock()
             active=[at for at in self.calls if at>now-60]
             # More than 46 slots can be occupied by reserved trade requests.
-            ready_at=active[len(active)-46]+60 if len(active)>=46 else now
-            return dict(window_ms=60000,used=len(active),read_limit=46,priority_limit=56,
-                        read_retry_ms=round(max(0,ready_at-now,self.blocked_until-now)*1000),
+            def retry(limit):
+                ready_at=active[len(active)-limit]+60 if len(active)>=limit else now
+                return round(max(0,ready_at-now,self.blocked_until-now)*1000)
+            return dict(window_ms=60000,used=len(active),read_limit=self.READ_LIMIT,priority_limit=self.PRIORITY_LIMIT,
+                        background_limit=self.BACKGROUND_LIMIT,background_retry_ms=retry(self.BACKGROUND_LIMIT),
+                        read_retry_ms=retry(self.READ_LIMIT),
                         backoff_ms=round(max(0,self.blocked_until-now)*1000))
 
 
@@ -234,6 +242,7 @@ class SDKSession:
             # A timed-out send may already be accepted. Leave it owned and
             # serialized until its bounded SDK request finishes; never resend.
             if not mutation:future.cancel()
+            if not mutation and getattr(exc,'code',None)=='LIGHTER_RATE_LIMIT': raise
             timed_out=isinstance(exc,(TimeoutError,asyncio.TimeoutError,FutureTimeout))
             raise ApiError('TIMEOUT' if timed_out else 'LIGHTER_REQUEST','Lighter 请求未确认，请等待账户及订单核对',
                 uncertain=mutation,kind='timeout' if timed_out else None) from None
@@ -270,7 +279,7 @@ class SDKSession:
             self.budget.take()
             await asyncio.wait_for(self.sdk.nonce_manager.async_hard_refresh_nonce(self.key_index),5)
 
-    async def pages(self,method,params,field,max_pages=20,priority=False):
+    async def pages(self,method,params,field,max_pages=20,priority=False,background=False):
         rows=[];cursor=None
         for _ in range(max_pages):
             args=dict(params,authorization=self.auth(),account_index=self.account,_request_timeout=5)
@@ -279,7 +288,7 @@ class SDKSession:
             if method=='position_funding':
                 import lighter
                 api=lighter.AccountApi(self.sdk.api_client)
-            self.budget.take(priority)
+            self.budget.take(priority,background=background)
             try:response=as_dict(await getattr(api,method)(**args))
             except Exception as exc:
                 if getattr(exc,'status',None)==429:self.budget.backoff()
@@ -290,8 +299,8 @@ class SDKSession:
             if not cursor:return rows
         raise ValueError('Lighter 历史超过单次核验范围，请缩小查询范围')
 
-    async def active(self,market,priority=False):
-        self.budget.take(priority)
+    async def active(self,market,priority=False,background=False):
+        self.budget.take(priority,background=background)
         try:r=as_dict(await self.sdk.order_api.account_active_orders(authorization=self.auth(),
             account_index=self.account,market_id=market,_request_timeout=5))
         except Exception as exc:
@@ -300,13 +309,13 @@ class SDKSession:
         if r.get('code')!=200 or not isinstance(r.get('orders'),list):raise ValueError('Lighter 活动订单未确认')
         return r['orders']
 
-    async def find(self,market,index,evidence=None,wait_empty=False):
+    async def find(self,market,index,evidence=None,wait_empty=False,background=False):
         evidence={} if evidence is None else evidence
         cached=self.stream.order(market,index)
         if cached is not None:
             evidence['confirmation_source']='private_cache'
             return cached
-        rest=asyncio.create_task(self.find_rest(market,index))
+        rest=asyncio.create_task(self.find_rest(market,index,background=background))
         pushed=asyncio.create_task(self.stream.wait_order(market,index))
         try:
             done,_=await asyncio.wait((rest,pushed),return_when=asyncio.FIRST_COMPLETED)
@@ -328,10 +337,10 @@ class SDKSession:
                 if not task.done():task.cancel()
             await asyncio.gather(rest,pushed,return_exceptions=True)
 
-    async def find_rest(self,market,index):
-        rows=await self.pages('account_inactive_orders',dict(market_id=market,limit=100),'orders',10,priority=True)
+    async def find_rest(self,market,index,background=False):
+        rows=await self.pages('account_inactive_orders',dict(market_id=market,limit=100),'orders',10,priority=True,background=background)
         match=[r for r in rows if r.get('client_order_index')==index]
-        if not match:match=[r for r in await self.active(market,priority=True) if r.get('client_order_index')==index]
+        if not match:match=[r for r in await self.active(market,priority=True,background=background) if r.get('client_order_index')==index]
         if len(match)>1:raise ValueError('Lighter 订单身份不唯一')
         return match[0] if match else None
 
@@ -608,6 +617,22 @@ class Lighter:
     def positions(self,symbol):
         return self._positions(symbol,self.account_info())
 
+    def recovery_flat_snapshot(self,symbol):
+        """Authenticated current exposure proof, never a historical zero-fill proof."""
+        session=self.sdk()
+        async def idle():return not any(not task.done() for task in session.sends)
+        if not session.call(idle()):raise ValueError('Lighter 原发送任务仍在处理')
+        account=self.account_info()
+        rows=account.get('positions')
+        if (not isinstance(rows,list) or any(not isinstance(row,dict)
+                or type(row.get('market_id')) is not int for row in rows)):
+            raise ValueError('Lighter 持仓市场字段不完整')
+        positions=self._positions(symbol,account)
+        orders=session.call(session.active(None))
+        if not isinstance(orders,list):raise ValueError('Lighter 挂单字段不完整')
+        return dict(account_index=account['account_index'],flat=all(x['positionAmt']==0 for x in positions),
+                    no_open_orders=not orders,no_inflight_sends=session.call(idle()))
+
     def _positions(self,symbol,account,spec=None):
         rows=account.get('positions')
         if not isinstance(rows,list):raise ValueError('Lighter 持仓字段缺失')
@@ -743,11 +768,21 @@ class Lighter:
                 unsent=session.unsent(spec['market_id'],index)
                 if unsent is not None:return measured(unsent)
             started=time.monotonic()
-            row=session.call(session.find(spec['market_id'],index,evidence),timeout=budget)
+            row=session.call(session.find(spec['market_id'],index,evidence,background=order.get('reconcile_background',False)),timeout=budget)
+            if row is None:
+                return measured(dict(status='unknown',qty=0,price=0,error_code='ORDER_LOOKUP_EMPTY',
+                    error_kind='unknown',error='Lighter 尚未查到原订单；保留待确认，按计划继续核对'))
             receipt=terminal_receipt(row,plan,self.account,index)
             return measured(receipt)
-        except Exception as exc:return measured(dict(status='unknown',qty=0,price=0,error_code='TIMEOUT' if getattr(exc,'kind',None)=='timeout' else 'UNCONFIRMED',
-            error_kind=getattr(exc,'kind',None) or 'unknown',error='Lighter 订单核对尚未完成；不会重复发送'))
+        except Exception as exc:
+            limited=getattr(exc,'code',None)=='LIGHTER_RATE_LIMIT'
+            retry={}
+            if limited:
+                state=self.budget.status()
+                retry['retry_after_ms']=state['background_retry_ms' if order.get('reconcile_background') else 'read_retry_ms']
+            return measured(dict(status='unknown',qty=0,price=0,
+                error_code='LIGHTER_RATE_LIMIT' if limited else 'TIMEOUT' if getattr(exc,'kind',None)=='timeout' else 'UNCONFIRMED',
+                error_kind=getattr(exc,'kind',None) or 'unknown',error='Lighter 本机查询额度暂不足，等待下一轮核对' if limited else 'Lighter 订单核对尚未完成；不会重复发送',**retry))
 
     def cancel(self,order):
         session=self.sdk();spec=self.spec(order['symbol']);index=client_index(self.account,order['id'])

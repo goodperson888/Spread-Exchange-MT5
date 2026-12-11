@@ -210,6 +210,10 @@ class MaintenanceTests(unittest.TestCase):
         self.assertTrue(self.g['costs_verified']); self.assertFalse(duplicate.get('costs_verified', False))
         self.assertEqual(self.monitor.capture('costs')['ids'], {duplicate['id']})
 
+    def test_unknown_history_archives_are_never_financially_settled_as_closed_trades(self):
+        self.g['flat_archive']={'historical_status':'unknown','checked_ms':123}
+        self.assertIsNone(self.monitor.capture('costs'))
+
     def test_pending_execution_defers_historical_work(self):
         self.e.state['groups'].append(dict(id='pending', status='opening'))
         for kind in ('costs', 'fx', 'funding'):

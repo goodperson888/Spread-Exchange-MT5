@@ -142,6 +142,28 @@ class ConfirmationTests(unittest.TestCase):
         self.assertEqual(len(self.b.submitted),1)
         self.assertEqual(self.store.events(1)[0]['kind'],'order_reconcile_exhausted')
 
+    def test_only_successful_empty_lookups_count_toward_manual_fallback(self):
+        self.b.query=Mock(return_value=dict(status='unknown',qty=0,price=0,error_code='ORDER_LOOKUP_EMPTY'))
+        for count in range(1,4):
+            self.e.resolve(self.g,force=True)
+            self.assertEqual(self.o['reconcile']['empty_lookups'],count)
+            if count<3:self.clock.advance(10)
+        rec=self.o['reconcile']
+        self.assertEqual(rec['last_empty_ms']-rec['first_empty_ms'],20000)
+        exported=build_report(self.e.state,self.store.events())['orders'][0]['reconcile']
+        self.assertEqual(exported['empty_lookups'],3)
+        for code in ('LIGHTER_RATE_LIMIT','NETWORK','INVALID_RESPONSE'):
+            self.b.query.return_value=dict(status='unknown',qty=0,price=0,error_code=code)
+            self.e.resolve(self.g,force=True)
+            self.assertNotIn('empty_lookups',rec);self.assertNotIn('first_empty_ms',rec)
+            self.b.query.return_value=dict(status='unknown',qty=0,price=0,error_code='ORDER_LOOKUP_EMPTY')
+            self.e.resolve(self.g,force=True)
+            self.assertEqual(rec['empty_lookups'],1)
+        self.b.query.return_value=dict(status='done',qty=0,price=0)
+        self.e.resolve(self.g,force=True)
+        self.assertEqual(self.o['result']['status'],'done');self.assertNotIn('empty_lookups',rec)
+        self.assertEqual(len(self.b.submitted),1)
+
     def test_partial_fill_changes_are_durable_without_waiting_for_heartbeat(self):
         self.b.query=Mock(side_effect=[dict(status='pending',qty=.5,price=4306),
                                       dict(status='pending',qty=.6,price=4306)])
@@ -151,6 +173,86 @@ class ConfirmationTests(unittest.TestCase):
             saved=self.store.load()['orders'][0]
             self.assertEqual(saved['result']['qty'],qty)
         self.assertEqual(len(self.b.submitted),1)
+
+    def test_old_unknown_backs_off_and_force_only_checks_original_order_once(self):
+        self.b.unknown=True
+        original=self.b.query;queries=[]
+        def query(o):
+            queries.append(copy.deepcopy(o));return original(o)
+        self.b.query=query
+        for advance,delay in ((61,10000),(240,30000),(1500,60000)):
+            self.clock.advance(advance);self.o['reconcile']['next_ms']=0
+            self.assertFalse(self.e.resolve(self.g))
+            self.assertTrue(queries[-1]['reconcile_background'])
+            self.assertEqual(self.o['reconcile']['next_ms']-self.clock.wall(),delay)
+            count=len(queries)
+            self.assertFalse(self.e.resolve(self.g));self.assertEqual(len(queries),count)
+        self.assertFalse(self.e.resolve(self.g,force=True))
+        self.assertFalse(queries[-1]['reconcile_background'])
+        self.assertEqual(len(queries),4)
+        self.assertEqual(self.o['reconcile']['next_ms']-self.clock.wall(),60000)
+        self.assertEqual(self.o['result']['status'],'unknown')
+        self.assertFalse(self.e.state['enabled']);self.assertEqual(len(self.b.submitted),1)
+        rec=build_report(self.e.state,[])['orders'][0]['reconcile']
+        self.assertTrue(rec['background']);self.assertEqual(rec['interval_ms'],60000)
+
+    def test_restart_keeps_old_order_unknown_and_does_not_restart_fast_polling(self):
+        self.b.unknown=True;self.clock.advance(3*86400)
+        self.o['reconcile']['next_ms']=0;self.e.save('test_checkpoint')
+        restarted=Engine(self.store,self.b);g=restarted.active()[0]
+        self.assertFalse(restarted.resolve(g))
+        rec=restarted.state['orders'][0]['reconcile']
+        self.assertEqual(rec['next_ms']-self.clock.wall(),60000)
+        self.assertTrue(restarted.uncertain(g));self.assertFalse(restarted.state['enabled'])
+        self.assertEqual(len(self.b.submitted),1)
+
+    def test_known_partial_fill_keeps_prompt_recovery_even_when_old(self):
+        self.b.unknown=True;self.clock.advance(3600)
+        self.o['result'].update(qty=.5,price=4306);self.o['reconcile'].update(next_ms=0,attempts=4)
+        self.assertFalse(self.e.resolve(self.g))
+        self.assertFalse(self.o['reconcile']['background'])
+        self.assertEqual(self.o['reconcile']['next_ms']-self.clock.wall(),2000)
+        self.assertEqual(self.o['result']['qty'],.5)
+
+    def test_newly_known_opposite_leg_exposure_wakes_an_old_lookup_immediately(self):
+        self.b.unknown=True;self.clock.advance(3600)
+        self.o['reconcile'].update(next_ms=self.clock.wall()+60000,background=True,attempts=4)
+        other=copy.deepcopy(self.o)
+        other.update(id='known-opposite',leg='mt5',result=dict(status='done',qty=2,price=4306))
+        self.e.state['orders'].append(other)
+        self.assertFalse(self.e.resolve(self.g))
+        self.assertEqual(len(self.b.budgets),1)
+        self.assertFalse(self.o['reconcile']['background'])
+        self.assertEqual(self.o['reconcile']['next_ms']-self.clock.wall(),2000)
+
+    def test_rate_limit_retry_time_is_honored_without_ending_unknown_order(self):
+        self.clock.advance(61);self.o['reconcile']['next_ms']=0
+        self.b.query=Mock(return_value=dict(status='unknown',qty=0,price=0,
+            error_code='LIGHTER_RATE_LIMIT',retry_after_ms=55000))
+        self.assertFalse(self.e.resolve(self.g))
+        self.assertEqual(self.o['reconcile']['next_ms']-self.clock.wall(),55100)
+        self.assertEqual(self.o['result']['status'],'unknown')
+        report=build_report(self.e.state,[])
+        self.assertEqual(report['orders'][0]['reconcile']['last_query']['retry_after_ms'],55000)
+
+    def test_recent_rate_limit_does_not_delay_private_confirmation_checks(self):
+        self.b.query=Mock(return_value=dict(status='unknown',qty=0,price=0,
+            error_code='LIGHTER_RATE_LIMIT',retry_after_ms=55000))
+        for _ in range(4):
+            self.o['reconcile']['next_ms']=0;self.e.resolve(self.g)
+        self.assertEqual(self.o['reconcile']['next_ms']-self.clock.wall(),500)
+        self.assertFalse(self.o['reconcile']['background'])
+
+    def test_varying_query_timing_does_not_write_identical_recovery_event_each_time(self):
+        def query(o):
+            return dict(status='unknown',qty=0,price=0,error_code='ORDER_LOOKUP_EMPTY',
+                timings={'lighter_confirmation_wait_ms':self.clock.now})
+        self.b.query=query
+        for _ in range(20):
+            self.o['reconcile']['next_ms']=0;self.e.resolve(self.g);self.clock.advance(1)
+        events=[x for x in self.store.events(100) if x['kind'].startswith('order_reconcile_')]
+        self.assertEqual(len(events),2)
+        self.assertEqual(self.o['reconcile']['attempts'],20)
 
 
 class FilledPriceConfirmationTests(unittest.TestCase):

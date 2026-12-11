@@ -6,8 +6,8 @@ const vm=require('node:vm');
 const root=path.join(__dirname,'..');
 const settle=()=>new Promise(resolve=>setImmediate(resolve));
 
-async function fixture(handlers={}) {
-  const elements=new Map(),calls=[],storage=new Map(),events={};
+async function fixture(handlers={},options={}) {
+  const elements=new Map(),calls=[],storage=new Map(),events={},documentEvents={};
   const html=fs.readFileSync(path.join(root,'index.html'),'utf8');
   for(const match of html.matchAll(/<(\w+)\b([^>]*\bid="([^"]+)"[^>]*)>/g)) {
     const attrs=Object.fromEntries([...match[2].matchAll(/([\w-]+)="([^"]*)"/g)].map(x=>[x[1],x[2]]));
@@ -24,7 +24,8 @@ async function fixture(handlers={}) {
     Object.defineProperty(element,'value',{get:()=>rawValue,set:v=>{rawValue=String(v);}});
   }
   const el=id=>{assert.ok(elements.has(id),'Unknown element '+id);return elements.get(id);};
-  const document={hidden:false,getElementById:el,createElement:()=>({}),addEventListener(){},
+  const document={hidden:false,readyState:options.readyState||'complete',getElementById:el,createElement:()=>({}),
+    addEventListener(k,fn){(documentEvents[k]??=[]).push(fn);},
     querySelectorAll(selector){
       if(selector==='[data-toggle-secret]')return [];
       if(selector==='[data-view]')return [...elements.values()].filter(e=>e.dataset.view);
@@ -48,9 +49,50 @@ async function fixture(handlers={}) {
   await settle();
   function edit(id,value){el(id).value=value;for(const fn of el(id).listeners.input||[])fn();}
   return {el,edit,context,calls,storage,config,
+    async domReady(){document.readyState='interactive';for(const fn of documentEvents.DOMContentLoaded||[])fn();await settle();},
+    loadPairUI(){
+      for(const e of elements.values()) {
+        const label={childNodes:[{nodeType:3,textContent:'label'}],hidden:false,classList:e.classList};
+        e.closest=()=>label;e.options=[{value:'forward'},{value:'reverse'},{value:'auto'}];
+        e.querySelector=()=>({textContent:''});
+        e.querySelectorAll=()=>[{textContent:''},{textContent:''}];
+      }
+      const select=document.querySelectorAll.bind(document);
+      document.querySelectorAll=s=>s==='label'?[]:select(s);
+      context.Option=class{constructor(text,value){this.textContent=text;this.value=value;}};
+      for(const script of ['exchange-ui.js','pair-app.js'])vm.runInContext(fs.readFileSync(path.join(root,script),'utf8'),context);
+    },
     run:code=>vm.runInContext(code,context),
     loadTrading(){vm.runInContext(fs.readFileSync(path.join(root,'trading-app.js'),'utf8'),context);}};
 }
+
+test('fast local config waits for delayed pair modules and displays the actual Lighter form',async()=>{
+ const f=await fixture({}, {readyState:'loading'});
+ f.config.pair={id:'light',name:'Lighter PAXG',type:'exchange_mt5',exchange:'lighter'};
+ f.config.symbol='PAXG';f.config.execution.mode='live';
+ assert.equal(f.calls.length,0);assert.equal(f.run('loaded'),false);
+ f.loadPairUI();await f.domReady();
+ assert.equal(f.run('loaded'),true,f.el('config-status').textContent);
+ assert.equal(f.el('exchange-heading').textContent,'Lighter连接配置');
+ assert.equal(f.el('check-binance').textContent,'检查Lighter连接');
+ assert.equal(f.el('lighter-keys-section').hidden,false);
+ assert.equal(f.el('api-keys-section').style.display,'none');
+ assert.match(f.el('mode-compatibility').textContent,/Lighter 官方签名 API/);
+ assert.equal(f.el('symbol').value,'PAXG');
+ assert.equal(f.calls.filter(c=>c.url==='/api/config').length,1);
+});
+
+test('switching pair or venue clears old connection errors without clearing current results on same context',async()=>{
+ const f=await fixture();
+ f.run("message('binance-result','old Lighter failure',true)");
+ f.run('populate({...formConfig(),pair:{id:"binance-new",type:"exchange_mt5",exchange:"binance"}})');
+ assert.doesNotMatch(f.el('binance-result').textContent,/old Lighter/);
+ f.run("message('binance-result','current check passed')");
+ f.run('populate({...formConfig(),pair:{id:"binance-new",type:"exchange_mt5",exchange:"binance"}})');
+ assert.equal(f.el('binance-result').textContent,'current check passed');
+ f.run('populate({...formConfig(),pair:{id:"binance-new",type:"exchange_mt5",exchange:"lighter"}})');
+ assert.doesNotMatch(f.el('binance-result').textContent,/current check/);
+});
 
 test('chart mode and close selectors do not enter config autosave or reset their values',async()=>{
  const f=await fixture();f.run('dirtyFields.clear()');const before=f.calls.length;

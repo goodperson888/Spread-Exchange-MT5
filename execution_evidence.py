@@ -87,7 +87,7 @@ PLATFORM_STATUSES = {'NEW','PARTIALLY_FILLED','FILLED','CANCELED','PENDING_CANCE
                      'REJECTED','EXPIRED','EXPIRED_IN_MATCH'}
 ERROR_CODES = {'NETWORK','TIMEOUT','INVALID_RESPONSE','DEPTH_INSUFFICIENT','DEPTH_CHECK_FAILED',
                'DISPATCH_NOT_STARTED','STALE_EXECUTION_QUOTE','MT5_SLIPPAGE_PRECHECK','MT5_ORDER_PRECHECK','UNCONFIRMED',
-               'ENTRY_COMPLETION_EXPIRED'}
+               'ENTRY_COMPLETION_EXPIRED','ORDER_LOOKUP_EMPTY','LIGHTER_RATE_LIMIT'}
 ERROR_KINDS = {'timeout','network','exchange','invalid_response','local_validation','unknown'}
 MT5_STAGES = {'positions_unavailable','identity_unresolved','deals_missing','pending_unavailable',
               'order_pending','order_history_missing','order_identity_mismatch','order_not_terminal',
@@ -264,7 +264,7 @@ def result_evidence(result):
     for key in ('ticket','deal','position','position_identifier'):
         if key in result: data['has_'+key]=result[key] not in (None,'',0,'0')
         elif type(result.get('has_'+key)) is bool: data['has_'+key]=result['has_'+key]
-    for key in ('qty','price','request_ms','response_received_ms','ack_received_ms','retcode','ack_volume','ack_price','http_status','native_error_code'):
+    for key in ('qty','price','request_ms','response_received_ms','ack_received_ms','retcode','ack_volume','ack_price','http_status','native_error_code','retry_after_ms'):
         value=result.get(key)
         if isinstance(value,(int,float)) and not isinstance(value,bool) and math.isfinite(value): data[key]=value
     timings=result.get('timings')
