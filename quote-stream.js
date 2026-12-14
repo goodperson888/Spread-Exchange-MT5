@@ -207,6 +207,64 @@
     }
     return lines;
   }
+  // Prices on the chart always use A minus B. The engine stores reverse
+  // entries with the opposite sign, including when both prices are negative.
+  function positionTarget(group,open){
+    const reverse=group.direction==='reverse',sign=reverse?-1:1;
+    const basket=g=>!g.imported&&g.parameters?.exit_mode==='basket';
+    const members=basket(group)?open.filter(g=>g.key===group.key&&basket(g)&&(g.direction==='reverse')===reverse):[group];
+    const entry=members.length===1?group.entry:
+      members.reduce((v,g)=>v+g.entry*g.qty,0)/members.reduce((v,g)=>v+g.qty,0);
+    const limits=members.map(g=>g.parameters?.target_mode==='absolute'?sign*g.parameters.exit_spread_usd:
+      entry-g.parameters?.take_contraction_usd);
+    return sign*Math.min(...limits);
+  }
+  function positionSummary(groups,open,q){
+    const total=groups.every(g=>Number.isFinite(g.valuation?.net))?groups.reduce((v,g)=>v+g.valuation.net,0):null;
+    const reverse=groups[0].direction==='reverse',sign=reverse?-1:1;
+    if(groups.some(g=>(g.direction==='reverse')!==reverse))return {total};
+    const field=reverse?'entry':'exit',price=q[field];
+    const targets=groups.map(g=>positionTarget(g,open));
+    const target=targets.every(v=>Number.isFinite(v)&&v===targets[0])?targets[0]:null;
+    const distance=target===null?null:Math.max(0,sign*(price-target));
+    const summary={total,field,price,target,distance};
+    if(groups.length===1&&Number.isFinite(groups[0].entry))summary.entry=sign*groups[0].entry;
+    // At today's FX and costs, one unit of spread is worth the matched
+    // exposure. Unequal contract multipliers have no unique break-even spread.
+    let units=0,weighted=0;
+    for(const g of groups){
+      const lots=g.pair?.type==='mt5_mt5',remaining=g.valuation?.remaining;
+      const a=remaining?.binance*(lots?g.leg_contracts?.binance:1);
+      const b=remaining?.mt5*(lots?g.leg_contracts?.mt5:1);
+      if(!Number.isFinite(a)||a<=0||!Number.isFinite(b)||Math.abs(a-b)>1e-8)return summary;
+      units+=a;weighted+=a*g.entry;
+    }
+    if(total!==null)summary.even=price+sign*total/units;
+    if(Number.isFinite(weighted))summary.entry=sign*weighted/units;
+    return summary;
+  }
+  // One sample per second per open group plus the current basket. Do not
+  // back-calculate historical fees, carry, or rebates from today's values.
+  class PositionHistory {
+    constructor(){this.series=new Map();}
+    update(groups,selected,now){
+      const key=rows=>JSON.stringify(rows.map(g=>[g.key,g.id]));
+      const previous=this.series;this.series=new Map();
+      const record=rows=>{
+        const id=key(rows),points=previous.get(id)||[];
+        const net=rows.every(g=>Number.isFinite(g.net))?rows.reduce((v,g)=>v+g.net,0):null;
+        const last=points.at(-1);
+        if(last&&now-last[0]>5000&&last[1]!==null)points.push([last[0]+1000,null]);
+        if(last&&Math.floor(last[0]/1000)===Math.floor(now/1000)&&last[1]!==null&&net!==null)points.pop();
+        if(!last||last[1]!==null||net!==null)points.push([now,net]);
+        while(points.length&&(points[0][0]<now-1800000||points.length>3602))points.shift();
+        this.series.set(id,points);
+      };
+      for(const row of groups)record([row]);
+      if(groups.length>1)record(groups);
+      return this.series.get(key(selected))||[];
+    }
+  }
   // Display-only bounds for the visible time slice. Interpolate only the two
   // viewport edges of an existing line segment; nulls still break real gaps.
   function chartAxisScale(series,view,selected={}) {
@@ -287,7 +345,7 @@
     }
     return {count:groups.length,values,partial,terminal,oneSided,settled,adverse:adverse.length?mean(adverse):null};
   }
-  const api={QuoteBuffer,ChartBuffer,renderPoints,chartSeries,referenceSeries,sameChartMarket,markGroups,chartAxisScale,executionStats};
+  const api={QuoteBuffer,ChartBuffer,renderPoints,chartSeries,referenceSeries,sameChartMarket,markGroups,chartAxisScale,executionStats,positionSummary,positionTarget,PositionHistory};
   if(typeof module!=='undefined')module.exports=api;
   else root.GoldPairQuotes=api;
 })(typeof window!=='undefined'?window:globalThis);

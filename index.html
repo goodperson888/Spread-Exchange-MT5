@@ -39,10 +39,23 @@
 <div class="chart-trading-layout">
 <div class="chart-trading-column">
 <div class="chart-wrap"><div id="spread-chart" class="chart" role="img" aria-label="入场与退出可成交价差历史折线图"></div><p id="chart-empty" class="chart-empty">连接后开始积累可成交价差历史。</p></div>
+<details id="position-trend" open hidden>
+<summary>持仓净盈亏 <span id="position-trend-scope"></span></summary>
+<div id="position-trend-chart" role="img" aria-label="所选持仓的预计净盈亏曲线，零线表示保本"></div>
+<div class="note">本页近 30 分钟的估值采样，单位 USD。零线为保本，缺少有效报价时留空。刷新页面后重新记录。</div>
+</details>
 <div id="manual-entry-preview" class="manual-entry-preview" aria-live="off"></div>
 </div>
 <aside class="chart-trade-panel" aria-labelledby="chart-trade-heading">
 <h3 id="chart-trade-heading">交易控制 <span id="dispatch-label"></span></h3>
+<section id="position-card" hidden aria-label="持仓盈亏" aria-live="off">
+<div id="position-scope"></div>
+<strong id="position-net"></strong>
+<div id="position-side"></div>
+<div id="position-levels"></div>
+<div id="position-note"></div>
+<label><input id="chart-position-levels" type="checkbox" checked> 显示持仓参考线</label>
+</section>
 <div id="execution-progress" role="status" hidden></div>
 <input id="control-mode" type="hidden" value="auto">
 <label for="trade-control-mode">开平仓模式</label>

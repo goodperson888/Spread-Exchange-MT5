@@ -329,3 +329,42 @@ test('speed windows isolate pair, mode and dispatch, count spread drift once and
  assert.equal(executionStats({groups:[{...g,status:'opening'}],orders:[order]},'pair','live').settled,0);
  assert.equal(executionStats({groups,orders},'pair','live',10,'parallel').oneSided,1);
 });
+
+test('price break-even uses current FX-adjusted net, matched exposure and the executable close quote',()=>{
+ const {positionSummary}=require('../quote-stream.js');
+ const group={key:'p',entry:-22.032,qty:1,parameters:{target_mode:'contraction',take_contraction_usd:1},
+   valuation:{net:-.99,remaining:{binance:1,mt5:1}}};
+ const q={entry:-23.05,exit:-21.1};
+ const f=positionSummary([group],[group],q);
+ assert.equal(f.price,-21.1);assert.equal(f.target,-23.032);assert.ok(Math.abs(f.even+22.09)<1e-8);
+ assert.ok(Math.abs(f.distance-1.932)<1e-8);
+ const rev={...group,direction:'reverse',entry:22.032,pair:{type:'mt5_mt5'},leg_contracts:{binance:100,mt5:100},
+   valuation:{net:-.5,remaining:{binance:.02,mt5:.02}}};
+ const r=positionSummary([rev],[rev],q);
+ assert.equal(r.field,'entry');assert.equal(r.target,-21.032);assert.equal(r.even,-22.8);
+ rev.leg_contracts.mt5=10;assert.equal(positionSummary([rev],[rev],q).even,undefined);
+});
+
+test('a basket target is based on all open members even when only one group is selected',()=>{
+ const {positionSummary}=require('../quote-stream.js');
+ const first={key:'p',entry:4,qty:1,parameters:{exit_mode:'basket',target_mode:'contraction',take_contraction_usd:1},
+   valuation:{net:1,remaining:{binance:1,mt5:1}}};
+ const second={...first,entry:8,qty:3,valuation:{net:2,remaining:{binance:3,mt5:3}}};
+ const all=[first,second],q={entry:6,exit:7};
+ assert.equal(positionSummary([first],all,q).target,6);
+ const result=positionSummary(all,all,q);
+ assert.equal(result.entry,7);assert.equal(result.even,7.75);assert.equal(result.total,3);
+});
+
+test('position history leaves gaps and never joins totals after group membership changes',()=>{
+ const {PositionHistory}=require('../quote-stream.js'),history=new PositionHistory();
+ const a={key:'pair',id:'a',net:-1},b={key:'pair',id:'b',net:3};
+ const record=(rows,at,selected=rows)=>history.update(rows,selected,at).map(p=>p[1]);
+ assert.deepEqual(record([a,b],1000),[2]);
+ assert.deepEqual(record([a,b],2000,[a]),[-1,-1]);
+ assert.deepEqual(record([a,{...b,net:null}],3000),[2,2,null]);
+ assert.deepEqual(record([a,b],4000),[2,2,null,2]);
+ assert.deepEqual(record([a,b],14000),[2,2,null,2,null,2]);
+ assert.deepEqual(record([a,{...b,id:'c'}],15000),[2]);
+ assert.deepEqual(record([{...a,key:'new'}],16000),[-1]);
+});

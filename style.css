@@ -145,3 +145,18 @@ label.entry-completion-toggle{grid-column:1/-1;padding-top:0}
 .speed-table{width:100%;min-width:450px}.speed-table :is(td,th):not(:first-child){text-align:right}
 #execution-progress,#manual-close-preview{grid-column:1/-1;background:white;border:1px solid #cddfea;border-radius:8px;padding:9px;color:#234965;font-size:12px;line-height:1.65;overflow-wrap:anywhere;white-space:pre-line;font-variant-numeric:tabular-nums}
 #execution-progress[hidden],#manual-close-preview[hidden]{display:none}
+#position-card,#position-trend{grid-column:1/-1;border:1px solid #d5e0e9;background:#fff;border-radius:10px;padding:12px;min-width:0;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+#position-card{display:grid;gap:5px;font-size:12px;color:#425c72;line-height:1.55}
+#position-net{font-size:24px;line-height:1.25;color:#253f53;letter-spacing:-.02em}
+#position-card[data-sign=gain] #position-net{color:#087352}
+#position-card[data-sign=loss] #position-net{color:#ac392d}
+#position-side{font-weight:650;color:#253f53}
+#position-levels{white-space:pre-line;font-size:13px;border-top:1px solid #e4ecf1;padding-top:5px}
+#position-levels:empty,#position-note:empty{display:none}
+#position-card label{display:flex;flex-direction:row;align-items:center;gap:6px;cursor:pointer;font-size:12px}
+#chart-position-levels{margin:0;width:15px;height:15px;min-height:0;accent-color:#216d87}
+#position-trend{padding:10px 12px;align-self:start}
+#position-trend summary{font-weight:650;font-size:14px;color:#244961;cursor:pointer}
+#position-trend-scope{font-weight:400;color:#506981;font-size:12px;margin-left:6px}
+#position-trend-chart{height:155px;width:100%}
+#position-trend .note{font-size:12px;margin:4px 0 0}

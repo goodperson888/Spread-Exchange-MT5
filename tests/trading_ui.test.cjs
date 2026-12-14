@@ -537,7 +537,7 @@ test('adoption buttons send explicit POST, confirmation stays paused, management
   await new Promise(setImmediate);
   assert.doesNotMatch(el('trading-result').textContent,/本次操作未完成/);
   assert.equal(charts.at(-1).series.find(s=>s.id==='open').data.length,0);
-  assert.ok(charts.at(-1).series[0].markLine.data.some(x=>x.name.includes('旧仓')&&x.name.includes('暂停')));
+  assert.ok(charts.at(-1).series.find(s=>s.id==='exit').markLine.data.some(x=>x.name.includes('旧仓')&&x.name.includes('暂停')));
 });
 
 
@@ -941,7 +941,7 @@ test('group rules stay visible when pending main parameters change and abnormal 
  await f.el('trading-reconcile').onclick();
  assert.match(f.el('parameter-scope').textContent,/尚未全部生效.*现有组保留原规则/);
  assert.match(f.el('groups').innerHTML,/本组已锁定规则.*收窄 ≥ 2.3/);
- const marks=f.charts.at(-1).series[0].markLine.data;
+ const marks=f.charts.at(-1).series.find(s=>s.id==='exit').markLine.data;
  assert.ok(marks.some(x=>x.name.includes('#g0 已锁定止盈')));
  assert.ok(!marks.some(x=>/#g1|#g2/.test(x.name)));
 });
@@ -2009,4 +2009,38 @@ test('stream distinguishes platform acceptance, partial fill, and other pairs wi
  send({stage:'filled',key:'other'});assert.doesNotMatch(box.textContent,/已成交/);
  send({stage:'partial',qty:0.2,requested:1});assert.match(box.textContent,/部分成交 0.2\/1/);
  assert.ok(f.calls.every(c=>c.method!=='POST'));
+});
+
+test('manual PAXG shows signed net and follows the close quote, hides estimates on stale quotes',async()=>{
+ const s=manualSnapshot(),q=s.quote;
+ s.strategy_runtime.direction_mode='forward';q.entry=-23.05;q.exit=-21.1;
+ s.state.groups=[{id:'paxg',key:q.key,pair:q.pair,status:'open',entry_source:'manual',entry:-22.032,
+   qty:1,contract:100,lots:.01,costs:{},parameters:{target_mode:'contraction',take_contraction_usd:1},
+   valuation:{net:-.99,remaining:{binance:1,mt5:1}}}];
+ const f=pageFixture(false,{'/api/trading/status':()=>s,'/api/trading/chart?minutes=60':()=>({samples:[q]})});
+ f.el('chart-window').value='60';await f.refresh();
+ assert.equal(f.el('position-net').textContent,'-0.99 USD');assert.match(f.el('position-side').textContent,/上沿.*买 Lighter.*卖 MT5/);
+ assert.match(f.el('position-levels').textContent,/保本约 -22.09 · 再降 0.99/);
+ assert.match(f.el('position-levels').textContent,/止盈价差 ≤ -23.032 · 再降 1.932/);
+ const line=id=>f.charts.at(-1).series.find(x=>x.id===id);
+ assert.ok(line('exit').lineStyle.width>line('entry').lineStyle.width);
+ assert.deepEqual(Array.from(line('exit').markLine.data,m=>m.name),['实际开仓','动态保本','#paxg 已锁定止盈']);
+ f.el('chart-position-levels').checked=false;f.el('chart-position-levels').onchange();
+ assert.equal(line('exit').markLine.data.length,0);assert.equal(line('entry').markLine.data.length,1);
+ f.ageRisk(4000);assert.equal(f.el('position-net').textContent,'—');assert.equal(f.el('position-levels').textContent,'');
+ assert.ok(f.calls.every(c=>c.method!=='POST'));
+});
+
+test('manual PnL scopes follow group selection and never include another combination or pending fills',async()=>{
+ const snapshot=manualSnapshot('manual'),q=snapshot.quote;
+ const g={id:'a',key:q.key,pair:q.pair,mode:'paper',status:'open',entry:-9.8,qty:1,contract:100,lots:.01,
+   costs:{},parameters:{target_mode:'absolute',exit_spread_usd:-10},valuation:{net:1,remaining:{binance:1,mt5:1}}};
+ snapshot.state.groups=[g,{...g,id:'b'},{...g,id:'c',key:'other'}];
+ const f=pageFixture(false,{'/api/trading/status':()=>snapshot});await f.refresh();
+ assert.equal(f.el('position-net').textContent,'+2.00 USD');assert.match(f.el('position-note').textContent,/自动止盈未启用/);
+ f.el('manual-close-group').value='b';f.el('manual-close-group').onchange();
+ assert.equal(f.el('position-net').textContent,'+1.00 USD');assert.match(f.el('position-scope').textContent,/#b/);
+ snapshot.state.groups[1].status='opening';await f.refresh();
+ assert.equal(f.el('position-net').textContent,'—');assert.match(f.el('position-side').textContent,/待确认/);
+ snapshot.state.groups=[];await f.refresh();assert.ok(f.el('position-card').hidden&&f.el('position-trend').hidden);
 });
