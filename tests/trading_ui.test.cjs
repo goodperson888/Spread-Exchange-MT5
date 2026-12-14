@@ -2044,3 +2044,22 @@ test('manual PnL scopes follow group selection and never include another combina
  assert.equal(f.el('position-net').textContent,'—');assert.match(f.el('position-side').textContent,/待确认/);
  snapshot.state.groups=[];await f.refresh();assert.ok(f.el('position-card').hidden&&f.el('position-trend').hidden);
 });
+
+test('closed Lighter group retains the deferred exit and separates pending commission from verified funding',async()=>{
+ const now=Date.now(),snapshot=monitoredSnapshot(now);
+ const marker={time_ms:now-500,signal_spread:-23.083617,target_spread:-23.03166,recheck_spread:-22.02644,
+   signal_net:1.144,recheck_net:.08684,buffered_net:-.01316,recheck_ms:68,code:'RECHECK_TARGET'};
+ snapshot.state.groups=[{id:'g',key:'a',mode:'live',status:'closed',opened_ms:now-1000,closed_ms:now-100,entry:-22.03166,
+   qty:1,lots:.01,contract:100,pair:{exchange:'lighter'},parameters:{},costs:{},deferred_exits:[marker],
+   cost_checks:{binance_fees:'FEE_FIELDS_MISSING',mt5_fees:'verified',binance_funding:'verified',verified_orders:1,total_orders:2},
+   valuation:{net:.47838,binance_funding:.17635,remaining:{binance:0,mt5:0}}}];
+ const f=pageFixture(false,{'/api/trading/status':()=>snapshot,
+   '/api/trading/chart?minutes=60':()=>({samples:[{...snapshot.quote,time_ms:now-2000},snapshot.quote]})});
+ f.el('chart-window').value='60';await f.refresh();
+ const series=f.charts.at(-1).series.find(s=>s.id==='exit-deferred');
+ assert.equal(series.data.length,1);
+ const hint=series.tooltip.formatter({value:series.data[0].value,data:series.data[0]});
+ assert.match(hint,/价差已不达标.*-23.0836.*-22.0264.*-0.0132.*68/);
+ assert.match(f.el('groups').innerHTML,/Lighter 成交手续费 1\/2.*缺少手续费字段.*资金费 · 已核验/);
+ assert.doesNotMatch(f.el('groups').innerHTML,/资金费待核对|整组费用已核验/);
+});

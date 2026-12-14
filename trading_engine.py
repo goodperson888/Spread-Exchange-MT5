@@ -863,8 +863,9 @@ class Engine:
         days=max(0,(g.get('closed_ms',stamp())-g['opened_ms'])/86400000)
         if g['mode']!='paper':
             verified=g.get('costs_verified',False)
-            mt5_swap=g.get('mt5_swap_usd',0) if verified else g.get('live_mt5_swap_usd',0)
-            funding=g.get('binance_funding_usd',0) if verified else g.get('live_binance_funding_usd',0)
+            checks=g.get('cost_checks',{})
+            mt5_swap=g.get('mt5_swap_usd',0) if verified or checks.get('mt5_fees')=='verified' else g.get('live_mt5_swap_usd',0)
+            funding=g.get('binance_funding_usd',0) if verified or checks.get('binance_funding')=='verified' else g.get('live_binance_funding_usd',0)
         else:
             verified=False
             mt5_swap=-g['lots']*c['mt5_swap_per_lot_day']*days
@@ -1068,7 +1069,7 @@ class Engine:
         wires=copy.deepcopy(orders)
         if g.get('pair',{}).get('exchange')=='lighter':
             for wire in wires:wire['_submit_deadline_monotonic']=self._entry_deadlines[g['id']]
-        for index,receipt in dispatch_pair(self.broker,wires,ready,
+        for index,receipt in dispatch_pair(self.broker,wires,ready,executor=getattr(self,'dispatch_pool',None),
                 clock_ms=stamp,can_start=can_start,action='open',on_dispatch=lambda o:self._progress('dispatch',g,o,journal_ms=o['intent_journal_ms'])):
             self._accept_order_result(g,orders[index],receipt)
         local={o['result'].get('error_code') for o in orders}
@@ -1203,7 +1204,12 @@ class Engine:
                 if g['status']!='unwinding': g.update(status='closing',reason=reason)
                 found=True
         if group_id and not found: raise ValueError('未找到活动交易组')
+        started=time.monotonic()
         self.save('close_requested',{'group':group_id,'reason':reason})
+        elapsed=round((time.monotonic()-started)*1000,3)
+        for g in self.active():
+            if group_id is None or g['id']==group_id:
+                g['execution_close']['request_journal_ms']=elapsed
 
     def finalize_flat(self, g, q):
         """Record a completed close once both broker legs report zero exposure."""
@@ -1261,12 +1267,14 @@ class Engine:
                 self._halt_close(g,leg);return
         return counts
 
-    def _parallel_close(self, g, qty, q):
+    def _parallel_close(self, g, qty, q, signal=None):
         # Only a matched, confirmed, program-owned pair reaches this path.
         # Complete both durable intents before either worker may call a broker.
         counts=self._close_budget(g,('mt5','binance'))
         if counts is None: return
+        prepare_started=time.monotonic()
         orders=[self._prepare_order(g,leg,'close',qty,q) for leg in ('mt5','binance')]
+        g['execution_close']['close_prepare_ms']=round((time.monotonic()-prepare_started)*1000,3)
         previous=counts.copy();previous_attempts=g['attempts']
         batch=g['execution_close'].get('parallel_batches',0)+1
         g['execution_close']['parallel_batches']=batch
@@ -1277,7 +1285,9 @@ class Engine:
         journal_started=time.monotonic()
         self.state['orders'].extend(orders)
         try:
-            self.store.commit_many(self.state,[('order_intent',self._intent_data(o)) for o in orders])
+            batch_events=[('order_intent',self._intent_data(o)) for o in orders]
+            if signal: batch_events.insert(0,('exit_signal',signal))
+            self.store.commit_many(self.state,batch_events)
         except Exception:
             # No dispatch exists yet and the transaction rolled back. Do not
             # let the runtime persist imaginary unknown orders while pausing.
@@ -1299,7 +1309,7 @@ class Engine:
             return
         dispatched=[];startup_failed=False;quote_expired=False
         for index,receipt in dispatch_pair(self.broker,[copy.deepcopy(o) for o in orders],ready,clock_ms=stamp,
-                can_start=lambda:valid_group_quote(q,g['key'],g['parameters']),
+                executor=getattr(self,'dispatch_pool',None),can_start=lambda:valid_group_quote(q,g['key'],g['parameters']),
                 on_dispatch=lambda o:self._progress('dispatch',g,o,journal_ms=o['intent_journal_ms'])):
             if 'dispatch_monotonic' in receipt:
                 dispatched.append(receipt['dispatch_monotonic'])
@@ -1339,7 +1349,32 @@ class Engine:
                             remaining_mt5=remaining['mt5'],remaining_binance=remaining['binance'])
         self.pause('减仓重试达到上限，仍有敞口；请检查账户后使用“重试平仓”')
 
-    def close_group(self, g, q):
+    def _defer_profit(self,g,code,q,v,depth=None):
+        decision=g.get('exit_decision',{})
+        clock=self._execution_timers.get((g['id'],'close'))
+        marker=dict(time_ms=g['execution_close']['started_ms'],code=code,
+                    signal_spread=decision.get('signal_spread'),signal_net=decision.get('estimated_net'),
+                    checked_ms=stamp(),min_net_profit=decision.get('min_net_profit'))
+        if clock is not None: marker['recheck_ms']=round((time.monotonic()-clock)*1000,3)
+        if g.get('reason')!='整篮子止盈':
+            rules=g['parameters']
+            marker['target_spread']=(g['entry']-rules['take_contraction_usd'] if rules['target_mode']=='contraction'
+                                     else (-1 if reverse_pair(g) else 1)*rules['exit_spread_usd'])
+        if not depth or depth.get('ready'):
+            marker.update(recheck_spread=q['exit'],recheck_net=v['net'])
+            if depth and g.get('reason')!='整篮子止盈':marker['buffered_net']=depth['estimated_net_after_depth']
+        g['deferred_exits']=(g.get('deferred_exits',[])+[marker])[-32:]
+        self._observe_exit(g,q,code,valuation=v,liquidity=depth)
+        reason='止盈盘口或成本缓冲复查未通过，继续等待' if depth else '止盈报价已变化，继续持仓等待条件'
+        g.update(status='open',reason=reason)
+        self.exit_confirmations.reset(g['id'])
+        for field in ('exit_signal','exit_decision','execution_close'):g.pop(field,None)
+        self._execution_timers.pop((g['id'],'close'),None)
+        self.save('exit_deferred',dict(group=g['id'],reason=reason,marker=marker,
+                  signal_spread=q['exit'],estimated_net=v['net'],min_net_profit=g['parameters']['min_net_profit_usd'],
+                  liquidity=liquidity_evidence(depth) if depth else {}))
+
+    def close_group(self, g, q, signal=None):
         q=direction_quote(q,g)
         self._begin_execution(g,'close',q)
         if q and 'exit_signal' not in g: g['exit_signal']=q.get('exit')
@@ -1354,6 +1389,7 @@ class Engine:
         self._pause_parallel_residual(g)
         q=direction_quote(self._close_quote(q),g)
         if not valid_group_quote(q,g['key'],g['parameters']):
+            if signal: self.save('exit_signal',signal)
             self.state['alarm']='平仓等待有效新报价；成交查询继续，当前尚未双平'
             self._observe_exit(g,q,'CLOSE_QUOTE_UNAVAILABLE')
             return
@@ -1397,31 +1433,21 @@ class Engine:
             evidence['estimated_net_after_depth']=buffered
             if not evidence.get('ready') or not target_ok or not net_ok:
                 code=evidence.get('code','LIQUIDITY_UNAVAILABLE') if not evidence.get('ready') else 'RECHECK_TARGET' if not target_ok else 'LIQUIDITY_PROFIT'
-                self._observe_exit(g,q,code,valuation=v,liquidity=evidence)
-                g.update(status='open',reason='止盈盘口或成本缓冲复查未通过，继续等待')
-                self.exit_confirmations.reset(g['id'])
-                for field in ('exit_signal','exit_decision','execution_close'):g.pop(field,None)
-                self._execution_timers.pop((g['id'],'close'),None)
-                self.save('exit_deferred',dict(group=g['id'],reason=g['reason'],liquidity=liquidity_evidence(evidence)))
+                if signal: self.save('exit_signal',signal)
+                self._defer_profit(g,code,depth_q,v,evidence)
                 return
             q={**q,'exit':depth_q['exit']}
         # A normal profit exit can be deferred only before either leg closes.
         # Once any close fills, always finish reducing the other leg instead
         # of leaving exposure while waiting for a more profitable price.
-        if (g.get('reason')=='逐组止盈' and g['parameters'].get('exit_mode')=='group'
+        if (not self._uses_depth(g) and g.get('reason')=='逐组止盈' and g['parameters'].get('exit_mode')=='group'
                 and not any(o['group']==g['id'] and o['action']=='close'
                             and o.get('result',{}).get('qty',0)>0 for o in self.state['orders'])):
             v=self.valuation(g,q);s=g['parameters']
             if (not self.target(g,g['entry'],q['exit']) or
                     (s['require_net_profit'] and v['net']<s['min_net_profit_usd'])):
-                self._observe_exit(g,q,'RECHECK_TARGET' if not self.target(g,g['entry'],q['exit'])
-                                   else 'RECHECK_NET_PROFIT',valuation=v)
-                g.update(status='open',reason='止盈报价已变化，继续持仓等待条件')
-                self.exit_confirmations.reset(g['id'])
-                g.pop('exit_signal',None);g.pop('exit_decision',None);g.pop('execution_close',None)
-                self._execution_timers.pop((g['id'],'close'),None)
-                self.save('exit_deferred',dict(group=g['id'],reason=g['reason'],
-                          signal_spread=q['exit'],estimated_net=v['net'],min_net_profit=s['min_net_profit_usd']))
+                code='RECHECK_TARGET' if not self.target(g,g['entry'],q['exit']) else 'RECHECK_NET_PROFIT'
+                self._defer_profit(g,code,q,v)
                 return
         # Remove a pre-existing unmatched excess first. Do not touch the
         # hedged portion until that reduction is confirmed.
@@ -1437,7 +1463,7 @@ class Engine:
             return
 
         if before_m>1e-8 and g.get('status')=='closing' and not g.get('imported'):
-            self._parallel_close(g,before_m,q)
+            self._parallel_close(g,before_m,q,signal)
         # Imported tickets and protective opening unwinds retain their strict
         # per-ticket serial reduction; unmatched exposure is always handled above.
         elif before_m>1e-8:
@@ -1557,6 +1583,7 @@ class Engine:
                 basket_evidence=dict(entry=entry,net=net,members=len(basket),
                     target_blocked_members=sum(not self.target(g,entry,q['exit']) for g in basket),
                     net_blocked_members=sum(g['parameters']['require_net_profit'] and net<g['parameters']['min_net_profit_usd'] for g in basket))
+        combined_signal=None
         profit_confirmation={}
         members=tuple(sorted(g['id'] for g in basket));basket_ids=set(members)
         for g in opened:
@@ -1605,13 +1632,24 @@ class Engine:
                 self.exit_confirmations.reset(g['id'])
                 g.update(status='closing',reason=reason,exit_signal=q['exit'],exit_decision=decision)
                 if measure: decision_elapsed += time.monotonic()-started
-                exit_event=True;self.save('exit_signal',{'group':g['id'],'reason':reason,**decision})
+                exit_event=True
+                event={'group':g['id'],'reason':reason,**decision}
+                # One matched Lighter pair can journal signal + both intents in the
+                # same FULL transaction. Recheck the book before any disk wait.
+                if (reason=='逐组止盈' and self._uses_depth(g) and len(self.active())==1
+                        and not self.uncertain(g) and not g.get('close_attempts')
+                        and all(abs(x-g['qty'])<1e-8 for x in self.amounts(g).values())):
+                    combined_signal=event
+                else: self.save('exit_signal',event)
                 if reason in ('本策略总浮动亏损上限','单组亏损上限'): self.pause(reason)
                 started = time.monotonic() if measure else 0
         if measure: decision_elapsed += time.monotonic()-started
         for g in scoped():
             if g['status'] in ('closing','unwinding'):
-                exit_event=True;self.close_group(g,market_quote)
+                exit_event=True
+                if combined_signal and combined_signal['group']==g['id']:
+                    self.close_group(g,market_quote,combined_signal)
+                else:self.close_group(g,market_quote)
         started = time.monotonic() if measure else 0
         q=market_quote
         s=c['strategy'];all_active=self.active();active=[g for g in all_active if not g.get('imported')];grid_index=0;grid_allowed=True

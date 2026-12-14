@@ -9,6 +9,7 @@ from pathlib import Path
 from execution_latency import PROCESS_LATENCY
 from exit_observations import PROCESS_EXIT_OBSERVATIONS
 from entry_observations import PROCESS_ENTRY_OBSERVATIONS
+from cost_checks import safe_checks, CODES as COST_CODES
 from execution_evidence import reason_code, REASON_LABELS, result_evidence
 from commission_reference import safe_references
 from reference_diagnostics import PROCESS_REFERENCE_DIAGNOSTICS
@@ -119,6 +120,13 @@ def exit_parameters(row):
     return result
 
 
+def deferred_marker(marker):
+    row=numbers(marker,'time_ms signal_spread signal_net checked_ms min_net_profit recheck_ms target_spread recheck_spread recheck_net buffered_net')
+    if marker.get('code') in ('RECHECK_TARGET','RECHECK_NET_PROFIT','LIQUIDITY_PROFIT','LIQUIDITY_DEPTH','LIQUIDITY_UNAVAILABLE'):
+        row['code']=marker['code']
+    return row
+
+
 def safe_reason(row, key='reason'):
     code=row.get('reason_code')
     if not isinstance(code,str) or code not in REASON_LABELS: code=reason_code(row.get(key))
@@ -193,7 +201,7 @@ def build_report(state, events):
         'confirmation为MT5成交核对阶段、各查询返回状态和数量校验字段；has_ticket/has_deal等只表示是否取得编号，不含编号值。first_unconfirmed_query保留第一次未确认的查询；稳定重复事件限频，attempt仍累计实际查询次数。',
         'close_attempts为各平台实际平仓请求次数，retry_limit为每个平台的请求上限；等待报价或查询原订单不占次数。订单close_attempt和slippage_mode记录该次请求计数及普通/保护滑点。close_protection记录发现单边剩余敞口的本机时间和数量，close_halt保留达到重试上限时的平台及剩余数量；后续外部平仓不会抹去这些证据。旧版整轮计数不能还原为每个平台请求次数。',
         'dispatch_mode=parallel表示双边开仓或已配平程序组平仓的两腿意图在一个事务中持久化，再并发调用适配器；同一组close_batch标识同批平仓请求。serial表示串行开仓或逐笔减仓。dispatch_queue_ms为意图全部落盘至该线程调用的单调耗时，last_dispatch_gap_ms为最近一批两个适配器调用的本机时间间隔，不是同时成交保证。未发出的本地拦截记录submitted=false，不计实际请求耗时；线程创建失败须手动重试，报价在落盘后过期则等待新报价。',
-        '原生MT5平仓成功回执缺价格、原订单短暂待处理时最多提供300ms本机核对期，期间平仓组继续阻止开新仓；超时或部分成交仍暂停，不恢复已暂停的程序。cost_verification_stage为已平仓后台费用核验的固定步骤分类；缺失或待核验不能视为实际费用为零。',
+        '原生MT5平仓成功回执缺价格、原订单短暂待处理时最多提供300ms本机核对期，期间平仓组继续阻止开新仓；超时或部分成交仍暂停，不恢复已暂停的程序。cost_checks独立记录交易所成交费用、MT5费用和资金费的核验结果，retry_ms为下次重试间隔。deferred_exits保留最近32次止盈复查未通过时的触发和复查依据，buffered_net含盘口安全缓冲。cost_verification_stage为已平仓后台费用核验的固定步骤分类；缺失或待核验不能视为实际费用为零。',
         'fee_pending_reason=FEE_FIELDS_MISSING 表示 Lighter 成交手续费字段未返回，FEE_UNITS_UNVERIFIED 表示费用计量尚未核验。真实成交归属、数量、价格及前后持仓完整核对后，可先结束空仓旧组；缺失 fee 保留锁定费率估算并在独立后台按原成交编号复核，不当作已核验零费用，也不触发重新开仓。',
         'funding_status为后台资金费同步状态：verified表示本次完整查询已返回，不代表整个交易组费用已核验；pending保留上次金额和成功时间。from_ms/to_ms为查询时段，records为该次查询返回记录数。valuation.binance_funding/mt5_swap/carry为收益采用的持仓费拆分。quantity_adjustment为MT5平仓按已核验最小手数及步长调整的数量，单位沿用该订单；只减本组已有仓位，复用下单意图事务，不增加执行前平台查询。',
         'receipt为已有平台回执的白名单字段与原字段类型；missing、null、零值和无法解析分别保留。币安values含avgPrice、cumQuote、executedQty及平台时间，price_source说明归一化价格来源；MT5含直接order_send回执，precheck_receipt单列order_check结果，即使同次调用已由历史确认也保留原回执。编号仅保留有无，不导出请求回显、账户、注释和错误原文。',
@@ -275,6 +283,9 @@ def build_report(state, events):
                                'leg':choice(g['close_halt'],'leg',('binance','mt5'))}
         row.update(numbers(g,'cost_check_ms'))
         if type(g.get('costs_verified')) is bool: row['costs_verified']=g['costs_verified']
+        if g.get('cost_checks'): row['cost_checks']=safe_checks(g['cost_checks'])
+        if isinstance(g.get('deferred_exits'),list):
+            row['deferred_exits']=[deferred_marker(m) for m in g['deferred_exits'][-32:] if isinstance(m,dict)]
         if g.get('cost_verification_stage') in ('binance_fees','mt5_fees','binance_funding','verified'):
             row['cost_verification_stage']=g['cost_verification_stage']
         row['costs']=numbers(g.get('costs',{}),'usdt_usd binance_rebate_percent mt5_rebate_percent mt5_short_rebate_percent mt5_short_commission_per_lot_side mt5_commission_per_lot_side')
@@ -297,7 +308,7 @@ def build_report(state, events):
                     row['exit_decision']['confirmation']['ready']=decision['confirmation']['ready']
         for action in ('open','close'):
             if 'execution_'+action in g:
-                row['execution_'+action]=numbers(g['execution_'+action],'started_ms signal_time_ms signal_spread confirmed_ms elapsed_ms parallel_batches last_dispatch_gap_ms dispatch_gap_ms quote_to_execution_ms entry_preflight_ms entry_depth_ms entry_prepare_ms')
+                row['execution_'+action]=numbers(g['execution_'+action],'started_ms signal_time_ms signal_spread confirmed_ms elapsed_ms parallel_batches last_dispatch_gap_ms dispatch_gap_ms quote_to_execution_ms entry_preflight_ms entry_depth_ms entry_prepare_ms request_journal_ms close_prepare_ms')
         if g.get('entry_dispatch') in ('serial','parallel'):row['entry_dispatch']=g['entry_dispatch']
         report['groups'].append(row)
     for o in orders:
@@ -319,6 +330,10 @@ def build_report(state, events):
         row['result']={'status':choice(result,'status',('done','pending','unknown')),
                        **numbers(result,'qty price fee fee_verified_ms swap request_ms response_received_ms fill_time_ms reconcile_time_ms platform_time_ms retcode ack_volume ack_price')}
         row['result'].update(result_evidence(result))
+        pending=result.get('fee_pending_reason')
+        if isinstance(pending,str) and pending in COST_CODES and pending!='verified':row['result']['fee_pending_reason']=pending
+        if result.get('history_fee_verified') is True:row['result']['history_fee_verified']=True
+        if result.get('fee_history_source')=='account':row['result']['fee_history_source']='account'
         if isinstance(o.get('initial_result'),dict): row['initial_result']=result_evidence(o['initial_result'])
         if isinstance(o.get('quantity_adjustment'),dict):
             row['quantity_adjustment']=numbers(o['quantity_adjustment'],'requested adjusted minimum step')
@@ -410,6 +425,10 @@ def build_report(state, events):
         if oid is None and gid is None: continue
         row={'kind':event['kind'],**numbers(event,'time'),
              'data':numbers(data,'attempt close_attempt close_batch query_ms query_timeout_ms signal_spread entry qty net_estimate fee entry_spread contraction target_contraction target_spread min_net_profit estimated_net estimated_net_before_rebate estimated_gross estimated_exit_fee estimated_rebate valuation_fx basket_estimated_net')}
+        if data.get('cost_checks'):row['data']['cost_checks']=safe_checks(data['cost_checks'])
+        if event['kind']=='exit_deferred' and isinstance(data.get('marker'),dict):
+            row['data']['marker']=deferred_marker(data['marker'])
+            row['data']['liquidity']=liquidity_evidence(data.get('liquidity'))
         if data.get('dispatch_mode') in ('serial','parallel'): row['data']['dispatch_mode']=data['dispatch_mode']
         if data.get('leg') in ('binance','mt5'): row['data']['leg']=data['leg']
         if data.get('slippage_mode') in ('normal','protective'): row['data']['slippage_mode']=data['slippage_mode']

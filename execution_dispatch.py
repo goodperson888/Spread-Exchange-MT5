@@ -3,6 +3,7 @@ import time
 import math
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from threading import Event
+from contextlib import nullcontext
 
 
 def wall_ms(): return int(time.time()*1000)
@@ -40,7 +41,22 @@ def dispatch_order(broker, order, started=None, ready=None, clock_ms=wall_ms):
                 **({'dispatch_queue_ms':round((dispatched_monotonic-ready)*1000,3)} if ready is not None else {}))
 
 
-def dispatch_pair(broker, orders, ready, clock_ms=wall_ms, can_start=None, action='close',on_dispatch=None):
+def warm_dispatch_pool():
+    """One pool per serialized runtime. Warm both threads without touching a broker."""
+    pool=ThreadPoolExecutor(max_workers=2,thread_name_prefix='gold-pair-dispatch')
+    gate=Event()
+    try:
+        pool.submit(gate.wait)
+        pool.submit(gate.wait)
+    except Exception:
+        pool.shutdown(wait=False)
+        raise
+    finally:
+        gate.set()
+    return pool
+
+
+def dispatch_pair(broker, orders, ready, clock_ms=wall_ms, can_start=None, action='close',on_dispatch=None,executor=None):
     """Release both workers only after both tasks exist; yield receipts as ready.
 
     Adapter timeouts remain authoritative. A future timeout must never leave a
@@ -52,11 +68,11 @@ def dispatch_pair(broker, orders, ready, clock_ms=wall_ms, can_start=None, actio
         if abort.is_set(): return not_dispatched(abort_code,clock_ms=clock_ms)
         if on_dispatch:on_dispatch(order)
         return dispatch_order(broker,order,ready=ready,clock_ms=clock_ms)
-    try: pool=ThreadPoolExecutor(max_workers=2,thread_name_prefix='gold-pair-'+action)
+    try: pool=executor or ThreadPoolExecutor(max_workers=2,thread_name_prefix='gold-pair-'+action)
     except Exception as exc:
         for index in range(len(orders)): yield index,not_dispatched('DISPATCH_NOT_STARTED',str(exc),clock_ms=clock_ms)
         return
-    with pool:
+    with (nullcontext(pool) if executor is not None else pool):
         try:
             for index,order in enumerate(orders): futures[pool.submit(send,order)]=index
             if can_start is not None and not can_start():
@@ -65,6 +81,12 @@ def dispatch_pair(broker, orders, ready, clock_ms=wall_ms, can_start=None, actio
             # Neither worker may call the broker if creation of its peer fails.
             abort.set()
         finally: gate.set()
-        for future in as_completed(futures): yield futures[future],future.result()
+        try:
+            for future in as_completed(futures): yield futures[future],future.result()
+        finally:
+            # Even if accepting/journaling one receipt fails, the peer must finish
+            # before control can return to reconciliation on this runtime.
+            for future in futures:
+                if not future.done(): future.result()
         for index in set(range(len(orders)))-set(futures.values()):
             yield index,not_dispatched(abort_code,clock_ms=clock_ms)

@@ -117,7 +117,7 @@
     replacement?.focus({preventScroll:true});
     container.querySelector?.(`[data-record-scroll="${key}"]`)?.scrollTo?.({top:0});
   });
-  const eventLabels={old_unknown_auto_check:'旧请求后台空仓核验',old_unknown_flat_archived:'旧记录已核验空仓并归档（历史待查）',opening_fee_verified:'开仓成交手续费已核验',boot:'程序启动',start:'启动自动开仓',pause:'暂停自动开仓',entry_preflight_blocked:'开仓预检暂未通过',entry_skipped:'跳过本次开仓',group_opening:'准备开仓',group_opened:'双边开仓完成',group_closed:'交易组已结束',order_intent:'准备发送订单',order_result:'订单回报',order_reconciled:'订单对账完成',entry_recovered:'延迟回报已确认，双边开仓完成',order_reconcile_retry:'订单对账重试',order_reconcile_exhausted:'快速确认结束，继续低频对账',close_requested:'请求平仓',close_attempt:'尝试平仓',exit_signal:'触发退出条件',entry_threshold_applied:'开仓阈值已更新',reconciled:'持仓对账通过',paper_reconciled:'纸面持仓对账通过',auto_reconciled_flat:'空仓自动对账通过',costs_verified:'费用已核验',cost_verification_pending:'等待费用核验',exit_rules_updated:'已有组退出规则已修改',external_orders_resolved:'原订单成交已核对',recovery_flat_confirmed:'已确认旧组双边平仓',external_position_changed:'发现平台持仓变化，已暂停交易',external_close_backfilled:'平台外部平仓记录已回补',adoption_management:'已有仓位管理状态变更',adoption_closing_costs_checked:'接管仓位平仓费用已核验'};
+  const eventLabels={old_unknown_auto_check:'旧请求后台空仓核验',old_unknown_flat_archived:'旧记录已核验空仓并归档（历史待查）',opening_fee_verified:'开仓成交手续费已核验',boot:'程序启动',start:'启动自动开仓',pause:'暂停自动开仓',entry_preflight_blocked:'开仓预检暂未通过',entry_skipped:'跳过本次开仓',group_opening:'准备开仓',group_opened:'双边开仓完成',group_closed:'交易组已结束',order_intent:'准备发送订单',order_result:'订单回报',order_reconciled:'订单对账完成',entry_recovered:'延迟回报已确认，双边开仓完成',order_reconcile_retry:'订单对账重试',order_reconcile_exhausted:'快速确认结束，继续低频对账',close_requested:'请求平仓',close_attempt:'尝试平仓',exit_deferred:'止盈复查未通过，继续等待',exit_signal:'触发退出条件',entry_threshold_applied:'开仓阈值已更新',reconciled:'持仓对账通过',paper_reconciled:'纸面持仓对账通过',auto_reconciled_flat:'空仓自动对账通过',costs_verified:'费用已核验',cost_verification_pending:'等待费用核验',exit_rules_updated:'已有组退出规则已修改',external_orders_resolved:'原订单成交已核对',recovery_flat_confirmed:'已确认旧组双边平仓',external_position_changed:'发现平台持仓变化，已暂停交易',external_close_backfilled:'平台外部平仓记录已回补',adoption_management:'已有仓位管理状态变更',adoption_closing_costs_checked:'接管仓位平仓费用已核验'};
   eventLabels.liquidation_protection_armed='平台确认强平，安排保护性平仓';
   const eventFields={request_ms:'下单回报耗时（毫秒）',query_ms:'订单查询耗时（毫秒）',query_timeout_ms:'查询超时预算（毫秒）',error_kind:'错误分类',reason_code:'暂停原因代码',reason_label:'暂停原因',time_ms:'记录时间（毫秒）',enabled_before:'暂停前开仓已启用',keep_entry:'保留原确认时限',threshold:'开仓阈值',reason:'原因',state:'状态',group:'交易组',id:'订单标识',leg:'平台',action:'操作',qty:'数量',price:'价格',status:'回报状态',error:'说明',result:'回报',mode:'模式',entry:'开仓价差',value:'数值',attempt:'尝试次数',net:'净收益',net_estimate:'预估净收益',signal_spread:'触发价差',binance_qty:'交易所数量',mt5_lots:'MT5手数',position_mode:'持仓模式',enabled:'启用',code:'原因代码',ticket:'订单号',submitted:'已发送',raw_status:'交易所状态',error_code:'错误码',fee:'手续费',changes:'修改项',before:'原规则',after:'新规则',revision:'规则版本',contraction:'触发收窄量',target_contraction:'目标收窄量',target_spread:'目标退出价差',min_net_profit:'最低净收益',estimated_net:'触发预估净收益',estimated_net_before_rebate:'触发不含返佣净收益',estimated_gross:'触发预估毛收益',estimated_exit_fee:'触发预计平仓费',estimated_rebate:'触发预计返佣',valuation_fx:'收益换算汇率',entry_spread:'开仓价差',basket_estimated_net:'篮子触发预估净收益',target_mode:'止盈方式',take_contraction_usd:'收窄量',exit_spread_usd:'退出价差',require_net_profit:'要求最低净收益',min_net_profit_usd:'最低净收益',group_loss_enabled:'单组亏损限制启用',group_max_loss_usd:'单组最大亏损',max_hold_minutes:'从原开仓计持仓时限（分钟）'};
   const eventValues={waiting:'等待检查',checking:'检查中',expired:'已过期',failed:'失败',ready:'通过',done:'已结束',pending:'待确认',unknown:'未知',binance:'交易所',mt5:'MT5',open:'开仓',close:'平仓',paper:'纸面',live:'实盘',hedge:'双向持仓',one_way:'单向持仓',contraction:'价差收窄',absolute:'绝对退出价差'};
@@ -424,9 +424,9 @@
       const amount=leg=>own.filter(o=>o.leg===leg).reduce((sum,o)=>sum+Number(o.result.qty)*Number(o.result.price)*(same?g.leg_contracts[leg]:1),0);
       const basis=g.imported?'接管旧仓 · 成本估算':g.mode==='paper'?'纸面估算':v.costs_verified?'平台已复核':v.fees_verified?'成交手续费已核验':'实盘估算';
       const funding=Number(v.binance_funding||0),swap=Number(v.mt5_swap||0);
-      const fundingPending=g.mode==='live'&&!v.costs_verified&&g.funding_status?.state!=='verified';
+      const fundingPending=g.mode==='live'&&!v.costs_verified&&(g.cost_checks?g.cost_checks.binance_funding!=='verified':g.funding_status?.state!=='verified');
       const fundingLabel=fundingPending?(g.funding_status?.checked_ms?`待更新（上次 ${usd(funding)}）`:'待核对'):usd(funding);
-      const fundingTitle=g.funding_status?.checked_ms?`最近成功同步：${dateTime(g.funding_status.checked_ms)}；资金费净收入按持仓时段分摊，计入净收益`:'资金费同步成功后计入净收益；待核对不代表实际为零';
+      const fundingTitle=g.cost_checks?.binance_funding==='verified'?'已核对开仓至平仓的资金费记录':g.funding_status?.checked_ms?`最近成功同步：${dateTime(g.funding_status.checked_ms)}；资金费净收入按持仓时段分摊，计入净收益`:'资金费同步成功后计入净收益；待核对不代表实际为零';
       const carryDetail=('binance_funding' in v||'mt5_swap' in v)?`<span title="${fundingTitle}">资金费 ${fundingLabel}</span><br>MT5 Swap ${usd(swap)}`:`合计 ${usd(v.carry||0)}`;
       const abnormalClosed=g.status==='closed'&&/拒单|异常|敞口|部分/.test(String(g.reason||''));
       const recoveryCheck=last.flat_recovery?.group===g.id?last.flat_recovery:null;
@@ -458,9 +458,25 @@
       const feeTitle=g.mode==='paper'?'按纸面配置模拟，不读取实盘成交费用':v.costs_verified||v.fees_verified?'已用平台成交记录核验；预计平仓费另列':'已发生成交缺少费用记录时暂按费率或每手佣金估算；持仓稳定后后台核验，接管前成本为用户录入';
       const s=g.parameters||{},ruleNumber=value=>Number.isFinite(value)?n(value):'—',ruleLabel=s.target_mode==='absolute'?`退出价差 ${reverse(g)?'≥':'≤'} ${ruleNumber(s.exit_spread_usd)}`:`收窄 ≥ ${ruleNumber(s.take_contraction_usd)}`;
       const savedRules=`<details class="help-details" data-group-rules="${escape(g.id)}"${expandedRules.has(g.id)?' open':''}><summary>${g.imported?'本组当前规则':'本组已锁定规则'}</summary><p class="note">止盈：${ruleLabel} USD/盎司${s.require_net_profit?'；净收益至少 '+usd(s.min_net_profit_usd):''}<br>止盈连续新报价：${n(s.exit_confirmation_ticks??1)} 次<br>单组亏损限制：${s.group_loss_enabled?usd(s.group_max_loss_usd):'未启用'}<br>持仓时限：${Number(s.max_hold_minutes)>0?n(s.max_hold_minutes)+' 分钟':'未启用'}<br>预计手续费返佣：币安 ${n(g.costs?.binance_rebate_percent||0)}% / MT5 ${n(g.costs?.mt5_rebate_percent||0)}%（计入净收益，非到账）<br>普通 / 保护滑点：${ruleNumber(s.max_slippage_usd)} / ${ruleNumber(s.unwind_slippage_usd)} USD/盎司<br>${completionRules(g)}<br>组合价差滑移保护：${s.entry_spread_guard_enabled!==true?'关闭':'开启，允许恶化 '+ruleNumber(s.entry_spread_slippage_usd??s.max_slippage_usd)+' USD/报价单位'}<br>主页面改值不会覆盖本组规则；普通组可在下方退出条件入口单独预览确认。全策略总亏损限制按当前引擎参数执行。${g.imported?'接管组退出规则可在旧仓管理区单独修改。':''}</p></details>`;
-      return exchangeCopy(`<tr><td><strong>#${escape(g.id)}</strong>${gridLabel}<br><span class="muted">${dateTime(g.opened_ms)}${g.closed_ms?'<br>→ '+dateTime(g.closed_ms):''}</span></td><td>${statusCell}</td><td>${n(g.lots)} 手 / ${n(g.qty)} 盎司<br>${escape(reverse(g)?nativeLabels(g).buy:nativeLabels(g).sell)}${g.entry_source==='manual'?' · 手动开仓':''}${entryLabel}<br><span class="muted">币安 ${amount('binance').toFixed(2)} USDT<br>MT5 ${amount('mt5').toFixed(2)} USD</span></td><td>毛收益 ${unverified?'待核对':usd(v.gross)}<br><span title="${feeTitle}">${feeLabel} ${usd(-Number(v.fees||0))}</span>${feeDetail}${rebateDetail}</td><td>${carryDetail}</td><td class="${Number(v.net)>=0?'pnl-positive':'pnl-negative'}"><strong>${unverified?'—':usd(v.net)}</strong><br><span class="muted">${pnlLabel}${hasRebate&&!unverified?' · 含预计返佣':''}${fundingPending?' · 资金费待核对':''}</span></td><td>${exposureCell}</td><td>${recoveryAction}${editAction}${savedRules}</td></tr>`,g);
+      return exchangeCopy(`<tr><td><strong>#${escape(g.id)}</strong>${gridLabel}<br><span class="muted">${dateTime(g.opened_ms)}${g.closed_ms?'<br>→ '+dateTime(g.closed_ms):''}</span></td><td>${statusCell}</td><td>${n(g.lots)} 手 / ${n(g.qty)} 盎司<br>${escape(reverse(g)?nativeLabels(g).buy:nativeLabels(g).sell)}${g.entry_source==='manual'?' · 手动开仓':''}${entryLabel}<br><span class="muted">币安 ${amount('binance').toFixed(2)} USDT<br>MT5 ${amount('mt5').toFixed(2)} USD</span></td><td>毛收益 ${unverified?'待核对':usd(v.gross)}<br><span title="${feeTitle}">${feeLabel} ${usd(-Number(v.fees||0))}</span>${feeDetail}${rebateDetail}</td><td>${carryDetail}</td><td class="${Number(v.net)>=0?'pnl-positive':'pnl-negative'}"><strong>${unverified?'—':usd(v.net)}</strong><br><span class="muted">${pnlLabel}${hasRebate&&!unverified?' · 含预计返佣':''}${fundingPending?' · 资金费待核对':''}</span>${costCheckHint(g)}</td><td>${exposureCell}</td><td>${recoveryAction}${editAction}${savedRules}</td></tr>`,g);
     }).join('');
     return recordTable(`<table class="records-table"><thead><tr><th>交易组 / 时间</th><th>状态</th><th>配平量 / 开仓金额</th><th>交易收益与手续费</th><th>资金费 / Swap</th><th>净收益</th><th>剩余敞口 / 原因</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table>`,page);
+  }
+  const costCheckLabels={verified:'已核验',NO_FILLS:'未查到成交',INCOMPLETE_FILLS:'成交数量未齐',
+    FEE_FIELDS_MISSING:'缺少手续费字段',FEE_UNITS_UNVERIFIED:'手续费单位待确认',ORDER_MISMATCH:'成交归属不符',
+    PRICE_MISMATCH:'成交均价不符',MISSING_TICKET:'缺少订单号',RATE_LIMIT:'查询额度不足',TIMEOUT:'查询超时',
+    HISTORY_ERROR:'历史查询失败',INVALID_DATA:'成交字段无效',SDK_SCHEMA:'历史字段与 SDK 不匹配',
+    HISTORY_HTTP_ERROR:'历史接口返回错误',MT5_HISTORY_PENDING:'费用或隔夜费待确认',FUNDING_PENDING:'资金费待确认'};
+  function costCheckHint(g) {
+    const c=g.cost_checks;
+    if(g.status!=='closed'||!c)return '';
+    const status=k=>costCheckLabels[c[k]]||'待核验';
+    const done=g.costs_verified===true;
+    const retry=Number.isFinite(c.retry_ms)&&Number.isFinite(g.cost_check_ms)?` · 最早 ${dateTime(g.cost_check_ms+c.retry_ms)} 自动重试`:'';
+    const detail=`Lighter 成交手续费 ${c.verified_orders}/${c.total_orders} · ${status('binance_fees')}；MT5 手续费和隔夜费 · ${status('mt5_fees')}；资金费 · ${status('binance_funding')}${retry}`;
+    const pending=['binance_fees','mt5_fees','binance_funding'].find(k=>c[k]!=='verified');
+    const label=done?'整组费用已核验':`${{binance_fees:'Lighter',mt5_fees:'MT5',binance_funding:'资金费'}[pending]||'费用'} · ${status(pending)}`;
+    return '<br>'+recordHint(label,detail,g.id+'-costs');
   }
   function orderRows(orders,groups) {
     const visibleGroups=new Set(groups.filter(recordSelection).map(g=>g.id));
@@ -481,7 +497,8 @@
       const status=g?.flat_archive?'历史待查 · 空仓已归档':o.source==='external'?'平台外部平仓 · 已回补':o.imported?'原持仓成本登记（本次未下单）':r.status==='done'?(filled>0?'已成交':'未成交'):(r.status==='pending'?'待确认':'状态未知');
       const currency=isNative(g)?'USD':o.leg==='binance'?(g?.pair?.exchange==='lighter'?'USDC':'USDT'):'USD';
       const zeroRate=g?.pair?.exchange==='lighter'&&g?.costs?.binance_taker_percent===0;
-      const fee=o.imported?'历史费用见接管汇总':r.fee!=null&&Number.isFinite(Number(r.fee))?`${Number(r.fee).toFixed(4)} ${currency}${r.fee_verified?' · 已核验':''}`:zeroRate?'锁定费率 0% · 成交费用待核对':'成交费用待核对';
+      const feeBase=o.imported?'历史费用见接管汇总':r.fee!=null&&Number.isFinite(Number(r.fee))?`${Number(r.fee).toFixed(4)} ${currency}${r.fee_verified?' · 已核验':''}`:zeroRate?'锁定费率 0% · 成交费用待核对':'成交费用待核对';
+      const fee=feeBase+(r.fee_pending_reason&&costCheckLabels[r.fee_pending_reason]?' · '+costCheckLabels[r.fee_pending_reason]:r.fee_history_source==='account'?' · 账户成交复核':'');
       const stages=[];
       if(Number.isFinite(o.dispatch_ms)&&Number.isFinite(o.signal_time_ms)) stages.push(`采样→调用 ${Math.max(0,o.dispatch_ms-o.signal_time_ms)} ms`);
       const execution=g?.['execution_'+o.action];
@@ -489,6 +506,9 @@
       else if(Number.isFinite(o.dispatch_ms)&&Number.isFinite(execution?.started_ms))stages.push(`本组开始→调用 ${Math.max(0,o.dispatch_ms-execution.started_ms)} ms（墙钟）`);
       if(o.action==='open'&&Number.isFinite(execution?.dispatch_gap_ms))stages.push(`${o.dispatch_mode==='serial'?'串行':'双腿'}发单间隔 ${n(execution.dispatch_gap_ms)} ms`);
       if(o.dispatch_mode==='parallel')stages.push('双腿并发派发');
+      if(Number.isFinite(execution?.request_journal_ms))stages.push(`平仓请求落盘 ${n(execution.request_journal_ms)} ms`);
+      if(Number.isFinite(execution?.close_prepare_ms))stages.push(`准备双腿 ${n(execution.close_prepare_ms)} ms`);
+      if(Number.isFinite(o.dispatch_queue_ms))stages.push(`落盘后到发单 ${n(o.dispatch_queue_ms)} ms`);
       if(Number.isFinite(o.intent_journal_ms)) stages.push(`意图落盘 ${o.intent_journal_ms} ms`);
       if(Number.isFinite(r.request_ms)) stages.push(`适配器调用 ${r.request_ms} ms`);
       const initial=o.initial_result||r,t=initial.timings;
@@ -1630,6 +1650,19 @@
       const prices=[sample.a_bid,sample.a_ask,sample.b_bid,sample.b_ask].every(Number.isFinite)?` · ${legLabel(last,'binance')} ${sample.a_bid}/${sample.a_ask} · ${legLabel(last,'mt5')} ${sample.b_bid}/${sample.b_ask}`:'';
       missed.push({name:direction,value:[at,value],detail:`触线 ${precise(value)} · 阈值 ${precise(sample.threshold)} · ${entryDecisionText(row)}${book}${prices}`});
     }
+    const deferred=[];
+    const deferredReasons={RECHECK_TARGET:'价差已不达标',RECHECK_NET_PROFIT:'净收益不足',LIQUIDITY_PROFIT:'扣除缓冲后净收益不足',LIQUIDITY_DEPTH:'保护价内深度不足或盘口占用超限',LIQUIDITY_UNAVAILABLE:'盘口暂不可用'};
+    for(const g of groups)for(const m of g.deferred_exits||[]) {
+      if(!(m.time_ms>=firstTime&&m.time_ms<=lastTime&&Number.isFinite(m.signal_spread)))continue;
+      const spread=x=>Number.isFinite(x)?canonical(g,x).toFixed(4):'—';
+      const detail=[deferredReasons[m.code]||'复查未通过',`触发 ${spread(m.signal_spread)}`];
+      if(Number.isFinite(m.target_spread))detail.push(`目标 ${spread(m.target_spread)}`);
+      if(Number.isFinite(m.recheck_spread))detail.push(`复查 ${spread(m.recheck_spread)}`);
+      if(Number.isFinite(m.signal_net)&&Number.isFinite(m.recheck_net))detail.push(`预计净收益 ${m.signal_net.toFixed(4)} → ${m.recheck_net.toFixed(4)} USD`);
+      if(Number.isFinite(m.buffered_net))detail.push(`扣缓冲后 ${m.buffered_net.toFixed(4)} USD`);
+      if(Number.isFinite(m.recheck_ms))detail.push(`复查耗时 ${n(m.recheck_ms)} ms`);
+      deferred.push({name:'#'+g.id,value:[m.time_ms,canonical(g,m.signal_spread)],detail:detail.join(' · ')});
+    }
     const opened=[],attempted=[],unconfirmed=[];
     for(const g of groups.filter(g=>!g.imported)) {
       const orders=openingOrders.get(g.id)||[];
@@ -1729,7 +1762,7 @@
       {name:dynamicNames.entry,data:dynamicEntryReference},{name:dynamicNames.upper,data:dynamicEntryThreshold},
       {name:dynamicNames.exit,data:dynamicExitReference},{name:dynamicNames.lower,data:dynamicExitThreshold},
       {name:'历史参考（收盘价，点线）',data:referenceLines},{name:'双边开仓已确认',data:opened,line:false},
-      {name:'触线未开仓',data:missed,line:false},{name:'开仓触发／未完成',data:attempted,line:false},{name:'开仓待确认／未配平',data:unconfirmed,line:false},{name:'策略平仓',data:closed,line:false}];
+      {name:'触线未开仓',data:missed,line:false},{name:'开仓触发／未完成',data:attempted,line:false},{name:'开仓待确认／未配平',data:unconfirmed,line:false},{name:'止盈触发后暂缓',data:deferred,line:false},{name:'策略平仓',data:closed,line:false}];
     const visibleMarks=scaleLines.filter(s=>previousLegendSelection?.[s.name]!==false).flatMap(s=>s.marks||[]).filter(m=>Number.isFinite(m.yAxis));
     const visibleBounds=visibleMarks.map(m=>m.yAxis);
     const zoomScale=zoomed?window.GoldPairQuotes?.chartAxisScale?.(scaleLines,chartView,previousLegendSelection):null;
@@ -1774,7 +1807,7 @@
       const at=Number(point.axisValue??point.value?.[0]);
       let body=originalTooltip?originalTooltip(params):escape(dateTime(at))+'<br>'+items.map(p=>
         escape(p.seriesName)+'：'+chartValue(p.value?.[1])).join('<br>');
-      for(const p of items)if(['open','open-attempt','open-unconfirmed','missed-touch'].includes(p.seriesId)&&p.data?.detail)
+      for(const p of items)if(['open','open-attempt','open-unconfirmed','missed-touch','exit-deferred'].includes(p.seriesId)&&p.data?.detail)
         body+='<br>'+escape(p.data.name)+'：'+escape(p.data.detail);
       const gap=gaps.find(g=>(g.reason==='本机采样缺失'?g.start<at:g.start<=at)&&(at<g.end||(g.open&&at===g.end)));
       if(!gap)return body;
@@ -1782,7 +1815,7 @@
         (Number.isFinite(gap.quote_health?.checked_ms)?'<br>最近无效采样：'+escape(dateTime(gap.quote_health.checked_ms)):'');
     };
     const dynamicLegendNames=[...(hasDynamicEntry?[dynamicNames.entry,dynamicNames.upper]:[]),...(hasDynamicExit?[dynamicNames.exit,dynamicNames.lower]:[])];
-    const legendNames=[...(midpoint?['中间价差（参考）','可成交价差带']:[]),...(showEntry?[entryName]:[]),...(showExit?[exitName]:[]),...dynamicLegendNames,...(referenceLines.length?['历史参考（收盘价，点线）']:[]),...(opened.length?['双边开仓已确认']:[]),...(missed.length?['触线未开仓']:[]),...(attempted.length?['开仓触发／未完成']:[]),...(unconfirmed.length?['开仓待确认／未配平']:[]),...(closed.length?['策略平仓']:[])];
+    const legendNames=[...(midpoint?['中间价差（参考）','可成交价差带']:[]),...(showEntry?[entryName]:[]),...(showExit?[exitName]:[]),...dynamicLegendNames,...(referenceLines.length?['历史参考（收盘价，点线）']:[]),...(opened.length?['双边开仓已确认']:[]),...(missed.length?['触线未开仓']:[]),...(attempted.length?['开仓触发／未完成']:[]),...(unconfirmed.length?['开仓待确认／未配平']:[]),...(deferred.length?['止盈触发后暂缓']:[]),...(closed.length?['策略平仓']:[])];
     if(midpoint&&closing)legendNames.unshift(view.names[closing]);
     const legend={top:5,type:'scroll',data:legendNames.map(name=>name==='可成交价差带'?{name,icon:'roundRect',itemStyle:{color:'#cbdfe9',opacity:1},lineStyle:{opacity:0}}:name)};
     const stroke=(field,type)=>({width:closing===field?3:2,opacity:closing&&closing!==field ? .45 : 1,type:closing===field?'solid':type});
@@ -1808,6 +1841,8 @@
       {id:'missed-touch',name:'触线未开仓',type:'scatter',symbol:'circle',symbolSize:9,itemStyle:{color:'#d99a22',borderColor:'#fff',borderWidth:1},data:missed},
       {id:'open-attempt',name:'开仓触发／未完成',type:'scatter',symbol:'emptyCircle',symbolSize:12,itemStyle:{color:'#be4040'},data:attempted},
       {id:'open-unconfirmed',name:'开仓待确认／未配平',type:'scatter',symbol:'emptyRect',symbolSize:12,itemStyle:{color:'#c48b2b'},data:unconfirmed},
+      {id:'exit-deferred',name:'止盈触发后暂缓',type:'scatter',symbol:'triangle',symbolRotate:180,symbolSize:14,z:6,itemStyle:{color:'#e77314',borderColor:'#fff',borderWidth:1},data:deferred,
+        tooltip:{trigger:'item',confine:true,formatter:p=>escape(dateTime(p.value[0]))+'<br>止盈触发后暂缓 '+escape(p.data.name)+'<br>'+escape(p.data.detail).split(' · ').join('<br>')}},
       {id:'close',name:'策略平仓',type:'scatter',symbol:'diamond',symbolSize:12,itemStyle:{color:'#2862a6'},data:closed}
     ]},{notMerge:true,lazyUpdate:true});
   }

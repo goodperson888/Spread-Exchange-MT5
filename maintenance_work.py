@@ -1,10 +1,18 @@
 """Cost calculations on an isolated observation; no execution or connection lifecycle."""
 import math
+import cost_checks
 import time
 from trading_config import pair_key
+from pair_instruments import reverse_pair
 from opening_costs import number as cost_number
 
 def now_ms(): return int(time.time()*1000)
+
+
+def costs_due(group, now):
+    if group.get('imported'):
+        return now-group.get('import_cost_check_ms',0)>=60000
+    return now-group.get('cost_check_ms',0)>=group.get('cost_checks',{}).get('retry_ms',60000)
 
 
 class MaintenanceWork:
@@ -50,6 +58,11 @@ class MaintenanceWork:
             raise ValueError('MT5 原订单成交数量或价格不一致')
         return result['fee'],result['swap']
 
+    def _income(self, group, start, end):
+        if group.get('pair',{}).get('exchange')=='lighter' and reverse_pair(group):
+            return self.binance.income(group['symbol'],start,end,side='long')
+        return self.binance.income(group['symbol'],start,end)
+
     def _update_live_carry(self, positions, refresh_funding=True):
         if self.config['execution']['mode']!='live': return
         active=self.engine.active();orders=self.engine.state['orders']
@@ -74,12 +87,16 @@ class MaintenanceWork:
         if not refresh_funding or not active or time.monotonic()-self._last_carry_refresh<60: return
         try:
             start=min(g['opened_ms'] for g in active);end=now_ms()
-            rows=self.binance.income(self.config['symbol'],start,end)
+            # Refuse to allocate a single direction's payments to a mixed snapshot.
+            if self.config.get('pair',{}).get('exchange')=='lighter' and len({reverse_pair(g) for g in active})>1:
+                raise ValueError('Lighter 资金费方向待确认')
+            rows=self._income(active[0],start,end)
             for group in active: group['live_binance_funding_usd']=0
             for item in rows:
                 if item.get('incomeType')!='FUNDING_FEE': continue
                 at=int(item.get('time',0));peers=[g for g in getattr(self, 'funding_peers', self.engine.state['groups'])
                     if g.get('mode')=='live' and g.get('symbol')==self.config['symbol']
+                    and g.get('key')==active[0].get('key') and reverse_pair(g)==reverse_pair(active[0])
                     and g.get('open_binance') is not None and g['opened_ms']<=at<=g.get('closed_ms',at)]
                 total=sum(float(g.get('qty',0)) for g in peers)
                 if not total: continue
@@ -94,6 +111,56 @@ class MaintenanceWork:
         except Exception as exc:
             self.market_meta['carry_warning']='实盘持仓费更新待重试：'+str(exc)
             self._last_carry_refresh=time.monotonic()
+
+    def _closed_mt5(self, group, by_id, fees, swaps):
+        mt5_orders = [o for o in by_id.values() if o['leg']=='mt5' and o['result'].get('qty',0)>0]
+        deals = self.terminal.call('history', start_ms=group['opened_ms'] - 60000) if any(o.get('source')!='external' for o in mt5_orders) else []
+        mt_swap = 0
+        for order in mt5_orders:
+            if order.get('source')=='external':
+                if not order.get('external_deal_ids') or not math.isfinite(order['result']['fee']):
+                    raise ValueError('外部成交费用记录待核验')
+                fees[order['id']] = order['result']['fee']
+                mt_swap += order['result'].get('swap',0)
+                continue
+            rows = [x for x in deals if x.get('comment') == order['id']]
+            incomplete=group.get('pair',{}).get('exchange')=='lighter' and any(
+                any(row.get(k) is None for k in ('fee','commission','swap')) for row in rows)
+            if not rows or incomplete or abs(sum(cost_number(x.get('volume',0))*group['contract'] for x in rows)-order['result']['qty'])>1e-7:
+                if self.config['mt5']['adapter']!='native':
+                    raise ValueError('MT5 成交费用记录尚未完整返回')
+                # Broker-rewritten comments are not ownership evidence.
+                # Reuse the native exact-order/terminal-volume verifier
+                # on this isolated read-only maintenance worker.
+                fees[order['id']],swaps[order['id']]=self._native_order_costs(order)
+            else:
+                fees[order['id']] = -sum(float(x.get('commission', 0)) + float(x.get('fee', 0)) for x in rows)
+                swaps[order['id']]=sum(float(x.get('swap', 0)) for x in rows)
+            mt_swap += swaps[order['id']]
+
+        return cost_number(mt_swap)
+
+    def _closed_funding(self, group):
+        # Funding is reported for the whole symbol position. Allocate
+        # each event by group quantity among all groups alive then, so
+        # overlapping groups do not each claim the full account fee.
+        window_start = group['opened_ms']
+        window_end = group['closed_ms'] + 1000
+        income = self._income(group, window_start, window_end)
+        funding = 0
+        for item in income:
+            if item.get('incomeType') == 'FUNDING_FEE':
+                fee_time = item.get('time', 0)
+                if window_start <= fee_time <= group['closed_ms']:
+                    peers = [x for x in getattr(self, 'funding_peers', self.engine.state['groups'])
+                             if x.get('mode') == 'live' and x.get('symbol') == group['symbol'] and x.get('key') == group.get('key')
+                             and reverse_pair(x)==reverse_pair(group) and x.get('open_binance') is not None
+                             and x['opened_ms'] <= fee_time <= x.get('closed_ms', fee_time)]
+                    total_qty = sum(float(x.get('qty', 0)) for x in peers)
+                    share = float(group['qty']) / total_qty if total_qty else 1
+                    funding += float(item.get('income', 0)) * share
+
+        return cost_number(funding)
 
     def _verify_closed_costs(self):
         """Replace estimates with broker deal records after a completed live group.
@@ -127,9 +194,12 @@ class MaintenanceWork:
                 continue
             if group['status'] != 'closed' or group.get('costs_verified'):
                 continue
-            if now_ms()-group.get('cost_check_ms',0)<60000:
+            if group.get('flat_archive') or not costs_due(group, now_ms()):
                 continue
             group['cost_check_ms']=now_ms()
+            if group.get('pair',{}).get('exchange')=='lighter':
+                self._verify_lighter_costs(group)
+                continue
             try:
                 by_id = {o['id']: o for o in self.engine.state['orders'] if o['group'] == group['id']}
                 fees = {};swaps = {}
@@ -152,50 +222,10 @@ class MaintenanceWork:
                     if not fills or abs(sum(float(x.get('qty',0)) for x in fills)-order['result']['qty'])>1e-7:
                         raise ValueError('币安成交费用记录尚未完整返回')
                     fees[order['id']] = self.binance.commissions_usdt(fills)
-                mt5_orders = [o for o in by_id.values() if o['leg']=='mt5' and o['result'].get('qty',0)>0]
                 group['cost_verification_stage']='mt5_fees'
-                deals = self.terminal.call('history', start_ms=group['opened_ms'] - 60000) if mt5_orders else []
-                mt_swap = 0
-                for order in mt5_orders:
-                    if order.get('source')=='external':
-                        if not order.get('external_deal_ids') or not math.isfinite(order['result']['fee']):
-                            raise ValueError('外部成交费用记录待核验')
-                        fees[order['id']] = order['result']['fee']
-                        mt_swap += order['result'].get('swap',0)
-                        continue
-                    rows = [x for x in deals if x.get('comment') == order['id']]
-                    if not rows or abs(sum(float(x.get('volume',0))*group['contract'] for x in rows)-order['result']['qty'])>1e-7:
-                        if self.config['mt5']['adapter']!='native':
-                            raise ValueError('MT5 成交费用记录尚未完整返回')
-                        # Broker-rewritten comments are not ownership evidence.
-                        # Reuse the native exact-order/terminal-volume verifier
-                        # on this isolated read-only maintenance worker.
-                        fees[order['id']],swaps[order['id']]=self._native_order_costs(order)
-                    else:
-                        fees[order['id']] = -sum(float(x.get('commission', 0)) + float(x.get('fee', 0)) for x in rows)
-                        swaps[order['id']]=sum(float(x.get('swap', 0)) for x in rows)
-                    mt_swap += swaps[order['id']]
-
-                # Funding is reported for the whole symbol position. Allocate
-                # each event by group quantity among all groups alive then, so
-                # overlapping groups do not each claim the full account fee.
-                window_start = group['opened_ms']
-                window_end = group['closed_ms'] + 1000
+                mt_swap = self._closed_mt5(group, by_id, fees, swaps)
                 group['cost_verification_stage']='binance_funding'
-                income = self.binance.income(group['symbol'], window_start, window_end)
-                funding = 0
-                for item in income:
-                    if item.get('incomeType') == 'FUNDING_FEE':
-                        fee_time = item.get('time', 0)
-                        if window_start <= fee_time <= window_end:
-                            peers = [x for x in getattr(self, 'funding_peers', self.engine.state['groups'])
-                                     if x.get('mode') == 'live' and x.get('symbol') == group['symbol']
-                                     and x.get('open_binance') is not None
-                                     and x['opened_ms'] <= fee_time <= x.get('closed_ms', fee_time)]
-                            total_qty = sum(float(x.get('qty', 0)) for x in peers)
-                            share = float(group['qty']) / total_qty if total_qty else 1
-                            funding += float(item.get('income', 0)) * share
-
+                funding = self._closed_funding(group)
                 if not all(math.isfinite(x) for x in (*fees.values(),mt_swap,funding)):
                     raise ValueError('成交费用记录包含无效数字')
                 # Publish only a complete set. A delayed MT5/funding record
@@ -219,6 +249,77 @@ class MaintenanceWork:
                 group['cost_verification_error'] = str(exc)
                 self.engine.save('cost_verification_pending', {'group': group['id']})
 
+    def _verify_lighter_costs(self, group):
+        orders={o['id']:o for o in self.engine.state['orders'] if o['group']==group['id']}
+        previous=group.get('cost_checks',{})
+        checks=dict(attempts=previous.get('attempts',0)+1, verified_orders=0, total_orders=0,
+                    fallback_orders=0, binance_fees='verified')
+        recent=None
+        for order in orders.values():
+            saved=order['result']
+            if order['leg']!='binance' or saved.get('qty',0)<=0: continue
+            checks['total_orders']+=1
+            try:
+                if not saved.get('history_fee_verified'):
+                    ticket=saved.get('ticket')
+                    if not ticket: raise cost_checks.Pending('MISSING_TICKET')
+                    symbol=order['symbol']
+                    try:
+                        rows=self.binance.trades(symbol,ticket)
+                        fee=cost_checks.checked_fee(order,rows,self.binance.commissions_usdt)
+                    except cost_checks.Pending as exc:
+                        # One bounded account page per group. Never infer ownership
+                        # from a nearby timestamp, matching price or account fee rate.
+                        if str(exc) not in ('NO_FILLS','INCOMPLETE_FILLS','FEE_FIELDS_MISSING'): raise
+                        if recent is None:
+                            recent=[]
+                            rows=self.binance.recent_fills(symbol)
+                            if isinstance(rows,list): recent=rows
+                        matches=[r for r in recent if str(r['orderId'])==str(ticket)]
+                        if not matches: raise
+                        fee=cost_checks.checked_fee(order,matches,self.binance.commissions_usdt)
+                        saved['fee_history_source']='account'
+                    saved.update(fee=fee,fee_verified=True,history_fee_verified=True)
+                    saved.pop('fee_pending_reason',None)
+                checks['verified_orders']+=1
+                if saved.get('fee_history_source')=='account': checks['fallback_orders']+=1
+            except Exception as exc:
+                code=cost_checks.failure(exc)
+                saved['fee_pending_reason']=code
+                if checks['binance_fees']=='verified': checks['binance_fees']=code
+
+        try:
+            if previous.get('mt5_fees')!='verified':
+                fees={}; swaps={}
+                swap=self._closed_mt5(group,orders,fees,swaps)
+                for value in (*fees.values(),*swaps.values()): cost_number(value)
+                for oid,fee in fees.items():
+                    saved=orders[oid]['result']
+                    saved.update(fee=fee,fee_verified=True)
+                    if oid in swaps: saved['swap']=swaps[oid]
+                group['mt5_swap_usd']=swap
+            checks['mt5_fees']='verified'
+        except Exception as exc:
+            checks['mt5_fees']=cost_checks.failure(exc,'MT5_HISTORY_PENDING')
+        try:
+            if previous.get('binance_funding')!='verified':
+                group['binance_funding_usd']=cost_number(self._closed_funding(group)*group['costs']['usdt_usd'])
+            checks['binance_funding']='verified'
+        except Exception as exc:
+            checks['binance_funding']=cost_checks.failure(exc,'FUNDING_PENDING')
+
+        pending=next((key for key in cost_checks.STAGES if checks[key]!='verified'),None)
+        group.update(cost_checks=checks,costs_verified=pending is None,cost_verification_stage=pending or 'verified')
+        if pending:
+            group['cost_verification_error']=checks[pending]
+            checks['retry_ms']=min(1800000,60000*2**min(5,checks['attempts']-1))
+        else:
+            group.pop('cost_verification_error',None)
+            group['carry_usd']=group['mt5_swap_usd']+group['binance_funding_usd']
+        group['valuation']=self.engine.valuation(group,self.quote)
+        self.engine.save('cost_verification_pending' if pending else 'costs_verified',
+                         dict(group=group['id'],net=group['valuation']['net'],cost_checks=checks))
+
     def _verify_import_costs(self, group):
         """Verify trades sent after adoption, while retaining the explicit original cost estimates."""
         orders=[o for o in self.engine.state['orders'] if o['group']==group['id'] and o['action']=='close']
@@ -238,7 +339,7 @@ class MaintenanceWork:
                 o['result']['swap']=sum(float(d.get('swap',0)) for d in rows)
         group['live_mt5_swap_usd']=sum(o['result'].get('swap',0) for o in orders if o['leg']=='mt5')
         funding=0
-        for item in self.binance.income(group['symbol'],group['opened_ms'],group['closed_ms']+1000):
+        for item in self._income(group,group['opened_ms'],group['closed_ms']+1000):
             at=int(item.get('time',0))
             if item.get('incomeType')!='FUNDING_FEE' or not group['opened_ms']<=at<=group['closed_ms']: continue
             peers=[g for g in getattr(self, 'funding_peers', self.engine.state['groups']) if g.get('mode')=='live' and g['symbol']==group['symbol']

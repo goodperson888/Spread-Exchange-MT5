@@ -3,7 +3,7 @@ import copy
 import math
 import threading
 import time
-from maintenance_work import MaintenanceWork
+from maintenance_work import MaintenanceWork, costs_due
 from pipeline_diagnostics import acquire_lock
 from trading_config import pair_key
 from trading_engine import Engine
@@ -12,7 +12,7 @@ import exchange_fee_reference
 
 
 def peers(state):
-    return [{k:g[k] for k in ('id', 'key', 'mode', 'symbol', 'opened_ms', 'closed_ms', 'qty', 'open_binance') if k in g}
+    return [{k:g[k] for k in ('id', 'key', 'mode', 'symbol', 'opened_ms', 'closed_ms', 'qty', 'open_binance', 'direction') if k in g}
             for g in state['groups']]
 
 
@@ -76,7 +76,7 @@ class MaintenanceMonitor:
                     and g.get('key')==pair_key(r.config) and g['status']=='closed'
                     and not g.get('flat_archive')
                     and not g.get('import_closing_costs_checked' if g.get('imported') else 'costs_verified')
-                    and int(time.time()*1000)-g.get('import_cost_check_ms' if g.get('imported') else 'cost_check_ms', 0)>=60000]
+                    and costs_due(g, int(time.time()*1000))]
             target = min(eligible, key=lambda g:g.get('import_cost_check_ms' if g.get('imported') else 'cost_check_ms', 0)) if eligible else None
             if kind=='costs' and (r.config['execution']['mode']!='live' or target is None): return None
             if kind=='fx' and not r.config['costs']['usdt_usd_auto']: return None
@@ -136,7 +136,13 @@ class MaintenanceMonitor:
                 work = MaintenanceWork()
                 work.config, work.quote = capture['config'], capture['quote']
                 work.binance = self.client
-                work.terminal = self._terminal('costs') if kind=='costs' else None
+                work.terminal = None
+                if kind=='costs':
+                    group=capture['state']['groups'][0]
+                    if group.get('cost_checks',{}).get('mt5_fees')!='verified':
+                        try: work.terminal = self._terminal('costs')
+                        except Exception:
+                            if group.get('pair',{}).get('exchange')!='lighter' or group.get('imported'): raise
                 work.market_meta = {}
                 work._last_carry_refresh = -float('inf')
                 work.funding_peers = capture['peers']
@@ -225,17 +231,19 @@ class MaintenanceMonitor:
                 before_group, before_orders = copy.deepcopy(group), copy.deepcopy(orders)
                 success = result['event'] in ('costs_verified', 'adoption_closing_costs_checked')
                 fields = ('cost_check_ms', 'import_cost_check_ms', 'cost_verification_error', 'cost_verification_stage')
-                if success: fields += ('costs_verified', 'mt5_swap_usd', 'binance_funding_usd', 'carry_usd',
+                partial = bool(source.get('cost_checks')) and not group.get('imported')
+                if partial: fields += ('cost_checks',)
+                if success or partial: fields += ('costs_verified', 'mt5_swap_usd', 'binance_funding_usd', 'carry_usd',
                     'live_mt5_swap_usd', 'live_binance_funding_usd', 'import_closing_costs_checked')
                 try:
                     for key in fields:
                         if key in source: group[key] = source[key]
                         else: group.pop(key, None)
-                    if success:
-                        group.pop('cost_verification_error', None)
+                    if success or partial:
+                        if success: group.pop('cost_verification_error', None)
                         by_id = {o['id']:o for o in result['state']['orders']}
                         for order in orders:
-                            for key in ('fee', 'fee_verified', 'swap'):
+                            for key in ('fee', 'fee_verified', 'swap', 'history_fee_verified', 'fee_history_source', 'fee_pending_reason'):
                                 if key in by_id[order['id']]['result']: order['result'][key] = by_id[order['id']]['result'][key]
                             if order['result'].get('fee_verified') is True:order['result'].pop('fee_pending_reason',None)
                         group['valuation'] = r.engine.valuation(group, r.quote)

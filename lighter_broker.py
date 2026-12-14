@@ -242,7 +242,7 @@ class SDKSession:
             # A timed-out send may already be accepted. Leave it owned and
             # serialized until its bounded SDK request finishes; never resend.
             if not mutation:future.cancel()
-            if not mutation and getattr(exc,'code',None)=='LIGHTER_RATE_LIMIT': raise
+            if not mutation and getattr(exc,'code',None) in ('LIGHTER_RATE_LIMIT','SDK_SCHEMA','HISTORY_HTTP_ERROR'): raise
             timed_out=isinstance(exc,(TimeoutError,asyncio.TimeoutError,FutureTimeout))
             raise ApiError('TIMEOUT' if timed_out else 'LIGHTER_REQUEST','Lighter 请求未确认，请等待账户及订单核对',
                 uncertain=mutation,kind='timeout' if timed_out else None) from None
@@ -279,7 +279,7 @@ class SDKSession:
             self.budget.take()
             await asyncio.wait_for(self.sdk.nonce_manager.async_hard_refresh_nonce(self.key_index),5)
 
-    async def pages(self,method,params,field,max_pages=20,priority=False,background=False):
+    async def pages(self,method,params,field,max_pages=20,priority=False,background=False,first_page_only=False):
         rows=[];cursor=None
         for _ in range(max_pages):
             args=dict(params,authorization=self.auth(),account_index=self.account,_request_timeout=5)
@@ -291,12 +291,18 @@ class SDKSession:
             self.budget.take(priority,background=background)
             try:response=as_dict(await getattr(api,method)(**args))
             except Exception as exc:
-                if getattr(exc,'status',None)==429:self.budget.backoff()
+                if getattr(exc,'status',None)==429:
+                    self.budget.backoff()
+                    if method=='trades': raise ApiError('LIGHTER_RATE_LIMIT','Lighter 历史查询限流') from None
+                if method=='trades' and type(exc).__name__=='ValidationError':
+                    raise ApiError('SDK_SCHEMA','Lighter 历史成交字段与 SDK 不匹配') from None
+                if method=='trades' and getattr(exc,'status',None):
+                    raise ApiError('HISTORY_HTTP_ERROR','Lighter 历史查询请求失败') from None
                 raise
             if response.get('code')!=200 or not isinstance(response.get(field),list):
                 raise ValueError('Lighter 账户历史返回不完整')
             rows.extend(response[field]);cursor=response.get('next_cursor')
-            if not cursor:return rows
+            if first_page_only or not cursor:return rows
         raise ValueError('Lighter 历史超过单次核验范围，请缩小查询范围')
 
     async def active(self,market,priority=False,background=False):
@@ -850,10 +856,18 @@ class Lighter:
 
     def trades(self,symbol,ticket):
         session=self.sdk();rows=session.call(session.pages('trades',dict(market_id=self.spec(symbol)['market_id'],
-            order_index=int(ticket),sort_by='timestamp',sort_dir='desc',limit=100),'trades'))
+            order_index=int(ticket),sort_by='timestamp',sort_dir='desc',aggregate=False,limit=100),'trades'))
         result=self.normalized_trades(symbol,rows)
         if any(str(r['orderId'])!=str(ticket) for r in result):raise ValueError('Lighter 成交订单 ID 不匹配')
         return result
+
+    def recent_fills(self,symbol):
+        # Supplemental read only. The caller still checks exact order and fill totals.
+        session=self.sdk()
+        rows=session.call(session.pages('trades',dict(market_id=self.spec(symbol)['market_id'],
+            sort_by='timestamp',sort_dir='desc',aggregate=False,limit=100),'trades',
+            background=True,first_page_only=True))
+        return self.normalized_trades(symbol,rows)
 
     def trade_history(self,symbol,start,end):
         session=self.sdk();rows=session.call(session.pages('trades',dict(market_id=self.spec(symbol)['market_id'],
@@ -866,11 +880,12 @@ class Lighter:
             raise ValueError('Lighter 实际成交手续费尚未核验，保留原估算')
         return sum(float(r['commission']) for r in fills)
 
-    def income(self,symbol,start,end):
+    def income(self,symbol,start,end,*,side='short'):
+        if side not in ('short','long'):raise ValueError('Lighter 资金费方向无效')
         market=self.spec(symbol)['market_id']
         # PositionFunding timestamps are Unix seconds; the application uses ms.
         # Query a covering seconds window and filter exact boundaries locally.
-        session=self.sdk();rows=session.call(session.pages('position_funding',dict(market_ids=[market],side='short',
+        session=self.sdk();rows=session.call(session.pages('position_funding',dict(market_ids=[market],side=side,
             start_timestamp=int(start)//1000,end_timestamp=int(end)//1000+1,limit=100),'position_fundings'))
         result=[]
         for r in rows:

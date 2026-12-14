@@ -138,6 +138,68 @@ class MaintenanceTests(unittest.TestCase):
         self.run_blocked('fx', self.client.usdt_usd, self.assert_strategy_free)
         self.assertEqual(self.c['costs']['usdt_usd'], .999)
 
+    def lighter_closed_orders(self):
+        from trading_config import pair_key
+        self.fee_mode()
+        self.g.update(key=pair_key(self.c),pair=self.c['pair'])
+        orders=[o for o in self.e.state['orders'] if o['leg']=='binance']
+        fills={}
+        for i,o in enumerate(orders):
+            ticket=str(i+100);o['result']['ticket']=ticket
+            fills[ticket]=[dict(id=str(i+1),orderId=ticket,symbol=o['symbol'],side='SELL' if i==0 else 'BUY',
+                price=o['result']['price'],qty=2,positionSide='BOTH',commission=0,commissionAsset='USDC')]
+        self.client.trades.side_effect=lambda symbol,ticket:fills[ticket]
+        return fills
+
+    def test_lighter_partial_costs_persist_and_only_missing_order_retries(self):
+        from execution_diagnostics import build_report
+        fills=self.lighter_closed_orders();fills['101'][0]['commission']=None
+        self.client.income.return_value=[dict(incomeType='FUNDING_FEE',time=self.g['opened_ms'],income='.25')]
+        self.assertTrue(self.monitor.step('costs'))
+        saved=self.store.load()['groups'][0]
+        self.assertFalse(saved['costs_verified']);self.assertEqual(saved['cost_checks']['verified_orders'],1)
+        self.assertEqual(saved['cost_checks']['binance_fees'],'FEE_FIELDS_MISSING')
+        self.assertEqual(saved['cost_checks']['mt5_fees'],'verified')
+        self.assertAlmostEqual(saved['valuation']['binance_funding'],.25*self.g['costs']['usdt_usd'])
+        self.assertIsNone(self.monitor.capture('costs'))
+        self.g['cost_check_ms']=0;self.assertTrue(self.monitor.step('costs'))
+        self.assertEqual(self.g['cost_checks']['retry_ms'],120000)
+        self.assertEqual(build_report(self.e.state,self.store.events())['groups'][0]['cost_checks']['verified_orders'],1)
+        fills['101'][0]['commission']=0
+        self.g['cost_check_ms']=0;self.assertTrue(self.monitor.step('costs'))
+        self.assertTrue(self.g['costs_verified']);self.assertAlmostEqual(self.g['valuation']['fees'],.24)
+        self.assertEqual([x.args[1] for x in self.client.trades.call_args_list],['100','101','101','101'])
+        self.assertEqual(self.history.call.call_count,1);self.assertEqual(self.client.income.call_count,1)
+        self.assertNotIn('fee_pending_reason',self.store.load()['orders'][-1]['result'])
+
+    def test_reverse_lighter_funding_excludes_payments_after_close(self):
+        fills=self.lighter_closed_orders();self.g['direction']='reverse'
+        for o in self.e.state['orders']:
+            if o['leg']=='binance':
+                o['position_side']='LONG'
+                fills[o['result']['ticket']][0]['side']='BUY' if o['action']=='open' else 'SELL'
+        end=self.g['closed_ms']
+        self.client.income.return_value=[dict(incomeType='FUNDING_FEE',time=end,income='-.25'),
+                                         dict(incomeType='FUNDING_FEE',time=end+1,income='22')]
+        self.assertTrue(self.monitor.step('costs'))
+        self.assertEqual(self.client.income.call_args.kwargs,dict(side='long'))
+        self.assertTrue(self.g['costs_verified'])
+        self.assertAlmostEqual(self.g['valuation']['binance_funding'],-.25*self.g['costs']['usdt_usd'])
+
+    def test_lighter_fallback_matches_original_order_and_rejects_bad_average(self):
+        fills=self.lighter_closed_orders()
+        class History:
+            trades=Mock(return_value=[])
+            recent_fills=Mock(return_value=[dict(fills['100'][0],orderId='other'),fills['100'][0],dict(fills['101'][0],price=123)])
+            commissions_usdt=self.client.commissions_usdt
+            income=Mock(side_effect=TimeoutError('private'))
+        self.monitor.client=History()
+        self.assertTrue(self.monitor.step('costs'))
+        checks=self.g['cost_checks']
+        self.assertEqual(checks['fallback_orders'],1);self.assertEqual(checks['binance_fees'],'PRICE_MISMATCH')
+        self.assertEqual(checks['binance_funding'],'TIMEOUT');self.assertNotIn('private',str(checks))
+        self.assertFalse(self.g['costs_verified']);History.recent_fills.assert_called_once()
+
     def test_slow_history_does_not_block_strategy_or_account_lane(self):
         def continuation():
             self.assert_strategy_free()

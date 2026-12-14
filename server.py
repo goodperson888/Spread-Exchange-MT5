@@ -110,6 +110,8 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
         register_runtime_lock(self.lock)
         self.store = Store(TRADING_DB_PATH)
         self.engine = Engine(self.store, PaperBroker())
+        from execution_dispatch import warm_dispatch_pool
+        self.engine.dispatch_pool = warm_dispatch_pool()
         self.latency = PROCESS_LATENCY
         self.engine.latency = self.latency
         self.engine.exit_observations = PROCESS_EXIT_OBSERVATIONS
@@ -155,6 +157,8 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
 
     def close(self):
         self.stop_event.set()
+        pool=getattr(self.engine,'dispatch_pool',None)
+        if pool: pool.shutdown(wait=True)
         if getattr(self,'reference_history',None): self.reference_history.close()
         self.market_wake.set()
         if self.maintenance: self.maintenance.close()

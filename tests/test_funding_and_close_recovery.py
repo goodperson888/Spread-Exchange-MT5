@@ -46,6 +46,12 @@ class FundingBoundaryTests(unittest.TestCase):
         session.pages.assert_called_once_with('position_funding',dict(market_ids=[92],side='short',
             start_timestamp=start//1000,end_timestamp=end//1000+1,limit=100),'position_fundings')
 
+    def test_lighter_long_funding_queries_the_long_side(self):
+        client=Lighter({});client.spec=Mock(return_value=dict(market_id=92))
+        session=Mock();session.call.return_value=[];client.sdk=Mock(return_value=session)
+        client.income('PAXG',1796110340517,1796114000000,side='long')
+        self.assertEqual(session.pages.call_args.args[1]['side'],'long')
+
     def test_mismatched_market_and_nonfinite_changes_cannot_look_like_zero_funding(self):
         for row in (dict(market_id=1,timestamp=1796110400,change='.51'),
                     dict(market_id=92,timestamp=1796110400,change='NaN')):

@@ -122,6 +122,31 @@ class DepthEngineTests(unittest.TestCase):
         self.assertEqual(report['groups'][0]['liquidity_open']['fee_basis']['state'],'manual')
         self.assertNotIn('PRIVATE',str(report))
 
+    def test_profit_recheck_records_executable_depth_and_sends_nothing_after_reversal(self):
+        g=self.open();self.e.pause();signal=quote(self.c,bid=4302,ask=4302.1)
+        worse=quote(self.c,bid=4305,ask=4305.1)
+        self.e.close_quote_provider=lambda:worse
+        self.e.depth_provider.side_effect=[book(signal),book(worse)]
+        self.e.tick(self.c,self.plan,signal)
+        self.assertEqual(g['status'],'open');self.assertEqual(len(self.e.state['orders']),2)
+        report=build_report(self.e.state,self.store.events())
+        marker=report['groups'][0]['deferred_exits'][0]
+        self.assertEqual(marker['code'],'RECHECK_TARGET')
+        self.assertLess(marker['signal_spread'],marker['target_spread'])
+        self.assertGreater(marker['recheck_spread'],worse['exit'])
+        self.assertLess(marker['buffered_net'],marker['recheck_net'])
+        self.assertEqual(report['events'][0]['data']['marker'],marker)
+
+    def test_lighter_profit_signal_and_intents_are_durable_before_warm_dispatch(self):
+        from execution_dispatch import warm_dispatch_pool
+        g=self.open();self.e.pause();self.q=quote(self.c,bid=4302,ask=4302.1)
+        self.e.dispatch_pool=warm_dispatch_pool();self.addCleanup(self.e.dispatch_pool.shutdown)
+        original=self.store.commit_many;self.store.commit_many=Mock(wraps=original)
+        self.e.tick(self.c,self.plan,self.q)
+        self.assertEqual(g['status'],'closed')
+        self.assertEqual([k for k,_ in self.store.commit_many.call_args.args[1]],['exit_signal','order_intent','order_intent'])
+        self.assertEqual(sum(e['kind']=='exit_signal' for e in self.store.events()),1)
+
     def blocked_profit(self):
         g=self.open();self.e.pause();self.q=quote(self.c,bid=4302,ask=4302.1)
         self.e.depth_provider.side_effect=lambda:book(self.q,asks=[(4302.1,.5)])
