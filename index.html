@@ -35,13 +35,15 @@
 <p id="entry-confirmation-progress" class="note" role="status"></p>
 <p id="exchange-fee-status" class="note" role="status" tabindex="0"></p>
 <p id="entry-evaluation-status" class="note" role="status" tabindex="0"></p>
+<details class="monitor-review" id="entry-checks"><summary>开仓检查 <span id="entry-check-summary">等待连接</span></summary><div id="entry-check-list" class="check-list"></div></details>
 <div class="chart-trading-layout">
 <div class="chart-trading-column">
 <div class="chart-wrap"><div id="spread-chart" class="chart" role="img" aria-label="入场与退出可成交价差历史折线图"></div><p id="chart-empty" class="chart-empty">连接后开始积累可成交价差历史。</p></div>
 <div id="manual-entry-preview" class="manual-entry-preview" aria-live="off"></div>
 </div>
 <aside class="chart-trade-panel" aria-labelledby="chart-trade-heading">
-<h3 id="chart-trade-heading">交易控制</h3>
+<h3 id="chart-trade-heading">交易控制 <span id="dispatch-label"></span></h3>
+<div id="execution-progress" role="status" hidden></div>
 <input id="control-mode" type="hidden" value="auto">
 <label for="trade-control-mode">开平仓模式</label>
 <select id="trade-control-mode"><option value="auto">全自动</option><option value="manual_entry">手动开仓＋自动平仓</option><option value="manual">全手动</option></select>
@@ -51,10 +53,19 @@
 <div class="manual-entry-actions"><button id="manual-open-forward" type="button" disabled>卖平台 A／买平台 B</button><button id="manual-open-reverse" type="button" disabled>买平台 A／卖平台 B</button></div>
 <p id="manual-entry-status" class="note" role="status">切换到手动开仓模式后使用；按当前报价执行，无需等待入场线。</p>
 <label for="manual-close-group">平仓范围</label><select id="manual-close-group"><option value="all">当前图表全部交易组</option></select>
+<div id="manual-close-preview" class="note" hidden></div>
 <button id="chart-manual-close" type="button" class="danger" disabled>平掉图表组合两腿</button>
 <p id="manual-trade-result" class="note" role="status" aria-live="polite"></p>
 <details class="manual-trade-help"><summary>执行与保护说明</summary><p class="note">手动开仓不等待入场线或连续报价确认，仍检查账户、保证金、手数、报价时效、盘口余量和滑点。已发订单持续核对；失败后的保护性减仓和已配置的强平保护仍有效。全手动模式关闭策略止盈、止损和超时退出。</p></details>
 </aside></div>
+<details class="monitor-review" id="speed-panel">
+<summary>执行速度 <span id="speed-summary">等待行情与成交记录</span></summary>
+<div class="speed-controls"><label>当前组合 <select id="speed-count"><option value="10">最近 10 组</option><option value="50">最近 50 组</option><option value="100">最近 100 组</option></select></label>
+<label>开仓方式 <select id="speed-dispatch"><option value="all">全部方式</option><option value="serial">串行开仓</option><option value="parallel">并发开仓</option></select></label></div>
+<p id="speed-quality" class="note"></p><p id="speed-coverage" class="note"></p>
+<div class="records-scroll"><table class="speed-table"><thead><tr><th>耗时（毫秒）</th><th>样本</th><th>平均</th><th>P95</th><th>最慢</th></tr></thead><tbody id="speed-rows"></tbody></table></div>
+<p class="note">仅统计当前组合与交易模式下的程序订单。平台请求含本地检查，双腿确认含后续核对。P95 表示 95% 样本不超过该耗时。缺少记录显示为 —。</p>
+</details>
 <p id="chart-scale-status" class="note"></p>
 <p id="chart-reference-status" class="note" role="status">本机数据不足时，连接后自动补取历史参考；收盘价参考不参与交易判断。</p><p id="chart-reference-stats" class="note reference-stats"></p><p id="chart-gaps" class="note" role="status"></p><p id="chart-coverage" class="note">本机高频记录保留 24 小时，更早数据按分钟归档并保留 30 天；历史保存在本机数据目录，清理浏览器缓存不会删除。</p>
 </section><details class="panel risk-shell"><summary>账户保证金与强平风险 <span id="risk-summary" class="note">等待连接</span></summary><section class="risk-panel" aria-labelledby="risk-heading">

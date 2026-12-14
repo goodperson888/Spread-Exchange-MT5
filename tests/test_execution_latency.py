@@ -210,6 +210,10 @@ class LatencyTests(unittest.TestCase):
                 stats = LatencyStats(); e.latency = stats
                 clock = [100.]
                 original_commit, original_submit = store.commit, e.broker.submit
+                original_batch=store.commit_many
+                def batch(state,events):
+                    clock[0]+=.01
+                    return original_batch(state,events)
                 def commit(*args):
                     clock[0] += .01
                     return original_commit(*args)
@@ -221,11 +225,13 @@ class LatencyTests(unittest.TestCase):
                               'lighter_sdk_send_ms':45,'lighter_send_wait_ms':46,'lighter_confirmation_wait_ms':3,'private':100})
                     return result
                 with patch.object(store, 'commit', side_effect=commit) as commits, \
+                     patch.object(store,'commit_many',side_effect=batch) as batches, \
                      patch.object(e.broker, 'submit', side_effect=submit), \
                      patch('trading_engine.time.monotonic', side_effect=lambda:clock[0]):
                     e.tick(c, dict(qty=2, lots=.02, contract=100), quote(c))
+                    self.assertEqual([[k for k,_ in call.args[1]] for call in batches.call_args_list],[['group_opening','order_intent']])
                     self.assertEqual([call.args[1] for call in commits.call_args_list],
-                        ['group_opening', 'order_intent', 'order_result', 'order_intent', 'order_result', 'group_opened'])
+                        ['order_result', 'order_intent', 'order_result', 'group_opened'])
                 phases = stats.snapshot()['phases']
                 self.assertEqual(phases['decision_ms']['median_ms'], 0)
                 self.assertEqual(phases['intent_journal_ms']['median_ms'], 10)

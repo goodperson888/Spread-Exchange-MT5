@@ -297,7 +297,7 @@ def build_report(state, events):
                     row['exit_decision']['confirmation']['ready']=decision['confirmation']['ready']
         for action in ('open','close'):
             if 'execution_'+action in g:
-                row['execution_'+action]=numbers(g['execution_'+action],'started_ms signal_time_ms signal_spread confirmed_ms elapsed_ms parallel_batches last_dispatch_gap_ms dispatch_gap_ms quote_to_execution_ms')
+                row['execution_'+action]=numbers(g['execution_'+action],'started_ms signal_time_ms signal_spread confirmed_ms elapsed_ms parallel_batches last_dispatch_gap_ms dispatch_gap_ms quote_to_execution_ms entry_preflight_ms entry_depth_ms entry_prepare_ms')
         if g.get('entry_dispatch') in ('serial','parallel'):row['entry_dispatch']=g['entry_dispatch']
         report['groups'].append(row)
     for o in orders:

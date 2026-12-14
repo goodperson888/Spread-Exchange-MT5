@@ -197,6 +197,18 @@ test('invalid leading middle and trailing quotes cannot appear as executable lin
  }
 });
 
+test('a short invalid tick does not shade the preceding valid period or conceal missing history',()=>{
+ const rows=[q(0),q(1000),q(2000),{...q(2900),valid:false},q(2910)];
+ const series=chartSeries(rows,86400000);
+ assert.deepEqual(series.gaps,[{start:2900,end:2910,reason:'报价无效或过期'}]);
+ assert.deepEqual(series.lines.map(x=>x.time_ms),[0,1000,2000,2900,2910]);
+ assert.equal(series.lines.at(-2).entry,null);
+ const paused=chartSeries([...rows.slice(0,3),{...q(60000),valid:false}],86400000);
+ assert.deepEqual(paused.gaps,[{start:2000,end:60000,reason:'本机采样缺失'},
+  {start:60000,end:60000,reason:'报价无效或过期',open:true}]);
+ assert.equal(paused.lines.at(-1).time_ms,60000);
+});
+
 test('detect gaps before thinning while retaining normal minute archive cadence',()=>{
  const rows=Array.from({length:7000},(_,i)=>q(i*1000+(i>=1000?600000:0)));
  const series=chartSeries(rows,30*86400000);
@@ -214,7 +226,7 @@ test('invalid chart interval keeps only the latest invalid sample diagnostic and
  const rows=[q(0),{...q(1000),valid:false,quote_health:first},
   {...q(2000),valid:false,quote_health:latest},q(3000)];
  const before=JSON.stringify(rows),series=chartSeries(rows,86400000);
- assert.deepEqual(series.gaps,[{start:0,end:3000,reason:'报价无效或过期',quote_health:{
+ assert.deepEqual(series.gaps,[{start:1000,end:3000,reason:'报价无效或过期',quote_health:{
   issues:['LOCAL_SKEW'],checked_ms:2000,a_age_ms:2500,b_age_ms:0,local_skew_ms:2500,
   max_quote_age_ms:3000,max_clock_skew_ms:2000}}]);
  assert.deepEqual(series.samples,[rows[0],rows[3]]);
@@ -229,7 +241,7 @@ test('malformed or absent health metadata does not fabricate a diagnostic for a 
   const series=chartSeries([q(0),{...q(1000),valid:false,quote_health:health},q(2000)],86400000);
   const gap=series.gaps[0];
   if(health?.issues?.[0]==='B_STALE')assert.deepEqual(gap.quote_health,{issues:['B_STALE']});
-  else assert.deepEqual(gap,{start:0,end:2000,reason:'报价无效或过期'});
+  else assert.deepEqual(gap,{start:1000,end:2000,reason:'报价无效或过期'});
  }
  const series=chartSeries([q(0),{...q(1000),valid:false,quote_health:{issues:['A_STALE']}},
   {...q(2000),valid:false},q(3000)],86400000);
@@ -299,4 +311,21 @@ test('reverse MT5 profit projection uses A bid and B ask with their own multipli
  assert.ok(Math.abs(v.gross-3.2)<1e-8);assert.ok(Math.abs(v.net-3.12)<1e-8);
  assert.ok(Math.abs(v.binance_pnl_usdt-3)<1e-8);assert.ok(Math.abs(v.mt5_pnl_usd-.2)<1e-8);
  assert.equal(group.valuation.gross,0);
+});
+
+test('speed windows isolate pair, mode and dispatch, count spread drift once and exclude external exits',()=>{
+ const {executionStats}=require('../quote-stream.js');
+ const g={id:'a',mode:'live',key:'pair',opened_ms:500,entry_dispatch:'serial',execution_open:{confirmed_ms:700,elapsed_ms:200,quote_to_execution_ms:13}};
+ const groups=[g,{...g,id:'b',mode:'paper'},{...g,id:'c',key:'other'},{...g,id:'d',entry_dispatch:'parallel'}];
+ const order={action:'open',group:'a',leg:'binance',dispatch_ms:520,execution_to_dispatch_ms:20,requested:1,result:{status:'done',qty:1,request_ms:130},spread_slippage:-.2};
+ const orders=[order,{...order,leg:'mt5',result:{status:'done',qty:1,request_ms:50}},
+  {...order,action:'close',source:'external'}, {...order,action:'close',leg:'mt5',result:{status:'done',qty:.6,request_ms:60}},
+  {...order,group:'b'},{...order,group:'c'},{...order,group:'d'}];
+ const stats=executionStats({groups,orders},'pair','live',10,'serial');
+ assert.equal(stats.count,1);assert.equal(stats.values.binance_open.samples,1);assert.equal(stats.values.mt5_open.p95,50);
+ assert.equal(stats.values.open.avg,200);assert.equal(stats.values.binance_close,undefined);
+ assert.equal(stats.partial,1);assert.equal(stats.terminal,3);assert.equal(stats.adverse,.2);
+ assert.equal(stats.values.open_signal.avg,33);assert.equal(stats.values.close_signal,undefined);
+ assert.equal(executionStats({groups:[{...g,status:'opening'}],orders:[order]},'pair','live').settled,0);
+ assert.equal(executionStats({groups,orders},'pair','live',10,'parallel').oneSided,1);
 });

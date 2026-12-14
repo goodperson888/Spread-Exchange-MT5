@@ -322,10 +322,19 @@ class SDKSession:
             if pushed in done and pushed.result() is not None:
                 evidence['confirmation_source']='private_push'
                 return pushed.result()
-            row=await rest
+            try:row=await rest
+            except Exception:
+                # The caller already bounds the initial confirmation window.
+                # A failed history read must not discard a concurrent fill.
+                if wait_empty:
+                    update=await pushed
+                    if update is not None:
+                        evidence['confirmation_source']='private_push'
+                        return update
+                raise
             # A temporarily empty REST history is not a final rejection.
             # Keep the private waiter alive within the caller's existing timeout.
-            if row is None and wait_empty:
+            if wait_empty and (row is None or row.get('status')=='open'):
                 update=await pushed
                 if update is not None:
                     evidence['confirmation_source']='private_push'
@@ -531,6 +540,10 @@ class Lighter:
         if not book['bids'] or not book['asks']:raise ValueError('Lighter 盘口为空')
         b,a=book['bids'][0],book['asks'][0]
         if b[0]>a[0]:raise ValueError('Lighter 盘口交叉')
+        # Replace the whole validated snapshot. Do not mix REST levels into
+        # the incremental WS book or advance its sequence/receipt clock.
+        self.rest_quote_book=(symbol,dict(received_ms=book['time_ms'],source='rest',
+            bids=tuple(map(tuple,book['bids'])),asks=tuple(map(tuple,book['asks']))))
         return dict(bid=b[0],ask=a[0],bid_qty=b[1],ask_qty=a[1],time_ms=book['time_ms'],
                     received_ms=book['time_ms'],time_basis='receipt_only')
 
@@ -736,6 +749,9 @@ class Lighter:
                 accepted=accepted.get('accepted',False)
             # Give the matching private push / REST history the remainder of
             # the original entry window; acceptance alone cannot hedge MT5.
+            if accepted and getattr(self,'on_accepted',None):
+                try:self.on_accepted(order)
+                except Exception:pass
             if accepted and plan['deadline']>time.monotonic():
                 try:
                     started=time.monotonic()
@@ -750,6 +766,16 @@ class Lighter:
         except Exception as exc:
             return measured(dict(status='unknown',qty=0,price=0,error_code='TIMEOUT' if getattr(exc,'kind',None)=='timeout' else 'NETWORK' if getattr(exc,'kind',None)=='network' else 'UNCONFIRMED',
                 error_kind=getattr(exc,'kind',None) or 'unknown',error='Lighter 下单回执未确认，等待按原订单 ID 核对'))
+
+    def cached_terminal(self,order,spec):
+        # Never initialize a session or make an API request on this path.
+        session=self.session
+        if not isinstance(session,SDKSession):return None
+        index=client_index(self.account,order['id'])
+        row=session.stream.order(spec['market_id'],index)
+        if row is None:return None
+        receipt=terminal_receipt(row,order_plan(order,spec),self.account,index)
+        if receipt['status']=='done':return dict(receipt,confirmation_source='private_cache')
 
     def query(self,order):
         session=None;plan=None;index=None;evidence={};started=time.monotonic()
@@ -946,10 +972,16 @@ class LighterBookTicker(BinanceBookTicker):
         with self.lock:
             if self.connection_state!='streaming': return None
             levels=self.levels;received=self.last_received_ms;offset=self.offset
+            cached=getattr(self,'_sorted_depth',None)
+            if cached and cached[0] is levels:return dict(cached[1])
         # Sorting outside the lock keeps quote publication independent.
-        return dict(bids=tuple((float(p),float(n)) for p,n in sorted(levels['bids'].items(),reverse=True)[:100]),
+        book=dict(bids=tuple((float(p),float(n)) for p,n in sorted(levels['bids'].items(),reverse=True)[:100]),
                     asks=tuple((float(p),float(n)) for p,n in sorted(levels['asks'].items())[:100]),
                     received_ms=received,offset=offset)
+        with self.lock:
+            if self.connection_state!='streaming':return None
+            if self.levels is levels:self._sorted_depth=(levels,book)
+        return dict(book)
 
     def interruption_snapshot(self):
         # Read only on export, never copy history into the per-quote status.

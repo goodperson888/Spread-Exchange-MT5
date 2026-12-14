@@ -133,26 +133,27 @@
       }
       return clean;
     };
-    const finishInvalid=end=>{
-      gaps.push({start:invalidStart,end,reason:'报价无效或过期',...(invalidHealth?{quote_health:invalidHealth}:{})});
+    const finishInvalid=(end,open=false)=>{
+      gaps.push({start:invalidStart,end,reason:'报价无效或过期',...(open?{open:true}:{}),...(invalidHealth?{quote_health:invalidHealth}:{})});
       invalidStart=null;invalidHealth=null;
     };
     const cadence=row=>Number.isFinite(row?.sample_interval_ms)?Math.max(0,row.sample_interval_ms):0;
     for(const row of rows) {
-      if(row.valid===false) {invalidStart??=previous?.time_ms??row.time_ms;invalidHealth=health(row);continue;}
+      if(invalidStart===null&&previous&&row.time_ms-previous.time_ms>Math.max(tolerance,3*cadence(previous),3*cadence(row)))
+        gaps.push({start:previous.time_ms,end:row.time_ms,reason:'本机采样缺失'});
+      // Start shading at the first failed observation, never at the last good tick.
+      if(row.valid===false) {invalidStart??=row.time_ms;invalidHealth=health(row);continue;}
       if(invalidStart!==null)finishInvalid(row.time_ms);
-      else if(previous&&row.time_ms-previous.time_ms>Math.max(tolerance,3*cadence(previous),3*cadence(row)))gaps.push({start:previous.time_ms,end:row.time_ms,reason:'本机采样缺失'});
       valid.push(row);previous=row;
     }
-    if(invalidStart!==null)finishInvalid(rows.at(-1).time_ms);
+    if(invalidStart!==null)finishInvalid(rows.at(-1).time_ms,true);
     const samples=renderPoints(valid,windowMs,view),lines=[];let gapIndex=0;
+    const breakLine=gap=>lines.push({time_ms:gap.start+(gap.reason==='本机采样缺失'?1:0),entry:null,exit:null});
     for(const row of samples) {
-      while(gapIndex<gaps.length&&gaps[gapIndex].end<=row.time_ms){
-        const gap=gaps[gapIndex++];lines.push({time_ms:gap.start+1,entry:null,exit:null});
-      }
+      while(gapIndex<gaps.length&&gaps[gapIndex].end<=row.time_ms)breakLine(gaps[gapIndex++]);
       lines.push(row);
     }
-    if(gapIndex<gaps.length)lines.push({time_ms:gaps[gapIndex].start+1,entry:null,exit:null});
+    while(gapIndex<gaps.length)breakLine(gaps[gapIndex++]);
     return {samples,lines,gaps,tolerance};
   }
   // Display projection only; execution decisions remain in the backend.
@@ -238,7 +239,55 @@
     return {min:round(Math.floor((low-padding)/interval)*interval),
       max:round(Math.ceil((high+padding)/interval)*interval),interval,precision};
   }
-  const api={QuoteBuffer,ChartBuffer,renderPoints,chartSeries,referenceSeries,sameChartMarket,markGroups,chartAxisScale};
+  // Keep platform requests separate from pair timings and count a two-leg
+  // spread change once. Imported/external fills have no local dispatch clock.
+  function executionStats(state,key,mode,limit=10,dispatch='all') {
+    const orders=new Map(),values={},add=(name,x)=>{
+      if(Number.isFinite(x)&&x>=0)(values[name]??=[]).push(x);
+    };
+    for(const o of state?.orders||[]){
+      if(!orders.has(o.group))orders.set(o.group,[]);
+      orders.get(o.group).push(o);
+    }
+    const groups=(state?.groups||[]).filter(g=>key&&g.key===key&&g.mode===mode&&!g.imported&&
+      (dispatch==='all'||(g.entry_dispatch||orders.get(g.id)?.find(o=>o.action==='open')?.dispatch_mode)===dispatch))
+      .sort((a,b)=>b.opened_ms-a.opened_ms).slice(0,limit);
+    let partial=0,terminal=0,oneSided=0,settled=0,adverse=[];
+    for(const g of groups)for(const action of ['open','close']){
+      const all=(orders.get(g.id)||[]).filter(o=>o.action===action),t=g['execution_'+action]||{};
+      const rows=all.filter(o=>o.source!=='external'&&Number.isFinite(o.dispatch_ms)&&o.result?.submitted!==false);
+      if(!rows.length)continue;
+      for(const o of rows){
+        const r=o.result||{};
+        add(o.leg+'_'+action,r.request_ms);
+        add('journal',o.intent_journal_ms);
+        add('confirm',r.timings?.lighter_confirmation_wait_ms);
+        if(r.status==='done'&&o.requested>0&&Number.isFinite(r.qty)){
+          terminal++;if(r.qty>0&&r.qty+1e-8<o.requested)partial++;
+        }
+      }
+      const offsets=rows.map(o=>o.execution_to_dispatch_ms).filter(Number.isFinite);
+      if(offsets.length)add(action+'_dispatch',Math.min(...offsets));
+      if(offsets.length&&Number.isFinite(t.quote_to_execution_ms))add(action+'_signal',t.quote_to_execution_ms+Math.min(...offsets));
+      add(action+'_gap',action==='open'?t.dispatch_gap_ms:t.last_dispatch_gap_ms);
+      if(action==='open'){
+        for(const k of ['entry_preflight_ms','entry_depth_ms','entry_prepare_ms'])add(k,t[k]);
+        if(g.status!=='opening'&&all.length&&all.every(o=>o.result?.status==='done'&&Number.isFinite(o.result?.qty))){
+          settled++;if(new Set(all.filter(o=>o.result.qty>0).map(o=>o.leg)).size===1)oneSided++;
+        }
+      }
+      if(all.some(o=>o.source==='external')||new Set(rows.filter(o=>o.result?.qty>0).map(o=>o.leg)).size!==2)continue;
+      if(t.confirmed_ms)add(action,t.elapsed_ms);
+      const delta=rows.find(o=>Number.isFinite(o.spread_slippage))?.spread_slippage;
+      if(Number.isFinite(delta))adverse.push(Math.max(0,action==='open'?-delta:delta));
+    }
+    const mean=v=>v.reduce((sum,x)=>sum+x,0)/v.length;
+    for(const [k,v] of Object.entries(values)){
+      v.sort((a,b)=>a-b);values[k]={samples:v.length,avg:mean(v),p95:v[Math.ceil(.95*v.length)-1],max:v.at(-1)};
+    }
+    return {count:groups.length,values,partial,terminal,oneSided,settled,adverse:adverse.length?mean(adverse):null};
+  }
+  const api={QuoteBuffer,ChartBuffer,renderPoints,chartSeries,referenceSeries,sameChartMarket,markGroups,chartAxisScale,executionStats};
   if(typeof module!=='undefined')module.exports=api;
   else root.GoldPairQuotes=api;
 })(typeof window!=='undefined'?window:globalThis);

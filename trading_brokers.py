@@ -1145,6 +1145,10 @@ class LiveBroker:
     def query(self, order):
         return self.b.query(order) if order['leg']=='binance' else self.m.call('query',order=order)
 
+    def cached_terminal(self, order):
+        if order['leg']=='binance' and getattr(self.b,'name','')=='Lighter':
+            return self.b.cached_terminal(order,self.spec)
+
     def cancel(self, order):
         if order['leg']=='binance': return self.b.cancel(order)
 

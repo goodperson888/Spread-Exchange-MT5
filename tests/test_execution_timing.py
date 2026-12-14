@@ -61,7 +61,7 @@ class ExecutionTimingTests(unittest.TestCase):
 
     def test_stage_timers_reuse_existing_commits_and_intent_precedes_submit(self):
         e=Engine(self.store,PaperBroker());e.start(self.c)
-        with patch.object(self.store,'commit',wraps=self.store.commit) as commit:
+        with patch.object(self.store,'commit',wraps=self.store.commit) as commit, patch.object(self.store,'commit_many',wraps=self.store.commit_many) as batches:
             original=e.broker.submit
             def submit(order):
                 # Durable recovery intent must exist before touching a platform.
@@ -73,11 +73,43 @@ class ExecutionTimingTests(unittest.TestCase):
             e.broker.submit=submit
             e.tick(self.c,self.plan,quote(self.c))
             self.assertEqual([c.args[1] for c in commit.call_args_list],
-                ['group_opening','order_intent','order_result','order_intent','order_result','group_opened'])
+                ['order_result','order_intent','order_result','group_opened'])
+            self.assertEqual([[k for k,_ in call.args[1]] for call in batches.call_args_list],[['group_opening','order_intent']])
         for o in e.state['orders']:
             self.assertGreaterEqual(o['intent_journal_ms'],0)
             self.assertGreaterEqual(o['result']['response_received_ms'],o['dispatch_ms'])
         self.assertGreaterEqual(e.active()[0]['execution_open']['elapsed_ms'],0)
+
+    def test_serial_intent_failure_rolls_back_both_events_and_no_platform_call(self):
+        import sqlite3
+        e=Engine(self.store,PaperBroker());e.start(self.c);before=self.store.events()
+        self.store.db.execute("""CREATE TRIGGER reject_serial BEFORE INSERT ON events WHEN NEW.kind='order_intent'
+                               BEGIN SELECT RAISE(ABORT,'no space'); END""")
+        with patch.object(e.broker,'submit') as submit,self.assertRaises(sqlite3.IntegrityError):
+            e.open(self.c,self.plan,quote(self.c))
+        submit.assert_not_called();self.assertEqual(self.store.events(),before)
+        self.assertEqual(self.store.load()['groups'],[]);self.assertEqual(e.state['orders'],[])
+        self.assertFalse(e.state['enabled'])
+
+    def test_progress_does_not_replace_market_data_or_replay_past_actions(self):
+        from server import stream_payload
+        from market_push import QuoteEvents
+        hub=QuoteEvents();e=Engine(self.store,PaperBroker());e.start(self.c)
+        e.publish_progress=hub.publish;q=quote(self.c);hub.publish(q);e.open(self.c,self.plan,q)
+        _,_,rows=hub.read(0);stream=stream_payload(rows,False)
+        self.assertEqual(stream['samples'],[q]);self.assertEqual(stream_payload(rows,True),dict(samples=[q],reset=True))
+        self.assertEqual([x['stage'] for x in stream['progress']],['prechecked','dispatch','filled','dispatch','filled','group_opened'])
+
+    def test_verified_push_skips_pending_cancel_and_query_even_during_backoff(self):
+        e=Engine(self.store,PaperBroker());e.start(self.c);e.open(self.c,self.plan,quote(self.c))
+        g=e.active()[0];g['pair']['exchange']='lighter';o=next(o for o in e.state['orders'] if o['leg']=='binance')
+        receipt=dict(o['result']);o['result']=dict(status='pending',qty=0,price=0,ticket=receipt['ticket'])
+        o['reconcile']=dict(attempts=0,next_ms=10**14)
+        e.broker.cached_terminal=Mock(return_value=dict(receipt,ticket='other'))
+        e.broker.cancel=Mock();e.broker.query=Mock();e.resolve(g)
+        self.assertEqual(o['result']['status'],'pending')
+        e.broker.cached_terminal.return_value=receipt;e.resolve(g)
+        self.assertEqual(o['result']['status'],'done');e.broker.cancel.assert_not_called();e.broker.query.assert_not_called()
 
     def test_manual_close_keeps_first_quote_and_times_pair_confirmation(self):
         e=Engine(self.store,PaperBroker());e.start(self.c);e.tick(self.c,self.plan,quote(self.c))

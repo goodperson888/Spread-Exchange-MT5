@@ -19,6 +19,29 @@ class ManualPreviewTests(unittest.TestCase):
 
     def result(self,**kwargs):return preview(self.c,self.p,self.q,self.book,self.now,available=True,**kwargs)
 
+    def test_live_preview_shares_one_book_and_skips_contended_or_unrelated_updates(self):
+        from threading import Lock
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from server import TradingRuntime
+        key=pair_key(self.c)
+        group=dict(id='g',key=key,status='open',parameters=self.c['strategy'],costs=self.c['costs'],
+                   valuation=dict(remaining=dict(binance=1,mt5=1)))
+        self.book['received_ms']-=100
+        provider=Mock(return_value=self.book)
+        engine=SimpleNamespace(state={},active=lambda:[group,dict(group,id='other',key='unrelated')],
+            depth_provider=provider,entry_confirmations=Mock())
+        rt=SimpleNamespace(lock=Lock(),connected=True,config=self.c,plan=self.p,pool=None,engine=engine,reconciled=True)
+        with rt.lock:self.assertIsNone(TradingRuntime.live_detail(rt,self.q))
+        self.assertIsNone(TradingRuntime.live_detail(rt,dict(self.q,key='other')))
+        result=TradingRuntime.live_detail(rt,self.q)
+        self.assertEqual(list(result['closes']),['g']);provider.assert_called_once_with()
+        self.assertAlmostEqual(result['closes']['g']['impact_usd'],.1)
+        self.assertEqual(result['preview']['valid_until_ms'],self.book['received_ms']+self.c['strategy']['max_quote_age_ms'])
+        rt.reconciled=False
+        result=TradingRuntime.live_detail(rt,self.q)
+        self.assertFalse(result['preview']['quote_valid']);self.assertFalse(result['closes']);provider.assert_called_once_with()
+
     def test_signed_negative_spreads_sweep_correct_sides_and_show_reserved_capacity(self):
         old=copy.deepcopy((self.q,self.book));r=self.result();a,b=r['rows']
         self.assertAlmostEqual(a['quote_spread'],-20)

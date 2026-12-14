@@ -75,7 +75,13 @@ class QuoteEvents:
             if self.sequence == cursor:
                 self.condition.wait_for(lambda: self.sequence > cursor, timeout)
             reset = cursor > self.sequence or bool(self.rows and cursor < self.rows[0][0] - 1)
-            rows = list(self.rows) if reset else [(i, q) for i, q in self.rows if i > cursor]
+            # Normal SSE reads only need the tail. Scanning 10k rows under
+            # this condition used to delay the producer for each client.
+            rows=[]
+            for item in reversed(self.rows):
+                if not reset and item[0]<=cursor:break
+                rows.append(item)
+            rows.reverse()
             return self.sequence, reset, rows
 
 
@@ -231,6 +237,19 @@ class QuotePump:
     def waiting_snapshot(self):
         with self.lock:return dict(self.waiting) if self.waiting else None
 
+    def depth_snapshot(self):
+        """Use REST depth only for the exact fallback quote being published."""
+        ws=self.stream.depth_snapshot()
+        q=self.read()[0]
+        if not q or q.get('binance_transport')!='REST 回退':return ws
+        leg=q['binance'];at=leg['observed_ms']
+        if ws and ws['received_ms']>=at:return ws
+        symbol,book=getattr(self.exchange,'rest_quote_book',(None,None))
+        if (symbol!=self.config['symbol'] or not book or book['received_ms']!=at or
+                not 0<=milliseconds()-at<=self.config['strategy']['max_quote_age_ms'] or
+                book['bids'][0][0]!=leg['bid'] or book['asks'][0][0]!=leg['ask']):return None
+        return dict(book)
+
     def timing_snapshot(self):
         return dict(intake=self.timing.snapshot(),history=self.history_timing.snapshot(),
                     poll_interval_ms=self._poll_interval_ms(),
@@ -242,16 +261,18 @@ class QuotePump:
         return min(self.config['execution']['poll_ms'],self.config['execution'].get('mt5_quote_poll_ms',50)
                    if self.config['mt5']['adapter']=='native' else self.config['execution']['poll_ms'])
 
-    def _refresh_settings(self,interval,age,skew,*,urgent=False):
-        """Recovery-only acceleration; reserve ordinary reads as well as trade slots."""
+    def _refresh_settings(self,interval,age,skew,*,remaining_ms=None):
+        """A missing WS book is urgent. Otherwise schedule against its next deadline."""
         status=self.rest_fallback.status(interval)
-        lead=min(max(500,status.get('request_ms',0)+100),min(age,skew)*.75)
+        lighter=getattr(self.exchange,'name','')=='Lighter'
+        lead=min(max(800 if lighter else 500,status.get('request_ms',0)+100),min(age,skew)*.75)
         allowed=True;reason='NORMAL';policy=dict(lead_ms=round(lead),interval_ms=round(interval*1000),allowed=True)
-        if getattr(self.exchange,'name','')=='Lighter':
+        if lighter:
             from lighter_broker import REQUEST_BUDGET
             budget=REQUEST_BUDGET.status()
-            # Invalid quotes may use six recovery slots. Keep six ordinary
-            # reads plus the original ten priority slots for accounts/orders.
+            # Only use recovery slots near expiry, even after a slow request.
+            # Keep six ordinary reads plus ten priority slots for accounts/orders.
+            urgent=remaining_ms is None or remaining_ms<=min(lead,800)
             reserve=6 if urgent else 12
             allowed=not budget['backoff_ms'] and budget['used']<max(0,budget['read_limit']-reserve)
             reason='BACKOFF' if budget['backoff_ms'] else 'RESERVE' if not allowed else 'RECOVERY_PRIORITY' if urgent else 'RECOVERY'
@@ -345,7 +366,7 @@ class QuotePump:
             self.refresh_trigger='WS_UNAVAILABLE'
             self.binance_transport = 'REST 回退'
             if background:
-                rest_interval,allowed,_lead=self._refresh_settings(rest_interval,age,c['strategy']['max_clock_skew_ms'],urgent=True)
+                rest_interval,allowed,_lead=self._refresh_settings(rest_interval,age,c['strategy']['max_clock_skew_ms'])
                 self.refresh_policy['needed']=True
                 market,error=self.rest_fallback.read(rest_interval,allowed=allowed)
                 if error:
@@ -366,15 +387,19 @@ class QuotePump:
             checked=milliseconds();a_at=market['observed_ms'];b_at=mt5['observed_ms']
             skew=c['strategy']['max_clock_skew_ms']
             remaining=min(age-(checked-a_at),skew-abs(a_at-b_at))
-            headroom=min(500,age/4,skew/4)
-            # Consult only local budget/timing caches, never a platform here.
+            # A fresh MT5 tick can spend the entire age of the previous tick
+            # in one step. Forecast that jump for prefetch only, never for
+            # deciding whether an actual WS quote is usable.
+            deadline=remaining
+            if getattr(self.exchange,'name','')=='Lighter':
+                deadline=min(remaining,skew-(checked-a_at))
             if background and a_at<b_at:
-                rest_interval,allowed,headroom=self._refresh_settings(rest_interval,age,skew,urgent=remaining<0)
-                self.refresh_policy['needed']=bool(-1000<=checked-b_at<=age and remaining<=headroom)
+                rest_interval,allowed,headroom=self._refresh_settings(rest_interval,age,skew,remaining_ms=deadline)
+                self.refresh_policy['needed']=bool(-1000<=checked-b_at<=age and deadline<=headroom)
             # Prepare one throttled background read before the older exchange
             # leg fails alignment. Never wait here or replace a usable WS book.
-            if background and a_at<b_at and -1000<=checked-b_at<=age and remaining<=headroom:
-                self.refresh_trigger='AGE_HEADROOM' if age-(checked-a_at)<=skew-abs(a_at-b_at) else 'ALIGNMENT_HEADROOM'
+            if self.refresh_policy.get('needed'):
+                self.refresh_trigger='AGE_HEADROOM' if age-(checked-a_at)<=deadline else 'ALIGNMENT_HEADROOM'
                 cached,_error=self.rest_fallback.read(rest_interval,allowed=allowed)
                 if remaining<0 and cached is not None:
                     from trading_config import pair_key

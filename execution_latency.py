@@ -14,6 +14,7 @@ class LatencyStats:
         'binance_push_to_publish_ms', 'mt5_push_to_publish_ms',
         'binance_push_to_strategy_ms', 'mt5_push_to_strategy_ms',
         'result_journal_ms', 'open_dispatch_gap_ms', 'open_execution_to_dispatch_ms', 'close_execution_to_dispatch_ms',
+        'entry_preflight_ms','entry_depth_ms','entry_prepare_ms',
         'receipt_handling_wait_ms', 'second_leg_quote_ms', 'liquidity_check_ms',
         'open_dispatch_quote_age_ms', 'close_dispatch_quote_age_ms',
         'open_dispatch_quote_alignment_ms', 'close_dispatch_quote_alignment_ms',
@@ -117,6 +118,7 @@ class LatencyStats:
             values.sort()
             n = len(values)
             phases[key] = dict(samples=n, total_samples=counts[key],
+                mean_ms=round(sum(values)/n,3),
                 median_ms=round((values[(n-1)//2]+values[n//2])/2, 3),
                 p95_ms=round(values[math.ceil(n*.95)-1], 3), p99_ms=round(values[math.ceil(n*.99)-1], 3),
                 max_ms=round(values[-1], 3), latest_ms=round(latest, 3),

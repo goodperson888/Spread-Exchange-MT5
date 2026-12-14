@@ -1113,6 +1113,8 @@ test('grey intervals identify Lighter and show recorded ages and limits without 
  assert.match(message,/Lighter报价过期、两侧报价不同步.*Lighter年龄 4,200 ms.*MT5年龄 100 ms.*年龄上限 3,000 ms.*收到时间差 4,100 ms.*时间差上限 2,000 ms/);
  const tooltip=chart.tooltip.formatter([{axisValue:now-1000,seriesName:'入场<img src=x>',value:[now-1000,null]}]);
  assert.match(tooltip,/区间内存在：Lighter报价过期.*最近无效采样/);
+ for(const at of [now-2000,now-1001,now])
+  assert.doesNotMatch(chart.tooltip.formatter([{axisValue:at,seriesName:'入场',value:[at,3]}]),/区间内存在/);
  assert.match(tooltip,/入场&lt;img src=x&gt;/);assert.doesNotMatch(tooltip,/<img|undefined|NaN/);
  const outside=chart.tooltip.formatter([{axisValue:now-3000,seriesName:'入场',value:[now-3000,3]}]);
  assert.doesNotMatch(outside,/区间内存在/);assert.match(outside,/3\.000/);
@@ -1134,7 +1136,9 @@ test('diagnostic wrapper retains native price and terminal tooltip details',asyn
  const chart=f.charts.at(-1),hint=chart.tooltip.formatter([
   {seriesId:'midpoint',axisValue:now,value:[now,(snapshot.quote.entry+snapshot.quote.exit)/2]}]);
  assert.match(hint,/下沿 · 开仓 · 卖 平台甲&lt;&amp;／买 平台乙/);
- assert.match(hint,/区间内存在：平台乙报价过期.*年龄 4,000 ms.*年龄上限 3,000 ms/);
+ assert.doesNotMatch(hint,/区间内存在/);
+ const gapHint=chart.tooltip.formatter([{seriesId:'midpoint',axisValue:now-1000,value:[now-1000,null]}]);
+ assert.match(gapHint,/区间内存在：平台乙报价过期.*年龄 4,000 ms.*年龄上限 3,000 ms/);
  assert.match(hint,/仅表示当时报价条件/);assert.doesNotMatch(hint,/平台甲<&/);
 });
 
@@ -1977,4 +1981,32 @@ test('unequal MT5 contracts show each exposure and no invented fixed spread prof
   assert.match(html,/期货 A 1／现货 B 0\.1/);
   assert.doesNotMatch(html,/价差有利变化 1 ≈/);
   assert.match(html,/合约不等量，需按两腿估值/);
+});
+
+test('monitor shows tiny negative boundary miss and only eligible missed checks, with escaped reasons',async()=>{
+ const now=Date.now(),snapshot=monitoredSnapshot(now);
+ snapshot.state.enabled=true;snapshot.strategy_runtime.entry_spread_usd=-20.6;snapshot.quote.entry=-20.600881;
+ const sample={time_ms:now-500,threshold:-20.6,executable_spread:-20.59};
+ snapshot.entry_evaluation={touch_history:[{direction:'forward',label:'冷却 <img>',sample},
+   {direction:'reverse',sample:{...sample,direction_enabled:false}},{direction:'forward',sample:{...sample,pair_matches:false}}]};
+ const f=pageFixture(false,{'/api/trading/status':()=>snapshot,
+   '/api/trading/chart?minutes=60':()=>({samples:[{...snapshot.quote,time_ms:now-2000},snapshot.quote]})});
+ f.el('chart-window').value='60';f.el('entry-checks').open=true;await f.refresh();
+ assert.match(f.el('live-distance').textContent,/0\.000881/);
+ assert.match(f.el('entry-check-list').innerHTML,/还差 0\.000881/);
+ const chart=f.charts.at(-1),missed=chart.series.find(s=>s.id==='missed-touch').data;
+ assert.equal(missed.length,1);
+ const hint=chart.tooltip.formatter([{seriesId:'missed-touch',seriesName:'触线未开仓',value:missed[0].value,data:missed[0]}]);
+ assert.match(hint,/冷却 &lt;img&gt;/);assert.doesNotMatch(hint,/<img>|undefined|NaN/);
+});
+
+test('stream distinguishes platform acceptance, partial fill, and other pairs without sending requests',async()=>{
+ const now=Date.now(),snapshot=monitoredSnapshot(now);snapshot.pair={exchange:'lighter'};
+ const f=pageFixture(false,{'/api/trading/status':()=>snapshot});
+ await f.refresh();f.listeners.visibilitychange();await flushUI();
+ const send=event=>f.streams.at(-1).emit({progress:[{key:'a',group:'g',leg:'binance',action:'open',time_ms:now,...event}],samples:[]});
+ send({stage:'accepted'});const box=f.el('execution-progress');assert.match(box.textContent,/Lighter 平台已接受，待成交/);
+ send({stage:'filled',key:'other'});assert.doesNotMatch(box.textContent,/已成交/);
+ send({stage:'partial',qty:0.2,requested:1});assert.match(box.textContent,/部分成交 0.2\/1/);
+ assert.ok(f.calls.every(c=>c.method!=='POST'));
 });

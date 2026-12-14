@@ -28,6 +28,7 @@ class LighterOrderStream:
         self.reconnects = 0
         self.last_received_ms = 0
         self.terminal_updates = 0
+        self.on_terminal = None
         self.rejected_updates = 0
         self._intents = {}
         self._task = None
@@ -128,6 +129,7 @@ class LighterOrderStream:
                     if isinstance(progress,dict):progress['terminal_received_ms']=int(time.time()*1000)
                     self.terminal_updates += 1
                     entry['event'].set()
+                    if self.on_terminal:self.on_terminal()
 
     async def _run(self):
         delay = 1

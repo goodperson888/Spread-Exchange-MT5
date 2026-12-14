@@ -70,7 +70,28 @@ class Engine:
         if self.state['recovery']: self.state['alarm']='程序重启，须连接原账户并完成持仓对账后恢复管理'
         self.save('boot')
 
-    def save(self, kind, data=None): self.store.commit(self.state,kind,data)
+    def save(self, kind, data=None):
+        self.store.commit(self.state,kind,data)
+        if kind in ('group_opened','group_closed','pause','start','close_requested','exit_deferred','entry_skipped','exit_signal'):
+            identifier=(data or {}).get('group')
+            group=next((g for g in reversed(self.state['groups']) if g['id']==identifier),None) if identifier else None
+            self._progress(kind,group,group=identifier)
+
+    def _progress(self,stage,g=None,o=None,**details):
+        publish=getattr(self,'publish_progress',None)
+        if not publish:return
+        # A detached UI observer cannot alter dispatch or turn a fill into a retry.
+        try:
+            if g:details.update(group=g['id'],key=g['key'])
+            if o:details.update(leg=o['leg'],action=o['action'],requested=o['requested'])
+            publish(dict(kind='execution_progress',stage=stage,time_ms=stamp(),**details))
+        except Exception:pass
+
+    def _receipt_progress(self,g,o):
+        r=o['result'];qty=r.get('qty',0)
+        stage=('waiting' if r.get('status')!='done' else 'unsent' if r.get('submitted') is False
+               else 'empty' if not qty else 'partial' if qty+1e-8<o['requested'] else 'filled')
+        self._progress(stage,g,o,qty=qty,request_ms=r.get('request_ms'))
 
     def _latency(self, phase, value):
         latency = getattr(self, 'latency', None)
@@ -354,11 +375,13 @@ class Engine:
             and o['result'].get('status')=='unknown' and o['result'].get('qty')==0
             and time.monotonic()<self._close_confirmation_deadlines.get(o['id'],0) for o in pending)
 
-    def order(self, g, leg, action, qty, q):
+    def order(self, g, leg, action, qty, q, *, opening=False, previous_open_ms=None):
         o=self._prepare_order(g,leg,action,qty,q)
         if o is None: return
         journal_started=time.monotonic()
-        self._journal_order(o)
+        if opening:
+            self._commit_open(g,[o],previous_open_ms)
+        else:self._journal_order(o)
         ready=time.monotonic()
         o['intent_journal_ms']=round((ready-journal_started)*1000,3)
         self._latency('intent_journal_ms',o['intent_journal_ms'])
@@ -372,6 +395,7 @@ class Engine:
             return o
         if g.get('pair',{}).get('exchange')=='lighter' and action=='open':
             wire['_submit_deadline_monotonic']=(self._entry_deadline(g) if leg==g.get('second_leg') else self._entry_deadlines.get(g['id'])) or ready
+        self._progress('dispatch',g,o,journal_ms=o['intent_journal_ms'])
         receipt=dispatch_order(self.broker,wire,started=ready,clock_ms=stamp)
         self._accept_order_result(g,o,receipt)
         if action=='close' and self._price_only_full_fill(o):
@@ -535,6 +559,7 @@ class Engine:
         o['result']=result
         journal_started=time.monotonic() if latency is not None else 0
         self.save('order_result',{'id':o['id'],'result':result})
+        self._receipt_progress(g,o)
         if latency is not None: latency.record('result_journal_ms',(time.monotonic()-journal_started)*1000)
         if (o['action']=='close' and (o['leg']=='mt5' or o.get('platform')=='mt5') and valid and result.get('status')=='unknown'
                 and result.get('retcode')==10009 and result.get('ack_price')==0
@@ -644,10 +669,18 @@ class Engine:
                 reconcile['next_ms']=now_ms
             if reconcile.get('background') and not self._old_unknown_delay(g,o,now_ms):
                 reconcile.update(next_ms=now_ms,background=False)
-            if now_ms < int(reconcile.get('next_ms',0)):
+            cached=None
+            if o['leg']=='binance' and g.get('pair',{}).get('exchange')=='lighter':
+                try:cached=self.broker.cached_terminal(o)
+                except Exception:pass
+                if (not isinstance(cached,dict) or cached.get('status')!='done' or
+                        not self.result_valid(cached,o['requested']) or not cached.get('ticket') or
+                        cached['qty']<o['result'].get('qty',0) or (o['result'].get('ticket') and
+                        str(o['result']['ticket'])!=str(cached['ticket']))):cached=None
+            if cached is None and now_ms < int(reconcile.get('next_ms',0)):
                 continue
-            confirmed_cancel=None
-            if o['result'].get('status')=='pending':
+            confirmed_cancel=cached
+            if cached is None and o['result'].get('status')=='pending':
                 if not reconcile.get('cancel_sent'):
                     cancel_started=time.monotonic()
                     cancel={'time_ms':stamp()}
@@ -736,6 +769,7 @@ class Engine:
                     self._reconcile_notices.pop(o['id'],None)
                     self.save('order_reconciled',{'id':o['id'],'result':merged,
                               'attempt':reconcile['attempts'],'query_ms':query_ms,'query_timeout_ms':query_budget})
+                    self._receipt_progress(g,o)
                     continue
             # Keep pending/unknown results unresolved.  In particular, a
             # transient "order not found" immediately after a timed-out POST
@@ -1004,22 +1038,25 @@ class Engine:
                     and a.get('terminal_path') and b.get('terminal_path')
                     and normalize_path(a['terminal_path'])!=normalize_path(b['terminal_path']))
 
-    def _parallel_open(self, c, p, g, q, previous_open_ms):
-        # The group and BOTH intents become durable in the same transaction.
-        # Only the owner mutates state; workers receive independent copies.
-        orders=[self._prepare_order(g,leg,'open',p['qty'],q) for leg in ('binance','mt5')]
-        for o in orders: o['dispatch_mode']='parallel'
+    def _commit_open(self,g,orders,previous_open_ms):
+        """The group and every immediately dispatchable intent form one durable unit."""
         self.state['orders'].extend(orders)
-        journal_started=time.monotonic()
         try:
-            self.store.commit_many(self.state,[('group_opening',{'group':g['id'],'dispatch_mode':'parallel'}),
+            self.store.commit_many(self.state,[('group_opening',{'group':g['id'],'dispatch_mode':g['entry_dispatch']}),
                 *[('order_intent',self._intent_data(o)) for o in orders]])
         except Exception:
-            del self.state['orders'][-2:]
+            del self.state['orders'][-len(orders):]
             self.state['groups'].remove(g);self.state['last_open_ms']=previous_open_ms
             self._entry_deadlines.pop(g['id'],None);self._execution_timers.pop((g['id'],'open'),None)
-            self.state.update(enabled=False,alarm='并发开仓意图保存失败，两腿均未发送；请检查数据磁盘')
+            self.state.update(enabled=False,alarm='开仓意图保存失败，两腿均未发送；请检查数据磁盘')
+            self._progress('journal_failed',g,action='open')
             raise
+
+    def _parallel_open(self, c, p, g, q, previous_open_ms):
+        orders=[self._prepare_order(g,leg,'open',p['qty'],q) for leg in ('binance','mt5')]
+        for o in orders: o['dispatch_mode']='parallel'
+        journal_started=time.monotonic()
+        self._commit_open(g,orders,previous_open_ms)
         ready=time.monotonic()
         for o in orders:
             o['intent_journal_ms']=round((ready-journal_started)*1000,3)
@@ -1032,7 +1069,7 @@ class Engine:
         if g.get('pair',{}).get('exchange')=='lighter':
             for wire in wires:wire['_submit_deadline_monotonic']=self._entry_deadlines[g['id']]
         for index,receipt in dispatch_pair(self.broker,wires,ready,
-                clock_ms=stamp,can_start=can_start,action='open'):
+                clock_ms=stamp,can_start=can_start,action='open',on_dispatch=lambda o:self._progress('dispatch',g,o,journal_ms=o['intent_journal_ms'])):
             self._accept_order_result(g,orders[index],receipt)
         local={o['result'].get('error_code') for o in orders}
         if local <= {'DISPATCH_NOT_STARTED','STALE_EXECUTION_QUOTE'} and all(o['result'].get('submitted') is False and o['result'].get('status')=='done'
@@ -1074,6 +1111,7 @@ class Engine:
                 self.save('entry_preflight_blocked', data)
                 self._preflight_log=(data,checked)
             return
+        preflight_done=time.monotonic()
         self._preflight_log=None
         depth_group=dict(pair=pair_info(c),direction=direction,entry_source=source,parameters=c['strategy'],costs=c['costs'],contract=p['contract'],
                          symbol=c['symbol'],mt5_symbol=c['mt5']['symbol'],lots=p['lots'])
@@ -1083,8 +1121,9 @@ class Engine:
             depth=self._depth(depth_group,q,p['qty'],'open',threshold if source=='auto' else None)
             if not depth.get('ready'):
                 self._last_entry_block=LIQUIDITY_LABELS.get(depth['code'],'盘口检查未通过')+'；本次未发送订单'
-                self.observe_entry(c,q,depth['code'],direction=direction,stage='preflight',threshold=threshold,liquidity=depth)
+                self.observe_entry(c,q,depth['code'],direction=direction,stage='preflight',threshold=-threshold if direction=='reverse' else threshold,liquidity=depth)
                 return
+        depth_done=time.monotonic()
         self.observe_entry(c,q,'ENTRY_SUBMIT',direction=direction,stage='preflight',threshold=-threshold if direction=='reverse' else threshold,liquidity=depth)
         self.entry_confirmations.reset(pair_key(c))
         first_leg='binance' if c.get('execution',{}).get('entry_leg','binance')=='binance' else 'mt5'
@@ -1105,13 +1144,18 @@ class Engine:
             if c.get('pair',{}).get('endpoints'): g['magic']=c['execution']['magic']
         attach_commission_reference(self,c,g)
         self._begin_execution(g,'open',q,entry_started,now)
+        stages=dict(entry_preflight_ms=round((preflight_done-entry_started)*1000,3),
+                    entry_depth_ms=round((depth_done-preflight_done)*1000,3),
+                    entry_prepare_ms=round((time.monotonic()-depth_done)*1000,3))
+        g['execution_open'].update(stages)
+        for phase,value in stages.items():self._latency(phase,value)
+        self._progress('prechecked',g,action='open',**stages)
         previous_open_ms=self.state['last_open_ms']
         self.state['groups'].append(g);self.state['last_open_ms']=now
         self._entry_deadlines[g['id']]=entry_started+c['strategy']['max_unhedged_ms']/1000
         if parallel:
             self._parallel_open(c,p,g,q,previous_open_ms);return
-        self.save('group_opening',{'group':g['id']})
-        first=self.order(g,first_leg,'open',p['qty'],q)
+        first=self.order(g,first_leg,'open',p['qty'],q,opening=True,previous_open_ms=previous_open_ms)
         result=first['result']
         # Only a local pre-submit block on the first leg can be skipped.
         # Exchange rejections, fills and uncertain submissions still pause.
@@ -1255,7 +1299,8 @@ class Engine:
             return
         dispatched=[];startup_failed=False;quote_expired=False
         for index,receipt in dispatch_pair(self.broker,[copy.deepcopy(o) for o in orders],ready,clock_ms=stamp,
-                can_start=lambda:valid_group_quote(q,g['key'],g['parameters'])):
+                can_start=lambda:valid_group_quote(q,g['key'],g['parameters']),
+                on_dispatch=lambda o:self._progress('dispatch',g,o,journal_ms=o['intent_journal_ms'])):
             if 'dispatch_monotonic' in receipt:
                 dispatched.append(receipt['dispatch_monotonic'])
                 if len(dispatched)==2:

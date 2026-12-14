@@ -40,7 +40,7 @@ def dispatch_order(broker, order, started=None, ready=None, clock_ms=wall_ms):
                 **({'dispatch_queue_ms':round((dispatched_monotonic-ready)*1000,3)} if ready is not None else {}))
 
 
-def dispatch_pair(broker, orders, ready, clock_ms=wall_ms, can_start=None, action='close'):
+def dispatch_pair(broker, orders, ready, clock_ms=wall_ms, can_start=None, action='close',on_dispatch=None):
     """Release both workers only after both tasks exist; yield receipts as ready.
 
     Adapter timeouts remain authoritative. A future timeout must never leave a
@@ -50,6 +50,7 @@ def dispatch_pair(broker, orders, ready, clock_ms=wall_ms, can_start=None, actio
     def send(order):
         gate.wait()
         if abort.is_set(): return not_dispatched(abort_code,clock_ms=clock_ms)
+        if on_dispatch:on_dispatch(order)
         return dispatch_order(broker,order,ready=ready,clock_ms=clock_ms)
     try: pool=ThreadPoolExecutor(max_workers=2,thread_name_prefix='gold-pair-'+action)
     except Exception as exc:

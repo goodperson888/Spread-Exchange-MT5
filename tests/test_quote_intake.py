@@ -119,6 +119,62 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual(pump.refresh_policy['lead_ms'],1100)
         self.assertFalse(release.is_set());terminal.call.assert_not_called();history.assert_not_called()
 
+    def test_lighter_prepares_for_next_mt5_tick_before_existing_pair_loses_alignment(self):
+        pump,bridge,stream,terminal,wake,events,history=self.exchange_pump()
+        pump.exchange.name='Lighter';pump.exchange.quote_rest_interval=5
+        pump.config['strategy'].update(max_quote_age_ms=3000,max_clock_skew_ms=2000)
+        at=milliseconds();pump.rest_fallback.request_ms=610
+        bridge.quote.return_value=dict(bid=4300,ask=4300.2,time_ms=at-400,observed_ms=at-400)
+        stream.quote.return_value=dict(bid=4306,ask=4306.2,time_ms=at-1250,received_ms=at-1250)
+        entered,release=self.block(pump.exchange.quote,dict(bid=4307,ask=4307.2,time_ms=at+610,received_ms=at+610))
+        budget=dict(used=38,read_limit=46,backoff_ms=0)
+        with patch('lighter_broker.REQUEST_BUDGET.status',return_value=budget),patch('market_push.milliseconds',return_value=at) as clock:
+            # The current pair is only 850 ms apart, but a new MT5 tick can
+            # exceed the 2 s limit in 750 ms, before a reactive read can finish.
+            pump.collect(background=True);self.assertTrue(entered.wait(1))
+            self.assertTrue(pump.refresh_policy['urgent']);self.assertTrue(pump.read()[0]['valid'])
+            clock.return_value=at+610;release.set();self.assertTrue(eventually(lambda:not pump.rest_fallback.busy))
+            pump.collect(background=True);self.assertEqual(pump.read()[0]['binance']['bid'],4306)
+            clock.return_value=at+850;bridge.quote.return_value.update(time_ms=at+850,observed_ms=at+850)
+            pump.collect(background=True);q=pump.read()[0]
+            self.assertTrue(q['valid']);self.assertEqual(q['binance_transport'],'REST 回退')
+            self.assertEqual(q['binance']['observed_ms'],at+610)
+            self.assertFalse(pump.health_pending);pump.exchange.quote.assert_called_once()
+
+    def test_lighter_slow_read_does_not_spend_recovery_slots_too_early_or_hide_expiry(self):
+        pump,bridge,stream,terminal,wake,events,history=self.exchange_pump()
+        pump.exchange.name='Lighter';pump.exchange.quote_rest_interval=5
+        pump.config['strategy'].update(max_quote_age_ms=3000,max_clock_skew_ms=2000)
+        at=milliseconds();pump.rest_fallback.request_ms=1250
+        bridge.quote.return_value=dict(bid=4300,ask=4300.2,time_ms=at,observed_ms=at)
+        stream.quote.return_value=dict(bid=4306,ask=4306.2,time_ms=at-900,received_ms=at-900)
+        entered,release=self.block(pump.exchange.quote,dict(bid=4307,ask=4307.2,time_ms=at+1500))
+        budget=dict(used=38,read_limit=46,backoff_ms=0)
+        with patch('lighter_broker.REQUEST_BUDGET.status',return_value=budget),patch('market_push.milliseconds',return_value=at) as clock:
+            pump.collect(background=True);pump.exchange.quote.assert_not_called()
+            self.assertEqual(pump.refresh_policy['reserved_reads'],12)
+            clock.return_value=at+350;pump.collect(background=True);self.assertTrue(entered.wait(1))
+            clock.return_value=at+1200;bridge.quote.return_value.update(time_ms=at+1200,observed_ms=at+1200)
+            pump.collect(background=True);q=pump.read()[0]
+            self.assertFalse(q['valid']);self.assertIn('LOCAL_SKEW',q['quote_health']['issues'])
+            self.assertEqual(q['binance']['observed_ms'],at-900);pump.exchange.quote.assert_called_once()
+
+    def test_depth_tracks_only_matching_rest_quote_and_yields_to_newer_ws(self):
+        from lighter_broker import Lighter
+        pump,bridge,stream,*_=self.exchange_pump();pump.exchange=Lighter({})
+        now=milliseconds();pump.exchange.depth=Mock(return_value=dict(bids=[[105,2],[104,3]],asks=[[106,4]],time_ms=now))
+        market=pump.exchange.quote(pump.config['symbol'])
+        pump.latest=dict(binance_transport='REST 回退',binance=dict(market,observed_ms=now))
+        stream.depth_snapshot.return_value=dict(received_ms=now-2100)
+        with patch('market_push.milliseconds',return_value=now):
+            self.assertEqual(pump.depth_snapshot()['bids'],((105,2),(104,3)))
+            pump.latest['binance']['bid']=101;self.assertIsNone(pump.depth_snapshot())
+            pump.latest['binance']['bid']=105
+        with patch('market_push.milliseconds',return_value=now+60000):self.assertIsNone(pump.depth_snapshot())
+        stream.depth_snapshot.return_value=dict(received_ms=now+1)
+        self.assertEqual(pump.depth_snapshot(),stream.depth_snapshot.return_value)
+        pump.exchange.depth.assert_called_once()
+
     def test_lighter_reserves_budget_and_backoff_blocks_dispatch_but_not_healthy_ws(self):
         for used,backoff,reason in [(40,0,'RESERVE'),(46,0,'RESERVE'),(1,60000,'BACKOFF')]:
             with self.subTest(reason=reason,used=used):

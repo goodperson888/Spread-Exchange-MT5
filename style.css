@@ -135,3 +135,13 @@ button.saved{background:#f5f8fa;color:#647487;border-color:#d7e1ea}
 label.entry-completion-toggle{grid-column:1/-1;padding-top:0}
 @media(max-width:1050px){.chart-trading-column{grid-template-rows:340px auto}.chart-trading-column>.chart-wrap,#view-trading .chart-trading-column>.chart-wrap>.chart{height:340px;min-height:340px}}
 @media(max-width:560px){.manual-entry-preview{grid-template-columns:minmax(0,1fr)}}
+.monitor-review{margin:12px 0;padding:10px 14px;background:#f8fafc;border:1px solid #d7e1ea;border-radius:10px;font-size:13px;font-variant-numeric:tabular-nums}
+.monitor-review summary{cursor:pointer;font-weight:650;color:#183d53;line-height:1.75}
+.monitor-review summary span,#dispatch-label{font-size:12px;font-weight:500;color:#37566c;margin-left:10px;overflow-wrap:anywhere}
+.check-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(290px,100%),1fr));gap:7px;margin-top:12px}
+.check-list>div{border-left:3px solid #aebdca;padding:6px 10px;background:white;overflow-wrap:anywhere}
+.check-list .check-ok{border-color:#278372}.check-list .check-wait{border-color:#c28731;color:#85490b}
+.speed-controls,.speed-controls label{display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin-top:6px}.speed-controls select{width:auto;min-height:34px}
+.speed-table{width:100%;min-width:450px}.speed-table :is(td,th):not(:first-child){text-align:right}
+#execution-progress,#manual-close-preview{grid-column:1/-1;background:white;border:1px solid #cddfea;border-radius:8px;padding:9px;color:#234965;font-size:12px;line-height:1.65;overflow-wrap:anywhere;white-space:pre-line;font-variant-numeric:tabular-nums}
+#execution-progress[hidden],#manual-close-preview[hidden]{display:none}

@@ -91,7 +91,8 @@ class MaintenanceMonitor:
             return dict(config=copy.deepcopy(r.config), ids=ids, evidence=token,
                 active_ids={g['id'] for g in active}, peers=peers(state) if kind in ('costs', 'funding') else [],
                 state=copy.deepcopy(dict(groups=selected, orders=token['orders'])),
-                quote=copy.deepcopy(r.quote), positions=copy.deepcopy((r._last_mt5_snapshot or {}).get('positions', [])))
+                quote=copy.deepcopy(r.quote) if kind in ('costs','funding') else None,
+                positions=copy.deepcopy((r._last_mt5_snapshot or {}).get('positions', [])) if kind=='funding' else [])
         finally: r.lock.release()
 
     def _terminal(self, kind):

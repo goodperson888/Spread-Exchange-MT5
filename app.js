@@ -578,7 +578,7 @@ $('paper-step').onclick = () => action('paper-step', async () => {
 });
 for(const input of document.querySelectorAll('input:not([readonly]), select')) {
   const changed=()=>{
-    if(['trade-control-mode','control-mode','manual-close-group'].includes(input.id))return;
+    if(['trade-control-mode','control-mode','manual-close-group','speed-count','speed-dispatch'].includes(input.id))return;
     if(input.id.startsWith('chart-')||input.id.startsWith('pool-')||input.id==='record-pair-filter'||input.id.startsWith('pair-')||input.id.startsWith('adoption-')||input.id.startsWith('exit-rule-')) return;
     revision++;
     if(SECRET_IDS.has(input.id)) {

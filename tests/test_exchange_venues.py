@@ -40,6 +40,18 @@ def row(**values):
 
 
 class VenueTests(unittest.TestCase):
+    def test_live_cached_terminal_validates_push_against_original_order_without_io(self):
+        from lighter_broker import SDKSession
+        from trading_brokers import LiveBroker
+        venue=Lighter(dict(account_index=123));venue.session=Mock(spec=SDKSession)
+        venue.session.stream=Mock();venue.session.stream.order.return_value=row()
+        broker=LiveBroker(lighter_config(),venue,None,spec());o=intent(leg='binance')
+        self.assertEqual(broker.cached_terminal(o)['ticket'],'998')
+        for update in (row(owner_account_index=124),row(client_order_index=1),row(status='open'),row(filled_quote_amount='3499')):
+            venue.session.stream.order.return_value=update
+            self.assertIsNone(broker.cached_terminal(o))
+        venue.session.call.assert_not_called()
+
     def test_legacy_key_stays_unchanged_and_new_account_changes_key(self):
         c=config();expected='|'.join(str(x) for x in (c['execution']['mode'],c['execution']['quote_source'],c['symbol'],
             c['mt5']['adapter'],c['mt5'].get('terminal_path'),c['mt5'].get('account'),c['mt5'].get('server'),c['mt5']['symbol'],c['execution']['magic']))
@@ -418,6 +430,16 @@ class PrivatePushTests(unittest.IsolatedAsyncioTestCase):
         release.set();self.assertEqual(await task,row())
         self.assertEqual(evidence['confirmation_source'],'private_push')
 
+    async def test_failed_or_nonterminal_history_does_not_drop_the_private_fill(self):
+        for reply in [TimeoutError(),row(status='open')]:
+            s=self.session();evidence={};ready=asyncio.Event()
+            async def pushed(*args):await ready.wait();return row()
+            s.stream=NS(order=lambda *a:None,wait_order=pushed);s.find_rest=AsyncMock(side_effect=[reply])
+            task=asyncio.create_task(s.find(92,7,evidence,wait_empty=True))
+            for _ in range(5):await asyncio.sleep(0)
+            ready.set();self.assertEqual(await asyncio.wait_for(task,.2),row())
+            self.assertEqual(evidence['confirmation_source'],'private_push')
+
     async def test_empty_rest_waiter_respects_caller_timeout_and_cleans_reads(self):
         s=self.session();cancelled=asyncio.Event()
         async def pushed(*args):
@@ -455,12 +477,18 @@ class PrivatePushTests(unittest.IsolatedAsyncioTestCase):
         s=LighterOrderStream('wss://example',123,lambda:'token',
             lambda r,p,a,i:terminal_receipt(r,p,a,i)['status']=='done')
         i=client_index(123,'persisted-123');p=order_plan(intent(),spec());s.arm(p,i)
+        s.on_terminal=Mock()
         s.handle(dict(type='update/account_all_orders',channel='account_all_orders:123',orders={'92':[row(reduce_only=True)]}))
         self.assertIsNone(s.order(92,i))
         s.handle(dict(type='update/account_all_orders',channel='account_all_orders:123',orders={'92':[row()]}))
         self.assertEqual(s.order(92,i)['order_index'],998)
         s.handle(dict(type='update/account_all_orders',channel='account_all_orders:123',orders={'92':[row(status='open')]}))
         self.assertEqual(s.order(92,i)['status'],'filled')
+        s.on_terminal.assert_called_once()
+        exchange=Lighter(lighter_config()['lighter']);session=SDKSession.__new__(SDKSession)
+        session.stream=s;exchange.session=session
+        self.assertEqual(exchange.cached_terminal(intent(),spec())['qty'],1)
+        self.assertIsNone(exchange.cached_terminal(intent(requested=2),spec()))
 
 
 class VenueHttpTests(unittest.TestCase):

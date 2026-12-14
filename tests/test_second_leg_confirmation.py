@@ -148,11 +148,12 @@ class SecondConfirmationTests(unittest.TestCase):
 
     def test_normal_ack_path_has_no_confirmation_queries_or_extra_commits(self):
         self.b.fills.submitted=lambda o,ack,contract: dict(status='done',qty=1,price=4300.3,position='900')
-        with patch.object(self.store,'commit',wraps=self.store.commit) as commits:
+        with patch.object(self.store,'commit',wraps=self.store.commit) as commits,patch.object(self.store,'commit_many',wraps=self.store.commit_many) as batches:
             self.open_pending()
         self.assertEqual(self.g['status'],'open');self.assertEqual(self.b.queries,[])
         self.assertEqual([c.args[1] for c in commits.call_args_list],
-                         ['group_opening','order_intent','order_result','order_intent','order_result','group_opened'])
+                         ['order_result','order_intent','order_result','group_opened'])
+        self.assertEqual([[k for k,_ in call.args[1]] for call in batches.call_args_list],[['group_opening','order_intent']])
 
 
 if __name__=='__main__': unittest.main()

@@ -128,9 +128,9 @@ class EntryObservations:
                     row['reached_samples'] = row.get('reached_samples', 0)+1
                     row['last_reached'] = evidence
 
-    def summary(self, key):
-        """Scan bounded metadata; copy at most four selected samples per poll."""
-        current, touches = {}, {}
+    def summary(self, key, *, history=False,live=False):
+        """Bound chart markers by episode, never emit one marker per tick."""
+        current, touches, markers = {}, {}, []
         def select(target, row, sample):
             direction=row['direction']
             rank=(sample['evaluated_ms'], row['stage']=='preflight')
@@ -141,14 +141,18 @@ class EntryObservations:
                          stage=row['stage'],sample=copy.deepcopy(sample))
                     for _,row,sample in selected.values()]
         with self.lock:
-            for row in self.rows:
+            for row in self.latest.values() if live else self.rows:
                 if row['_pair'] != key: continue
                 select(current,row,row['latest'])
                 sample=row.get('last_reached')
                 if (sample and sample.get('automatic_enabled') and sample.get('direction_enabled')
                         and row['code'] != 'ENTRY_SUBMIT'):
                     select(touches,row,sample)
-            return dict(current=views(current), recent_touches=views(touches))
+                    if history and row['code'] not in ('QUOTE_INVALID','WAIT_THRESHOLD','DIRECTION_DISABLED','ENTRY_PAUSED'):
+                        markers.append(dict(code=row['code'],label=row['label'],direction=row['direction'],sample=sample))
+        result=dict(current=views(current),recent_touches=views(touches))
+        if history:result['touch_history']=copy.deepcopy(markers[-80:])
+        return result
 
     def snapshot(self, terminal_alias=None):
         with self.lock:

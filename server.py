@@ -128,6 +128,7 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
         self.reference_history=ReferenceHistory(DATA/'chart-reference')
         self.market_meta = {}
         self.quote_events = QuoteEvents()
+        self.engine.publish_progress=self.quote_events.publish
         self.mt5_freshness = TickFreshness()
         self.market_wake = threading.Event()
         self.pump = None
@@ -405,7 +406,11 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
             self.engine.depth_provider = getattr(new_stream,'depth_snapshot',None)
             self.engine.fee_reference_provider = lambda: self.market_meta.get('exchange_fee_reference', {})
             if exchange_venues.venue(config)=='lighter':
+                self.engine.depth_provider=new_pump.depth_snapshot
                 new_binance.depth_provider=self.engine.depth_provider
+                if mode=='live' and getattr(new_binance,'session',None) is not None:
+                    new_binance.session.stream.on_terminal=self.market_wake.set
+                    new_binance.on_accepted=lambda o:self.engine._progress('accepted',o=o,group=o['group'],key=pair_key(config))
             self.engine.entry_preflight = self._entry_preflight_guard if mode == 'live' else None
             self._last_mt5_snapshot = snapshot if config['mt5']['adapter']=='native' else None
             self._last_mt5_snapshot_at = mt5_snapshot_started
@@ -785,6 +790,14 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
             else: mt5=self.terminal.call('quote')['quote']
         mt5=self.mt5_freshness.observe(mt5,c['mt5'])
         market=self.market_stream.quote(max_age_ms=c['strategy']['max_quote_age_ms']) if self.market_stream else None
+        if getattr(self,'pump',None) and c.get('pair',{}).get('exchange')=='lighter':
+            latest,_,error=self.pump.read()
+            if not error and latest and latest.get('key')==pair_key(c) and latest.get('binance_transport')=='REST 回退':
+                candidate=latest['binance']
+                if (market is None or candidate['observed_ms']>observed_quote(market,market.get('time_ms',0))['observed_ms']):
+                    combined=self._quote(mt5,candidate,c)
+                    if valid_group_quote(combined,pair_key(c),c['strategy'],now=now_ms()):
+                        return {**combined,'execution_quote_source':'cache'}
         if market is None: market=self.binance.quote(c['symbol'])
         return {**self._quote(mt5,market,c),'execution_quote_source':'refresh'}
 
@@ -801,6 +814,8 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
             if pushed and pushed.get('observed_ms',0)>=mt5.get('observed_ms',0): mt5=pushed
         market=self.market_stream.quote(max_age_ms=c['strategy']['max_quote_age_ms']) if self.market_stream else None
         market=observed_quote(market,market.get('time_ms',0)) if market else latest['binance']
+        if (latest.get('binance_transport')=='REST 回退' and
+                latest['binance']['observed_ms']>market['observed_ms']):market=latest['binance']
         fx=c['costs']['usdt_usd']
         # Preserve original receipt times: reading a cache never refreshes age.
         return dict(key=latest['key'],time_ms=now_ms(),mt5=dict(mt5),binance=dict(market),execution_quote_source='cache',
@@ -858,7 +873,7 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
         self.market_meta['mt5_transport'] = self.pump.mt5_transport
         self.market_meta['binance_transport'] = self.pump.binance_transport
         if hasattr(getattr(self,'market_stream',None),'status'): self.market_meta['exchange_stream_status']=self.market_stream.status()
-        self.market_meta['strategy_trigger'] = '报价事件驱动；正常双边平仓并发，开仓与异常减仓逐笔执行'
+        self.market_meta['strategy_trigger'] = '报价事件驱动 · 正常双边平仓并发 · '+('并发开仓' if Engine._parallel_entry(c) else '串行开仓')
         if self.entry_preflight:
             self.market_meta['entry_preflight'] = self.entry_preflight.status()
         if c['execution']['mode']=='live' and not self.reconciled:
@@ -1503,6 +1518,41 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
             self.market_meta.get('exchange_fee_reference',{}),
             fresh=bool(self.connected and valid_group_quote(quote,pair_key(config),config['strategy'])))
 
+    def live_detail(self,q):
+        """Best-effort chart data. Never queue behind dispatch or poll a venue."""
+        if not self.lock.acquire(blocking=False):return None
+        try:
+            if not self.connected or not self.config:return None
+            ctx=self.pool.contexts[self.pool.chart_key] if self.pool else None
+            config=ctx.config if ctx else self.config
+            key=pair_key(config)
+            if q.get('key')!=key:return None
+            plan=ctx.plan if ctx else self.plan
+            s=config['strategy']
+            confirmation=self.engine.entry_confirmations.snapshot(key,max_age_ms=s['max_quote_age_ms'])
+            available=self.reconciled and not self.engine.state.get('recovery') and q.get('valid') is not False
+            provider=getattr(self.engine,'depth_provider',None) if config.get('pair',{}).get('exchange')=='lighter' else None
+            closing={}
+            if provider and available:
+                for g in self.engine.active():
+                    if g['key']!=key or g['status']!='open' or g.get('external_attention'):continue
+                    remaining=g.get('valuation',{}).get('remaining')
+                    if remaining:
+                        closing[g['id']]=(dict(status='open',parameters=dict(g['parameters']),costs=dict(g['costs']),
+                            direction=g.get('direction','forward')),dict(remaining))
+            reference=getattr(self.engine,'commission_references',{}).get(key,getattr(self.engine,'commission_reference',{}))
+            legs=reference.get('legs',{}) if reference.get('key')==key else {}
+            config={**config,'costs':dict(config['costs']),'strategy':dict(s)}
+        finally:self.lock.release()
+        from manual_entry_preview import preview
+        from liquidity_guard import close_preview
+        book=provider() if provider and available else None
+        checked=now_ms()
+        return dict(key=key,time_ms=q['time_ms'],entry_confirmation=confirmation,
+                    evaluation=PROCESS_ENTRY_OBSERVATIONS.summary(key,live=True)['current'],
+                    closes={gid:close_preview(group,q,book,remaining,checked) for gid,(group,remaining) in closing.items()},
+                    preview=preview(config,plan,q,book,checked,available=available,references=legs))
+
     def snapshot(self):
         # Independent file/DB reads need not delay the strategy on standalone status requests.
         saved_config = load_config()
@@ -1541,11 +1591,9 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
             preview_plan=self.pool.contexts[self.pool.chart_key].plan if getattr(self,'pool',None) else self.plan
             reference=getattr(self.engine,'commission_references',{}).get(pair_key(display_config),
                 getattr(self.engine,'commission_reference',{})) if display_config else {}
-            entry_preview=manual_entry_preview(display_config,preview_plan,quote,close_book,now_ms(),
-                available=bool(self.connected and self.reconciled and not quote_wait and not st.get('recovery')),
-                references=reference.get('legs',{}) if display_config and reference.get('key')==pair_key(display_config) else {},
-                orders=st['orders'],groups=st['groups'])
-            return {
+            preview_config=copy.deepcopy(display_config)
+            available=bool(self.connected and self.reconciled and not quote_wait and not st.get('recovery'))
+            result={
                 'connected': self.connected, 'last_error': self.last_error,
                 'control_mode':(display_config or saved_config)['strategy'].get('control_mode','auto'),
                 'connection_attempt': self._connection_status(),
@@ -1555,9 +1603,7 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
                 'quote_wait':quote_wait,
                 'pool':self._pool_status() if getattr(self,'pool',None) else None,
                 'state': st, 'events': events,
-                'entry_evaluation': PROCESS_ENTRY_OBSERVATIONS.summary(pair_key(display_config)) if display_config else {},
                 'entry_economics': self._entry_economics(display_config,quote),
-                'manual_entry_preview':entry_preview,
                 'auto_values': {**self.market_meta, **({'mt5_transport':self.pump.mt5_transport, 'binance_transport':self.pump.binance_transport,
                     'exchange_stream_status':self.market_stream.status() if hasattr(getattr(self,'market_stream',None),'status') else {}} if getattr(self,'pump',None) else {})},
                 'position_report': self.position_report,
@@ -1580,6 +1626,10 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
                                      'rollover_guard_minutes':display_config['strategy'].get('rollover_guard_minutes',30),
                                      'rollover_status':rollover_status(display_config['strategy']),
                                      'max_quote_age_ms': self.config['strategy']['max_quote_age_ms'],
+                                     'max_clock_skew_ms':display_config['strategy']['max_clock_skew_ms'],
+                                     'max_groups':display_config['strategy']['max_groups'],
+                                     'cooldown_seconds':display_config['strategy']['cooldown_seconds'],
+                                     'entry_dispatch':'parallel' if Engine._parallel_entry(display_config) else 'serial',
                                      'mt5_symbol': self.config['mt5']['symbol'], 'symbol': self.config['symbol']} if self.config else None,
                 'config_pending': bool(self.connected and self.config_changed(saved_config)),
                 'liquidation_risk': risk_snapshot(
@@ -1593,6 +1643,16 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
                                  'reconciled': self.reconciled,
                                  'position_mode': getattr(self.binance, 'position_mode', 'one_way') if self.connected else None},
             }
+
+        # Sorting latency windows and projecting chart evidence do not need
+        # the strategy lock. Use the same captured configuration throughout.
+        key=pair_key(preview_config) if preview_config else None
+        result['manual_entry_preview']=manual_entry_preview(preview_config,preview_plan,quote,close_book,now_ms(),
+            available=available,references=reference.get('legs',{}) if key and reference.get('key')==key else {},
+            orders=st['orders'],groups=st['groups'])
+        result['entry_evaluation']=PROCESS_ENTRY_OBSERVATIONS.summary(key,history=True) if key else {}
+        result['latency']=PROCESS_LATENCY.snapshot()
+        return result
 
     def chart(self, since):
         with lock_scope(self.lock,'chart'):
@@ -1874,6 +1934,18 @@ def inspect_binance_public_ip(config):
     }
 
 
+def stream_payload(rows,reset):
+    # Progress is ephemeral. On initial connection or a replay overflow only
+    # the latest quote is replayed; durable state comes from the status API.
+    if reset:
+        latest=next((q for _,q in reversed(rows) if q.get('kind')!='execution_progress'),None)
+        return dict(reset=True,samples=[latest] if latest else [])
+    samples=[];progress=[]
+    for _,q in rows:
+        (progress if q.get('kind')=='execution_progress' else samples).append(q)
+    return dict(reset=False,samples=samples,**({'progress':progress} if progress else {}))
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "GoldPairLocal/0.1"
 
@@ -1928,12 +2000,15 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.connection.settimeout(15)
         self.connection.setsockopt(socket.IPPROTO_TCP,socket.TCP_NODELAY,1)
+        next_detail=0
         try:
             while True:
                 sequence, reset, rows = hub.read(cursor)
-                if cursor < 0 or reset:
-                    payload = {'reset':True,'samples':[q for _,q in rows[-1:]]}
-                else: payload = {'reset':False,'samples':[q for _,q in rows]}
+                payload=stream_payload(rows,cursor<0 or reset)
+                if payload['samples'] and time.monotonic()>=next_detail:
+                    next_detail=time.monotonic()+.1
+                    try:payload['live']=TRADING.live_detail(payload['samples'][-1])
+                    except Exception:pass  # Optional projections must never interrupt quote delivery.
                 if rows or cursor<0 or reset:
                     data = json.dumps(payload,ensure_ascii=False,allow_nan=False)
                     self.wfile.write(f'id: {hub.epoch}:{sequence}\nevent: quotes\ndata: {data}\n\n'.encode())

@@ -75,7 +75,7 @@ class Store:
                             (int(time.time()*1000), kind, json.dumps(data or {}, allow_nan=False)))
 
     def commit_many(self, state, events):
-        """One durable transaction for a paired intent and both audit events."""
+        """One durable transaction for related intents and their audit events."""
         with self.lock, self.db:
             self.db.execute('INSERT OR REPLACE INTO state VALUES (1,?)', (json.dumps(state, allow_nan=False),))
             self.db.executemany('INSERT INTO events(time,kind,data) VALUES (?,?,?)',
@@ -90,17 +90,18 @@ class Store:
             value=quote.get(leg)
             if isinstance(value,dict) and '_push_received_perf_counter' in value:
                 quote[leg]={key:item for key,item in value.items() if key!='_push_received_perf_counter'}
+        encoded=json.dumps(quote,allow_nan=False)
         with self.lock, self.db:
             # The timestamp is the sample identity. A duplicate timestamp must
             # not mutate an already-rendered historical point.
             table = 'pair_quotes' if str(quote['key']).startswith('mt5_edge|') else 'quotes'
             self.db.execute(f'INSERT OR IGNORE INTO {table} VALUES (?,?,?)',
-                            (quote['time_ms'], quote['key'], json.dumps(quote, allow_nan=False)))
+                            (quote['time_ms'], quote['key'], encoded))
             bucket = quote['time_ms'] - quote['time_ms'] % 60000
             # Archive points are immutable. High-frequency rows remain in
             # `quotes` for the recent window; never rewrite a prior minute.
             self.db.execute('INSERT OR IGNORE INTO quote_minutes VALUES (?,?,?)',
-                            (bucket, quote['key'], json.dumps(quote, allow_nan=False)))
+                            (bucket, quote['key'], encoded))
             now = int(time.time()*1000)
             if cleanup and now - self.last_cleanup >= 60000:
                 # A reconnect after several idle days can leave millions of old
