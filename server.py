@@ -517,10 +517,10 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
                       and previous['connection']==(self.binance,self.terminal)
                       and previous.get('monitor') is monitor
                       and 0<=observed-previous['observed']<=flat_recovery.AUTO_PROOF_TTL)
-                if same and observed-previous['observed']<flat_recovery.AUTO_PROBE_INTERVAL:return False
+                if verified and same and observed-previous['observed']<flat_recovery.AUTO_PROBE_INTERVAL:return False
                 checks=min(2,(previous['checks'] if same else 0)+1) if verified else 0
                 state='manual_confirmation' if checks>=2 else 'checking_positions' if verified else 'retrying'
-                message=('多轮历史未匹配；后台已连续核验双边空仓及无挂单，原发送任务已结束，仅需确认是否归档历史待查记录' if checks>=2 else
+                message=('双边空仓、无挂单已复核，原发送任务已结束。历史成交仍待查，请到「记录与持仓」点击「确认归档旧记录」。' if checks>=2 else
                          '后台首次空仓核验通过，等待下一轮独立复核；无需手动查询' if verified else
                          '后台空仓核验暂未通过，正在自动重试；不会将查询失败视为空仓')
                 record=dict(state=state,checks=checks,checked_ms=at,message=message)
@@ -1361,8 +1361,19 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
 
     def confirm_flat_recovery(self, body):
         with lock_scope(self.lock,'flat_recovery'):
-            result=flat_recovery.confirm(self,body)
-            return {**self.snapshot(),**result}
+            flat_recovery.confirm(self,body)
+            # The archive has already committed. Run normal reconciliation
+            # separately so a transient failure never prompts a second archive.
+            try:
+                self.reconcile()
+            except Exception:
+                self.reconciled=False
+                message='旧记录已归档，历史成交待查。自动持仓对账未通过，请核对平台后点击「持仓对账」。新开仓保持暂停。'
+                self.external_close_status=dict(time_ms=now_ms(),level='warning',message=message)
+            else:
+                message='旧记录已归档，历史成交待查。持仓对账已自动通过，新开仓保持暂停。'
+                self.external_close_status=dict(time_ms=now_ms(),level='normal',message=message)
+            return {**self.snapshot(),'message':message}
 
     def reconcile(self):
         if getattr(self,'pool',None):

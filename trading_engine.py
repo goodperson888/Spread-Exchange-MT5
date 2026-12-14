@@ -703,17 +703,26 @@ class Engine:
                 evidence.update(error_code='INVALID_RESPONSE',error_kind='invalid_response')
                 evidence['validation_issues']=validation_issues(r,o['requested'])
             elif not valid: evidence['validation_issues']=['identity_mismatch' if ticket_mismatch else 'quantity_regressed']
-            reconcile['last_query']={**evidence,'time_ms':stamp(),'query_ms':query_ms,'query_timeout_ms':query_budget}
+            previous_code=reconcile.get('last_query',{}).get('error_code')
+            checked_ms=stamp()
+            reconcile['last_query']={**evidence,'time_ms':checked_ms,'query_ms':query_ms,'query_timeout_ms':query_budget}
+            # The local read budget can run out between the history and active
+            # order requests. This is not a new observation of the order.
+            deferred=(old_delay and valid and o['leg']=='binance' and o['action']=='open'
+                      and r.get('status')=='unknown' and r.get('error_code')=='LIGHTER_RATE_LIMIT'
+                      and r.get('qty')==0 and r.get('price')==0)
+            fresh_empty=0<=checked_ms-reconcile.get('last_empty_ms',0)<=180000
+            if not fresh_empty:
+                for key in ('empty_lookups','first_empty_ms','last_empty_ms'):reconcile.pop(key,None)
             if valid and r.get('status')=='unknown' and r.get('error_code')=='ORDER_LOOKUP_EMPTY':
                 reconcile['empty_lookups']=int(reconcile.get('empty_lookups',0))+1
-                reconcile.setdefault('first_empty_ms',stamp())
-                reconcile['last_empty_ms']=stamp()
-            else:
-                # Network/rate-limit failures are not successful empty reads;
-                # neither can a previous empty response override later evidence.
+                reconcile.setdefault('first_empty_ms',checked_ms)
+                reconcile['last_empty_ms']=checked_ms
+            elif not deferred:
                 for key in ('empty_lookups','first_empty_ms','last_empty_ms'):reconcile.pop(key,None)
             if valid:
                 merged={**o['result'],**r}
+                if 'retry_after_ms' not in r:merged.pop('retry_after_ms',None)
                 if r.get('status')=='done' and not r.get('error'):
                     for key in ('error','error_code','error_kind'): merged.pop(key,None)
                 # A later query confirms the fill but cannot reconstruct the
@@ -746,6 +755,8 @@ class Engine:
                 # completion; recent unknown orders need prompt bounded reads.
                 recent=stamp()-reconcile['started_ms']<self.RECENT_RECONCILE_MS
                 delay=old_delay or (500 if recent else 2000)
+                # One early retry for a short budget gap, then regular backoff.
+                if deferred and previous_code!='LIGHTER_RATE_LIMIT':delay=min(delay,10000)
                 reconcile['interval_ms']=delay
                 reconcile['background']=bool(old_delay)
                 reconcile['next_ms']=stamp()+delay

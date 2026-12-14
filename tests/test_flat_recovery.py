@@ -176,6 +176,45 @@ class FlatRecoveryTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError,'自动核对'):self.preview()
                 self.o.clear();self.o.update(previous)
 
+    def test_local_limit_defers_archive_until_a_fresh_lookup_without_losing_recent_checks(self):
+        now=int(time.time()*1000)
+        rec=self.o['reconcile'];rec.update(started_ms=self.o['created_ms'],next_ms=0,attempts=8)
+        self.engine.broker.query.side_effect=[
+            dict(status='unknown',qty=0,price=0,error_code='LIGHTER_RATE_LIMIT',retry_after_ms=500),
+            dict(status='unknown',qty=0,price=0,error_code='ORDER_LOOKUP_EMPTY')]
+        with patch('trading_engine.stamp',return_value=now) as clock:
+            self.engine.resolve(self.g)
+            self.assertEqual(rec['next_ms'],now+10000)
+            self.assertEqual(rec['empty_lookups'],3)
+            self.assertEqual(flat_recovery.availability(self.r)['state'],'waiting_budget')
+            with self.assertRaisesRegex(ValueError,'自动核对'):self.preview()
+            clock.return_value=now+10000
+            with patch('flat_recovery.time.time',return_value=(now+10000)/1000):
+                self.engine.resolve(self.g)
+                self.assertEqual(rec['empty_lookups'],4)
+                self.assertTrue(flat_recovery.availability(self.r)['eligible'])
+                self.assertNotIn('retry_after_ms',self.o['result'])
+        self.engine.broker.submit.assert_not_called()
+
+    def test_confirm_attempts_normal_reconciliation_and_leaves_entries_paused(self):
+        r=TradingRuntime.__new__(TradingRuntime);r.__dict__.update(self.r.__dict__)
+        r.lock=threading.RLock();r.snapshot=Mock(return_value={})
+        r.binance.position_mode='one_way';r.binance.positions.return_value=[];r.binance.open_orders.return_value=[]
+        result=r.confirm_flat_recovery({'preview_id':r.preview_flat_recovery({'group':self.g['id']})['preview_id']})
+        self.assertIn('对账已自动通过',result['message'])
+        self.assertTrue(r.reconciled);self.assertFalse(r.engine.state['enabled'])
+        r.binance.positions.assert_called_once();r.engine.broker.submit.assert_not_called()
+
+    def test_reconcile_failure_after_archive_keeps_archive_and_blocks_restart(self):
+        r=TradingRuntime.__new__(TradingRuntime);r.__dict__.update(self.r.__dict__)
+        r.lock=threading.RLock();r.snapshot=Mock(return_value={})
+        r.binance.positions.side_effect=TimeoutError('network')
+        result=r.confirm_flat_recovery({'preview_id':r.preview_flat_recovery({'group':self.g['id']})['preview_id']})
+        self.assertIn('自动持仓对账未通过',result['message'])
+        self.assertFalse(r.reconciled);self.assertFalse(r.engine.state['enabled'])
+        self.assertTrue(self.store.load()['groups'][0]['flat_archive']['user_confirmed'])
+        r.engine.broker.submit.assert_not_called()
+
     def test_background_two_flat_probes_unlock_only_confirmation_without_duplicate_order_queries(self):
         r=TradingRuntime.__new__(TradingRuntime);r.__dict__.update(self.r.__dict__)
         r.lock=threading.RLock();r.stop_event=threading.Event();r._flat_recovery_auto=None

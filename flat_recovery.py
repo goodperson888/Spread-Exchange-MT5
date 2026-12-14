@@ -78,8 +78,15 @@ def availability(runtime):
     try:g=candidate(runtime)
     except ValueError:return {'eligible':False}
     result=dict(eligible=False,group=g['id'],state='checking_history',
-        message='正在自动查询旧请求；仅多轮成功查询仍无匹配记录时，才提供人工确认')
-    if not history_missing(runtime.engine.state,g):return result
+        message='正在自动核对旧请求，无需点击平仓或持仓对账。')
+    if not history_missing(runtime.engine.state,g):
+        records=[o.get('reconcile',{}) for o in runtime.engine.uncertain(g)]
+        if any(rec.get('last_query',{}).get('error_code')=='LIGHTER_RATE_LIMIT' for rec in records):
+            result.update(state='waiting_budget',message='本机查询次数暂达上限，后台会自动重试。限流期间不能归档，无需点平仓。')
+        elif records:
+            count=min(MIN_EMPTY_LOOKUPS,min(rec.get('empty_lookups',0) for rec in records))
+            result['message']=f'正在自动查询旧订单，已成功查询但未匹配 {count}/{MIN_EMPTY_LOOKUPS} 次。无需点击平仓或持仓对账。'
+        return result
     result.update(state='checking_positions',message='历史多轮未匹配；正在后台核验双边持仓与挂单，无需手动查询')
     proof=getattr(runtime,'_flat_recovery_auto',None)
     if (not proof or proof['fingerprint']!=fingerprint(runtime.engine.state)
@@ -88,7 +95,7 @@ def availability(runtime):
             or proof.get('monitor') is not getattr(runtime,'external_monitor',None)
             or proof['key']!=pair_key(runtime.config)
             or not 0<=time.monotonic()-proof['observed']<=AUTO_PROOF_TTL):return result
-    result.update(state=proof['state'],message=proof['message'],checks=proof['checks'])
+    result.update(state=proof['state'],message=proof['message'],checks=proof['checks'],checked_ms=proof.get('checked_ms'))
     result['eligible']=proof['state']=='manual_confirmation' and proof['checks']>=2
     return result
 
@@ -130,7 +137,7 @@ def preview(runtime, body):
         connection=(runtime.binance,runtime.terminal))
     return dict(preview_id=token,group=g['id'],checked_ms=proof['checked_ms'],message=(
         '已读取原账户：Lighter 当前品种无持仓且账户无挂单，MT5 本组合品种无持仓、无挂单，原发送任务已结束。\n'
-        '确认后将再次读取平台，再把该旧组归档。历史成交仍未确认，原回执保留，收益不计入统计。\n'
+        '确认后将再次读取平台，归档后自动进行持仓对账。历史成交仍未确认，原回执保留，收益不计入统计。\n'
         '归档只解除这笔旧记录的运行阻塞，不自动启动或发送交易。是否确认？'))
 
 

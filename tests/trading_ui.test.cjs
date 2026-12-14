@@ -54,10 +54,15 @@ test('automatic lookup and flat-check progress never asks for manual queries or 
  snapshot.state.groups=[{id:'old',status:'unwinding',mode:'live',pair:snapshot.pair,parameters:{},costs:{}}];
  snapshot.state.orders=[{id:'request',group:'old',leg:'binance',action:'open',result:{status:'unknown',qty:0,price:0}}];
  const f=pageFixture(false,{'/api/trading/status':()=>snapshot});
- for(const [state,label] of [['checking_history','自动查历史'],['checking_positions','空仓复核 1/2'],['retrying','自动核验重试']]) {
+ snapshot.external_close_status={message:'已通过旧核验，等待确认归档',time_ms:Date.now()};
+ for(const [state,label] of [['checking_history','自动查历史'],['waiting_budget','等待查询额度'],['checking_positions','空仓复核 1/2'],['retrying','自动核验重试']]) {
   snapshot.flat_recovery={eligible:false,group:'old',state,checks:1,message:'后台自动处理，无需手动查询'};
   await f.refresh();assert.match(f.el('groups').innerHTML,new RegExp(label));
-  assert.doesNotMatch(f.el('groups').innerHTML,/data-archive-flat/);
+  assert.doesNotMatch(f.el('groups').innerHTML,/data-archive-flat|data-close=|请求核对后平仓|已无待平数量/);
+  assert.equal(f.el('trading-close').disabled,true);
+  assert.equal(f.el('live-groups').textContent,'待核对');
+  assert.match(f.el('records-position-check').textContent,/后台自动处理/);
+  assert.doesNotMatch(f.el('trading-result').textContent,/已通过旧核验/);
  }
  assert.ok(f.calls.every(c=>c.method==='GET'));
 });
@@ -81,6 +86,8 @@ test('flat archive needs a fresh preview and user confirmation and never starts 
     message:'请点击持仓对账，通过后手动启动'});return snapshot;
   }});
  await f.refresh();assert.match(f.el('groups').innerHTML,/确认归档旧记录/);
+ assert.doesNotMatch(f.el('groups').innerHTML,/data-close=|请求核对后平仓/);
+ assert.equal(f.el('live-groups').textContent,'空仓已复核');
  assert.equal(f.calls.filter(c=>c.method==='POST').length,0);
  await f.el('groups').querySelectorAll('[data-archive-flat]')[0].onclick();
  assert.match(confirmedMessage,/历史成交仍未确认/);
