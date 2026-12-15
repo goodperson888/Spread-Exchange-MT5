@@ -53,6 +53,18 @@ class ManualPreviewTests(unittest.TestCase):
         self.assertLess(a['worst_spread'],a['estimated_spread']);self.assertGreater(b['worst_spread'],b['estimated_spread'])
         self.assertEqual((self.q,self.book),old)
 
+    def test_instant_round_trip_sweeps_both_sides_once_and_requires_matching_book(self):
+        self.c['costs'].update(mt5_commission_per_lot_side=4,mt5_rebate_percent=25)
+        for row in self.result()['rows']:
+            r=row['round_trip']
+            self.assertAlmostEqual(r['top'],.2);self.assertAlmostEqual(r['impact'],.2)
+            self.assertAlmostEqual(r['fees'],.08);self.assertAlmostEqual(r['rebate'],.02)
+            self.assertAlmostEqual(r['loss'],.46)
+        self.book['asks']=[(100.2,2)]
+        self.assertTrue(all('round_trip' not in row for row in self.result()['rows']))
+        self.book['asks']=[(100.1,.1)]
+        self.assertTrue(all('round_trip' not in row for row in self.result()['rows']))
+
     def test_depth_failure_has_no_invented_average_or_capacity(self):
         self.book['bids']=[(100,.1)]
         a=self.result()['rows'][0]

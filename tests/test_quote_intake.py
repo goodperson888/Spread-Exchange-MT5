@@ -141,6 +141,21 @@ class IntakeTests(unittest.TestCase):
             self.assertEqual(q['binance']['observed_ms'],at+610)
             self.assertFalse(pump.health_pending);pump.exchange.quote.assert_called_once()
 
+    def test_quiet_pair_prefetches_without_renewing_old_tick_and_uses_same_price_snapshot(self):
+        pump,bridge,stream,*_=self.exchange_pump();pump.exchange.name='Lighter';pump.exchange.quote_rest_interval=5
+        pump.config['strategy'].update(max_quote_age_ms=3000,max_clock_skew_ms=2000)
+        at=milliseconds()
+        bridge.quote.return_value=dict(bid=4300,ask=4300.2,time_ms=at-1400,observed_ms=at-1400)
+        stream.quote.return_value=dict(bid=4306,ask=4306.2,time_ms=at-1300,received_ms=at-1300)
+        pump.exchange.quote.return_value=dict(bid=4306,ask=4306.2,time_ms=at,received_ms=at)
+        with patch('lighter_broker.REQUEST_BUDGET.status',return_value=dict(used=1,read_limit=46,backoff_ms=0)),patch('market_push.milliseconds',return_value=at) as clock:
+            pump.collect(background=True);self.assertTrue(eventually(lambda:not pump.rest_fallback.busy))
+            self.assertEqual(pump.read()[0]['binance']['observed_ms'],at-1300)
+            clock.return_value=at+850;bridge.quote.return_value.update(time_ms=at+850,observed_ms=at+850)
+            pump.collect(background=True);q=pump.read()[0]
+            self.assertTrue(q['valid']);self.assertEqual(q['binance_transport'],'REST 回退')
+            self.assertEqual(q['binance']['observed_ms'],at);pump.exchange.quote.assert_called_once()
+
     def test_lighter_slow_read_does_not_spend_recovery_slots_too_early_or_hide_expiry(self):
         pump,bridge,stream,terminal,wake,events,history=self.exchange_pump()
         pump.exchange.name='Lighter';pump.exchange.quote_rest_interval=5

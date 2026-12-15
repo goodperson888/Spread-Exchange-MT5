@@ -33,7 +33,7 @@
     }
     const help=node('mt5-connection-help');help.dataset.original??=help.textContent;
     help.textContent=same?'两腿共用一个已登录的 Windows MT5 终端及 USD 对冲账户。纸面模式也读取两路真实行情。':help.dataset.original;
-    node('mt5-spec-help').textContent=same?'下方只读规格为品种 B；检查结果分别列出两腿规格与共同手数规则。':'最小手数、步长和每手盎司数均从真实 MT5 读取。';
+    node('mt5-spec-help').textContent=same?'下方只读规格为品种 B；检查结果分别列出两腿规格与对应手数规则。':'最小手数、步长和每手盎司数均从真实 MT5 读取。';
     node('risk-heading').textContent=same?'MT5 账户保证金风险':'双边强平风险';
     const costs=node('cost-source');costs.dataset.original??=costs.textContent;
     costs.textContent=same?'实盘两腿成交佣金与 Swap 分别后台核验；启用佣金参考后，新组分别采用开仓／平仓历史估算，样本不足用手填备用值。返佣仍按填写比例预计。':costs.dataset.original;
@@ -107,7 +107,7 @@
     node('pair-short').closest('label').hidden=pool;node('pair-long').closest('label').hidden=pool;
     if(pool){node('pair-preview').textContent='2～3 个独立 MT5 同时读取黄金报价，自动选择买入与卖出终端。每组两腿同手数、相同合约大小。保存并切换后，到连接设置填写各终端路径、品种及独立组合参数。';return;}
     node('pair-preview').textContent=(same?`品种 A：${node('pair-short').value||'待选'} / 品种 B：${node('pair-long').value||'待选'}\n`:`卖 ${node('pair-short').value||'待选 A'} / 买 ${node('pair-long').value||'待选 B'}\n`)+
-      (same?'每组两腿使用相同手数，分别校验步长；实际数量和盈亏按各自合约大小计算。相同手数可能对应不同名义金额。两个品种需为同一标的、相同报价单位。':'按 MT5 实际合约大小换算交易所黄金数量，并校验交易所数量规则。');
+      (same?'默认每组两腿使用相同手数，分别校验步长。两个美股指数可在策略中启用按点值换算的配比。':'按 MT5 实际合约大小换算交易所黄金数量，并校验交易所数量规则。');
   }
   function choose(id) {
     const p=catalogue?.profiles.find(x=>x.id===id);
@@ -120,7 +120,7 @@
     node('pair-activate').disabled=!p||p.id===catalogue.active_id;
     node('pair-delete').disabled=!p||p.id===catalogue.active_id;
     const s=p?.strategy,c=p?.costs;
-    node('pair-parameters-preview').textContent=s?`此组合已保存：每腿 ${s.mt5_lots} 手 · 最多 ${s.max_groups} 组 · 总手数 ${s.max_total_lots} · 开仓上限 ${s.entry_spread_usd}${p.type==='mt5_mt5'?' / 下限 '+(s.entry_lower_usd??-5)+' / '+(p.mode==='pool'?'按各终端对独立规则':{auto:'两种买卖组合自动选择',reverse:`买 ${p.short_symbol}／卖 ${p.long_symbol}`,forward:`卖 ${p.short_symbol}／买 ${p.long_symbol}`}[s.direction_mode||'forward']):''} · 收窄 ${s.take_contraction_usd} · 最低净收益 ${s.min_net_profit_usd} USD · ${p.type==='mt5_mt5'?'A/B 单边佣金 '+(c.mt5_short_commission_per_lot_side||0)+' / '+c.mt5_commission_per_lot_side:'吃单费率 '+c.binance_taker_percent+'%'}。设为当前组合后在主页面编辑，仅保存到此组合。`:'新组合将初次复制当前参数，保存后可切换并独立调整。';
+    node('pair-parameters-preview').textContent=s?`此组合已保存：${s.index_enabled?'指数系数 '+s.index_factor+' · A 基准':'每腿'} ${s.mt5_lots} 手 · 最多 ${s.max_groups} 组 · 总手数 ${s.max_total_lots} · 开仓上限 ${s.entry_spread_usd}${p.type==='mt5_mt5'?' / 下限 '+(s.entry_lower_usd??-5)+' / '+(p.mode==='pool'?'按各终端对独立规则':{auto:'两种买卖组合自动选择',reverse:`买 ${p.short_symbol}／卖 ${p.long_symbol}`,forward:`卖 ${p.short_symbol}／买 ${p.long_symbol}`}[s.direction_mode||'forward']):''} · 收窄 ${s.take_contraction_usd} · 最低净收益 ${s.min_net_profit_usd} USD · ${p.type==='mt5_mt5'?'A/B 单边佣金 '+(c.mt5_short_commission_per_lot_side||0)+' / '+c.mt5_commission_per_lot_side:'吃单费率 '+c.binance_taker_percent+'%'}。设为当前组合后在主页面编辑，仅保存到此组合。`:'新组合将初次复制当前参数，保存后可切换并独立调整。';
     preview();
   }
   async function refresh(id) {

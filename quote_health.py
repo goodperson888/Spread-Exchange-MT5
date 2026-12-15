@@ -11,8 +11,13 @@ def finite(value):
     return isinstance(value,(int,float)) and not isinstance(value,bool) and math.isfinite(value)
 
 
+def book_evidence(market,mt5):
+    return {side+'_'+field:book[field] for side,book in (('a',market),('b',mt5))
+            for field in ('bid','ask','bid_qty','ask_qty','source_time_ms','observed_ms') if finite(book.get(field))}
+
+
 def invalid_evidence(quote,key,limits,now):
-    q=quote or {};issues=[];result=dict(checked_ms=now)
+    q=quote or {};issues=[];result=dict(checked_ms=now,**book_evidence(q.get('binance',{}),q.get('mt5',{})))
     for field in ('max_quote_age_ms','max_clock_skew_ms'):
         if finite(limits.get(field)):result[field]=limits[field]
     if not q:issues.append('MISSING_QUOTE')
@@ -20,8 +25,6 @@ def invalid_evidence(quote,key,limits,now):
     for side,leg in (('a','binance'),('b','mt5')):
         book=q.get(leg,{})
         bid,ask=book.get('bid'),book.get('ask')
-        for field in ('bid','ask'):
-            if finite(book.get(field)):result[side+'_'+field]=book[field]
         if not (finite(bid) and finite(ask) and 0<bid<=ask):issues.append(side.upper()+'_INVALID_PRICES')
         observed=book.get('observed_ms',book.get('time_ms'))
         if not finite(observed):issues.append(side.upper()+'_MISSING_TIME')
@@ -81,7 +84,13 @@ class InvalidQuoteObservations:
         with self.lock:
             row=self.latest.pop(key,None)
             if row is not None:
-                row.update(recovered_ms=evidence['checked_ms'],recovery=deepcopy(evidence))
+                recovery=deepcopy(evidence)
+                for side in ('a','b'):
+                    for label,fields in (('price',('bid','ask')),('size',('bid_qty','ask_qty'))):
+                        keys=[side+'_'+k for k in fields]
+                        if all(k in row['first'] and k in recovery for k in keys):
+                            recovery[side+'_'+label+'_unchanged']=all(row['first'][k]==recovery[k] for k in keys)
+                row.update(recovered_ms=evidence['checked_ms'],recovery=recovery)
 
     def snapshot(self):
         with self.lock:

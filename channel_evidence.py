@@ -27,7 +27,7 @@ STREAM_ENUMS={
 }
 STREAM_COUNTS=('payload_length','close_reason_length','json_error_position','json_error_line',
     'json_error_column','decode_error_start','decode_error_end','connection_number',
-    'data_messages','book_messages','app_pings','client_pings','control_pings','control_pongs','expected_nonce','received_nonce','begin_nonce',
+    'data_messages','book_messages','same_price_messages','same_price_streak','book_offset','book_nonce','app_pings','client_pings','control_pings','control_pongs','expected_nonce','received_nonce','begin_nonce',
     'expected_offset','received_offset')
 STREAM_TIMINGS=('connect_ms','subscribe_ms','connection_elapsed_ms','since_last_message_ms',
     'since_last_book_ms','message_gap_ms','retry_delay_ms','ping_interval_ms','ping_timeout_ms',

@@ -6,6 +6,7 @@ import uuid
 from trading_config import pair_key, rollover_status
 from execution_evidence import reason_code, REASON_LABELS, result_evidence, validation_issues
 from execution_dispatch import dispatch_order, dispatch_pair, not_dispatched
+import index_hedge
 from pair_instruments import (native_pair, pair_info, native_valuation, native_thresholds, reverse_pair,
                               position_side, order_sells, direction_quote, entry_direction, entry_ambiguous)
 from commission_reference import fee_rate, attach as attach_commission_reference
@@ -206,6 +207,8 @@ class Engine:
         self.save('pause',{'reason':reason,**evidence})
 
     def start(self, c):
+        if index_hedge.enabled(c) and index_hedge.risk(self,c,pair_key(c),stamp())['stopped']:
+            raise ValueError('指数当日亏损已达上限，今日暂停新开仓')
         if c['strategy'].get('control_mode','auto')!='auto':
             raise ValueError('当前是手动开仓模式，请使用图表旁的开仓按钮')
         if self.state['recovery']: raise ValueError('请先完成持仓对账')
@@ -361,8 +364,8 @@ class Engine:
             pending=self.uncertain(g)
             return (len(orders)==2 and bool(pending) and all(awaiting_native_history(o) for o in pending)
                     and all(o in pending or (o['result'].get('status')=='done'
-                            and abs(o['result'].get('qty',0)-g['qty'])<1e-8) for o in orders))
-        return (first['result'].get('status')=='done' and first['result'].get('qty')==g['qty']
+                            and abs(o['result'].get('qty',0)-index_hedge.target(g,o['leg']))<1e-8) for o in orders))
+        return (first['result'].get('status')=='done' and first['result'].get('qty')==index_hedge.target(g,first['leg'])
                 and awaiting_native_history(second))
 
     def _waiting_close_confirmation(self, g):
@@ -418,7 +421,7 @@ class Engine:
                 adjustment=dict(requested=qty,adjusted=legal,minimum=rules['minimum'],step=rules['step'])
             qty=legal
         residual=(action=='close' and g.get('status')=='closing'
-                  and abs(remaining['mt5']-remaining['binance'])>1e-8)
+                  and abs(remaining['mt5']-remaining['binance']*index_hedge.ratio(g))>1e-8)
         protective=g.get('status')=='unwinding' or residual
         if protective:
             # Groups created by an older build do not have the dedicated
@@ -426,6 +429,7 @@ class Engine:
             budget=g['parameters'].get('unwind_slippage_usd', g['parameters']['max_slippage_usd'])
         else:
             budget=g['parameters']['max_slippage_usd']
+        if leg=='mt5' and g.get('index_factor'): budget/=g['index_factor']
         slip=budget/(g['costs']['usdt_usd'] if leg=='binance' else 1)
         o=dict(id='gp'+uuid.uuid4().hex[:24],group=g['id'],leg=leg,action=action,
                requested=qty,symbol=g['symbol'] if leg=='binance' else g['mt5_symbol'],
@@ -580,6 +584,8 @@ class Engine:
     def _begin_execution(self, g, action, q=None, started=None, started_ms=None):
         q=direction_quote(q,g)
         key='execution_'+action
+        if q and g.get('leg_lots') and q.get('index_stats'):
+            g.setdefault('index_'+action,dict(q['index_stats']))
         if key in g: return
         g[key]={'started_ms':stamp() if started_ms is None else started_ms}
         if q:
@@ -611,7 +617,7 @@ class Engine:
         bprice=sum(float(o['result']['qty'])*float(o['result']['price']) for o in b)/bqty
         mprice=sum(float(o['result']['qty'])*float(o['result']['price']) for o in m)/mqty
         fx=sum(float(o.get('fx',g['costs']['usdt_usd']))*float(o['result']['qty']) for o in b)/bqty
-        actual=bprice*fx-mprice
+        actual=bprice*fx-g.get('index_factor',1)*mprice
         if reverse_pair(g): actual=-actual
         if signal is None:
             signal=next((o.get('signal_spread') for o in rows if o.get('signal_spread') is not None),None)
@@ -919,7 +925,7 @@ class Engine:
         if first is None: return False
         result=first['result']
         if result.get('status')!='done': return False
-        if abs(result.get('qty',0)-g['qty'])>1e-8:
+        if abs(result.get('qty',0)-index_hedge.target(g,first_leg))>1e-8:
             g['status']='unwinding';g['reason']=f'{first_label} 开仓拒单或部分成交，正在保护性平仓';self.pause(g['reason'])
             self.close_group(g,q);return True
         # Submit the second leg only once. A later pass may finalize its
@@ -927,7 +933,7 @@ class Engine:
         existing=next((o for o in self.state['orders']
                        if o['group']==g['id'] and o['leg']==second_leg and o['action']=='open'),None)
         both_filled=(existing and existing['result'].get('status')=='done'
-                     and abs(existing['result'].get('qty',0)-g['qty'])<1e-8)
+                     and abs(existing['result'].get('qty',0)-index_hedge.target(g,second_leg))<1e-8)
         completed_pair=both_filled and (self._completion_enabled(g) or g.get('entry_dispatch')=='parallel')
         if not completed_pair and self._entry_expired(g):
             if self._completion_enabled(g):self._abort_completion(g,q,self._completion_end_code(g))
@@ -967,12 +973,12 @@ class Engine:
                 if self._entry_expired(g):self._abort_completion(g,second_q,self._completion_end_code(g));return True
             elif self._entry_expired(g) or not valid_quote(second_q,c):
                 g['status']='unwinding';g['reason']='第一腿成交后报价过期或超出敞口期限，正在保护性平仓';self.pause(g['reason']);self.close_group(g,second_q);return True
-            second=self.order(g,second_leg,'open',g['qty'],second_q)
+            second=self.order(g,second_leg,'open',index_hedge.target(g,second_leg),second_q)
         # Keep the normal 100 ms reconciliation backoff and original deadline.
         # No sleep, resubmission, additional write or relaxed fill validation.
         if second['result']['status']!='done' and self._waiting_second_confirmation(g): return True
         self._entry_deadlines.pop(g['id'],None)
-        if second['result']['status']=='done' and abs(second['result']['qty']-g['qty'])<1e-8:
+        if second['result']['status']=='done' and abs(second['result']['qty']-index_hedge.target(g,second_leg))<1e-8:
             actual=self._record_spread(g,'open',g.get('entry_signal',g['entry']))
             if actual is None:
                 # Both legs reported full fills, but the pair basis could not
@@ -1054,7 +1060,7 @@ class Engine:
             raise
 
     def _parallel_open(self, c, p, g, q, previous_open_ms):
-        orders=[self._prepare_order(g,leg,'open',p['qty'],q) for leg in ('binance','mt5')]
+        orders=[self._prepare_order(g,leg,'open',index_hedge.target(g,leg),q) for leg in ('binance','mt5')]
         for o in orders: o['dispatch_mode']='parallel'
         journal_started=time.monotonic()
         self._commit_open(g,orders,previous_open_ms)
@@ -1094,6 +1100,11 @@ class Engine:
     def open(self, c, p, q, grid_index=0, min_entry_spread=None, direction='forward', *, source='auto', request_id=None):
         now=stamp()
         self._last_entry_block=None
+        if index_hedge.enabled(c):
+            if p.get('index_factor')!=index_hedge.factor(c) or not p.get('leg_lots') or q.get('key')!=pair_key(c):
+                raise ValueError('指数配比已变化，请重新连接核验')
+            self._last_entry_block=index_hedge.blocked(index_hedge.risk(self,c,q['key'],now,q))
+            if self._last_entry_block: return
         entry_started=time.monotonic()
         if direction not in ('forward','reverse'):
             raise ValueError('开仓方向与当前组合不符')
@@ -1141,6 +1152,8 @@ class Engine:
         if request_id:g['manual_request_id']=request_id
         if depth:g['liquidity_open']=depth
         if native_pair(c):
+            if index_hedge.enabled(c):
+                g.update(index_factor=p['index_factor'],leg_lots=dict(p['leg_lots']))
             g.update(leg_contracts=copy.deepcopy(p['leg_contracts']),quantity_unit='lot',direction=direction)
             if c.get('pair',{}).get('endpoints'): g['magic']=c['execution']['magic']
         attach_commission_reference(self,c,g)
@@ -1156,7 +1169,7 @@ class Engine:
         self._entry_deadlines[g['id']]=entry_started+c['strategy']['max_unhedged_ms']/1000
         if parallel:
             self._parallel_open(c,p,g,q,previous_open_ms);return
-        first=self.order(g,first_leg,'open',p['qty'],q,opening=True,previous_open_ms=previous_open_ms)
+        first=self.order(g,first_leg,'open',index_hedge.target(g,first_leg),q,opening=True,previous_open_ms=previous_open_ms)
         result=first['result']
         # Only a local pre-submit block on the first leg can be skipped.
         # Exchange rejections, fills and uncertain submissions still pause.
@@ -1246,7 +1259,7 @@ class Engine:
         order=self.order(g,leg,'close',qty,q)
         if (order and order['result'].get('status')=='done'
                 and order['result'].get('qty',0)<order['requested']-1e-8
-                and abs(self.amounts(g)['mt5']-self.amounts(g)['binance'])>1e-8
+                and abs(self.amounts(g)['mt5']-self.amounts(g)['binance']*index_hedge.ratio(g))>1e-8
                 and self.state['enabled']):
             self.pause('单边平仓未完成，继续保护性减仓；新开仓仍暂停')
         return order
@@ -1273,7 +1286,8 @@ class Engine:
         counts=self._close_budget(g,('mt5','binance'))
         if counts is None: return
         prepare_started=time.monotonic()
-        orders=[self._prepare_order(g,leg,'close',qty,q) for leg in ('mt5','binance')]
+        sizes=self.amounts(g) if g.get('leg_lots') else {}
+        orders=[self._prepare_order(g,leg,'close',sizes.get(leg,qty),q) for leg in ('mt5','binance')]
         g['execution_close']['close_prepare_ms']=round((time.monotonic()-prepare_started)*1000,3)
         previous=counts.copy();previous_attempts=g['attempts']
         batch=g['execution_close'].get('parallel_batches',0)+1
@@ -1338,7 +1352,7 @@ class Engine:
 
     def _pause_parallel_residual(self, g):
         if (g.get('execution_close',{}).get('parallel_batches') and not self.uncertain(g)
-                and abs(self.amounts(g)['mt5']-self.amounts(g)['binance'])>1e-8
+                and abs(self.amounts(g)['mt5']-self.amounts(g)['binance']*index_hedge.ratio(g))>1e-8
                 and self.state['enabled']):
             self.pause('单边平仓未完成，继续保护性减仓；新开仓仍暂停')
 
@@ -1449,6 +1463,18 @@ class Engine:
                 code='RECHECK_TARGET' if not self.target(g,g['entry'],q['exit']) else 'RECHECK_NET_PROFIT'
                 self._defer_profit(g,code,q,v)
                 return
+        if g.get('leg_lots'):
+            # A partial reduction can imply a fractional, untradeable lot on
+            # the other symbol. Close only verified, ticket-owned remainders.
+            live=[leg for leg in ('mt5','binance') if amounts[leg]>1e-8]
+            if len(live)==2 and g['status']=='closing':
+                self._parallel_close(g,amounts['mt5'],q,signal)
+            else:
+                for leg in live:
+                    self._close_order(g,leg,amounts[leg],q)
+                    if self.uncertain(g): return
+            if not self.uncertain(g) and max(self.amounts(g).values())<1e-8: self.finalize_flat(g,q)
+            return
         # Remove a pre-existing unmatched excess first. Do not touch the
         # hedged portion until that reduction is confirmed.
         before_m, before_b = amounts['mt5'], amounts['binance']
@@ -1497,7 +1523,7 @@ class Engine:
                 for o in self.state['orders']): return
         if self._completion_enabled(g) and self._entry_deadlines.get(g['id']) is not None:
             orders=[o for o in self.state['orders'] if o['group']==g['id'] and o['action']=='open']
-            if len(orders)==2 and all(o['result'].get('status')=='done' and abs(o['result'].get('qty',0)-g['qty'])<1e-8 for o in orders):
+            if len(orders)==2 and all(o['result'].get('status')=='done' and abs(o['result'].get('qty',0)-index_hedge.target(g,o['leg']))<1e-8 for o in orders):
                 return
         if self._entry_expired(g):
             if self._completion_enabled(g):
@@ -1552,7 +1578,9 @@ class Engine:
                     valuation=g['valuation'],limits=c['strategy'])
             if measure: decision_elapsed += time.monotonic()-started
         started = time.monotonic() if measure else 0
-        opened=[g for g in scoped() if c['strategy'].get('control_mode','auto')!='manual' and
+        index_status=(index_hedge.risk(self,c,market_quote['key'],stamp(),update=True) if index_hedge.enabled(c) else {})
+        self.index_status=index_status
+        opened=[g for g in scoped() if (c['strategy'].get('control_mode','auto')!='manual' or index_status.get('close')) and
                 g['status']=='open' and (not g.get('imported') or g.get('management_enabled'))]
         depth_exits=(self._depth_exits(self._profit_candidates(opened,market_quote),market_quote)
                      if any(self._uses_depth(g) for g in opened) else {})
@@ -1600,6 +1628,8 @@ class Engine:
             s=g['parameters'];v=g['valuation'];reason=''
             if g.get('imported'):
                 if self.target(g,g['entry'],q['exit']) and v['net']>=s['min_net_profit_usd']: reason='接管篮子收窄并盈利'
+            elif index_status.get('close'): reason='指数当日亏损上限'
+            elif index_status.get('trailing_exit'): reason='指数组合移动止盈'
             elif loss: reason='本策略总浮动亏损上限'
             elif s['group_loss_enabled'] and v['net']<=-s['group_max_loss_usd']: reason='单组亏损上限'
             elif s['max_hold_minutes'] and stamp()-g['opened_ms']>=s['max_hold_minutes']*60000: reason='持仓超时'
@@ -1628,6 +1658,7 @@ class Engine:
                 if g['id'] in basket_exit:
                     decision['basket_estimated_net']=sum(x['valuation']['net'] for x in basket)
                     decision['basket_members']=list(members)
+                if index_status: g['index_risk']=dict(index_status)
                 if normal_profit: decision['confirmation']={k:confirmation[k] for k in ('count','required','ready')}
                 self.exit_confirmations.reset(g['id'])
                 g.update(status='closing',reason=reason,exit_signal=q['exit'],exit_decision=decision)
@@ -1668,13 +1699,14 @@ class Engine:
                                   thresholds=(effective_upper,effective_lower))
         open_threshold=-effective_lower if direction=='reverse' else effective_upper
         rollover=rollover_status(s) if s.get('rollover_guard_enabled') else {'blocked':False}
+        index_block=index_hedge.blocked(index_status)
         confirmation={}
         for d in ('forward','reverse'):
             bound=effective_lower if d=='reverse' else effective_upper
             confirmation[d]=self.entry_confirmations.observe(q['key'],s,q,d,bound,
-                enabled=self.state['enabled'] and s.get('control_mode','auto')=='auto' and s.get('direction_mode','forward') in ('auto',d),level=grid_index)
+                enabled=not index_block and self.state['enabled'] and s.get('control_mode','auto')=='auto' and s.get('direction_mode','forward') in ('auto',d),level=grid_index)
         confirmed=confirmation.get(direction,{}).get('ready',False)
-        should_open = (self.state['enabled'] and s.get('control_mode','auto')=='auto' and getattr(self,'entry_candidate_key',q['key'])==q['key'] and not exit_event and all(g['status']=='open' for g in all_active)
+        should_open = (not index_block and self.state['enabled'] and s.get('control_mode','auto')=='auto' and getattr(self,'entry_candidate_key',q['key'])==q['key'] and not exit_event and all(g['status']=='open' for g in all_active)
             and grid_allowed and len(active)<s['max_groups']
             and sum(g['lots'] for g in all_active)+p['lots']<=s['max_total_lots']+1e-9
             and direction is not None and stamp()-self.state['last_open_ms']>=s['cooldown_seconds']*1000
@@ -1686,7 +1718,7 @@ class Engine:
         if should_open:
             self.open(c,p,q,grid_index=grid_index,min_entry_spread=open_threshold,direction=direction)
         elif getattr(self, 'entry_observations', None) is not None:
-            code = ('ENTRY_PAUSED' if not self.state['enabled'] else
+            code = ('INDEX_GUARD' if index_block else 'ENTRY_PAUSED' if not self.state['enabled'] else
                     'OTHER_CANDIDATE' if getattr(self,'entry_candidate_key',q['key'])!=q['key'] else
                     'EXIT_PROCESSING' if exit_event else 'ORDER_PENDING' if any(g['status']!='open' for g in all_active) else
                     'GRID_LIMIT' if not grid_allowed else 'GROUP_LIMIT' if len(active)>=s['max_groups'] else

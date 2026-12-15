@@ -26,7 +26,12 @@
 <p id="quote-latency" class="note">等待行情 · 连接后显示报价年龄与传输方式。</p>
 <p id="quote-summary" class="state">等待双边行情。</p><span id="chart-live-status" class="badge neutral">未连接 · 图表保留历史</span>
 <div id="spread-stats" class="stats" aria-label="价差窗口摘要"></div>
-<div id="pool-chart-controls" class="chart-focus-controls" hidden><label>固定终端对<select id="pool-chart-pair"></select></label><p class="note">切换只改变查看对象。历史、阈值与持仓标记属于所选终端对，不随最优候选拼接。</p></div><div id="chart-focus-controls" class="chart-focus-controls" hidden><label>图表视角<select id="chart-focus"><option value="midpoint" selected>中间价差＋可成交带</option><option value="auto">自动关注</option><option value="forward">卖出报价视角</option><option value="reverse">买入报价视角</option><option value="both">双线对照</option></select></label><p id="chart-focus-description" class="note"></p></div>
+<div id="pool-chart-controls" class="chart-focus-controls" hidden><label>固定终端对<select id="pool-chart-pair"></select></label><p class="note">切换只改变查看对象。历史、阈值与持仓标记属于所选终端对，不随最优候选拼接。</p></div><div id="chart-focus-controls" class="chart-focus-controls" hidden><label>图表视角<select id="chart-focus"><option value="auto" selected>智能单线</option><option value="profit">持仓净盈亏</option><option value="midpoint">中间价差＋可成交带</option><option value="forward">卖出报价视角</option><option value="reverse">买入报价视角</option><option value="both">双线对照</option></select></label><p id="chart-focus-description" class="note"></p></div>
+<section id="index-watch" class="index-box" hidden>
+<div class="index-line"><strong id="index-formula"></strong><span id="index-day"></span></div>
+<div id="index-range" class="index-line"></div><meter id="index-meter" min="0" max="100" aria-label="日内区间位置"></meter>
+<div id="index-motion" class="index-line"></div><div id="index-protection" class="note"></div>
+</section>
 <section id="entry-economics" class="entry-economics" aria-labelledby="entry-economics-heading" hidden>
 <div class="economics-heading"><strong id="entry-economics-heading">每组收益与成本</strong><span id="entry-economics-basis" class="note"></span></div>
 <div id="entry-economics-rows"></div>
@@ -38,6 +43,10 @@
 <details class="monitor-review" id="entry-checks"><summary>开仓检查 <span id="entry-check-summary">等待连接</span></summary><div id="entry-check-list" class="check-list"></div></details>
 <div class="chart-trading-layout">
 <div class="chart-trading-column">
+<div id="chart-cost" hidden title="假设按当前报价开仓后立即平仓。计入预计往返手续费并扣除预计返佣，未计未来滑点和持有费用。已有持仓的盈亏无需再扣一次。">
+<div><span id="chart-cost-label"></span><strong id="chart-cost-total"></strong><small id="chart-cost-detail"></small></div>
+<div class="cost-history"><span>近 5 分钟磨损 · USD</span><svg id="cost-spark" viewBox="0 0 160 32" role="img" aria-label="近五分钟往返磨损趋势"></svg></div>
+</div>
 <div class="chart-wrap"><div id="spread-chart" class="chart" role="img" aria-label="入场与退出可成交价差历史折线图"></div><p id="chart-empty" class="chart-empty">连接后开始积累可成交价差历史。</p></div>
 <details id="position-trend" open hidden>
 <summary>持仓净盈亏 <span id="position-trend-scope"></span></summary>
@@ -128,10 +137,29 @@
 <div id="runtime-plan" class="runtime-plan" role="status">引擎尚未连接。</div></section></details>
 <details class="panel config-panel"><summary>策略、退出条件与费用</summary><section aria-labelledby="execution-heading">
 <div class="heading"><div><p class="eyebrow">自动执行</p><h2 id="execution-heading">策略与自动执行</h2><p id="pair-parameter-scope" class="note" role="status"></p></div><span id="trading-mode" class="badge neutral">未连接</span></div>
-<details class="help-details"><summary>执行与参数说明</summary><p class="note">交易所组合可选择卖交易所／买 MT5 或买交易所／卖 MT5；MT5 配对还可自动选择两种买卖组合。图表和规则按实际终端名或品种名标明买卖组合与报价公式。空仓择向，持仓锁定方向；双边确认平仓后才可换向。启用动态参考价差后，单个 MT5 双品种会用最近可成交价差的 EMA 计算当前上下限，预热不足时回退固定阈值；它只影响新开仓，已有组规则不变。交易所组合将 A 按 USDT/USD 换算，同一 MT5 组合直接相减。先连通和对账，才能启动自动开仓。暂停只停止新开仓；已有交易组会继续按已锁定的规则管理。网格补仓会按“开仓阈值 + 间距 × 次数”逐级增加配对交易组，并受总手数和持仓组数上限共同限制。整篮子模式会等价差条件和整篮子净收益条件同时满足后一次性平仓。</p></details>
+<details class="help-details"><summary>执行与参数说明</summary><p class="note">交易所组合可选择卖交易所／买 MT5 或买交易所／卖 MT5；MT5 配对还可自动选择两种买卖组合。图表和规则按实际终端名或品种名标明买卖组合与报价公式。空仓择向，持仓锁定方向；双边确认平仓后才可换向。启用动态参考价差后，单个 MT5 双品种会用最近可成交价差的 EMA 计算当前上下限，预热不足时回退固定阈值；它只影响新开仓，已有组规则不变。交易所组合将 A 按 USDT/USD 换算，同一 MT5 默认直接相减，指数配比按 A − K × B 计算。先连通和对账，才能启动自动开仓。暂停只停止新开仓；已有交易组会继续按已锁定的规则管理。网格补仓会按“开仓阈值 + 间距 × 次数”逐级增加配对交易组，并受总手数和持仓组数上限共同限制。整篮子模式会等价差条件和整篮子净收益条件同时满足后一次性平仓。</p></details>
 <div class="grid">
 <label id="native-direction-settings" hidden>买卖组合<select id="direction-mode"><option value="auto">两种买卖组合自动选择</option><option value="forward" selected>卖出首个品种／买入另一个品种</option><option value="reverse">买入首个品种／卖出另一个品种</option></select><span class="muted">上下限允许相等、零和负数；两项同时到价且空仓时等待报价区分。修改买卖模式后重新连接生效；已有组买卖方式不变。</span></label>
 <label id="entry-lower-field" hidden>开仓下限（USD/报价单位）<input id="entry-lower" type="number" value="-5" step="0.01"><span id="entry-lower-effective" class="muted"></span></label>
+<section class="index-box" id="index-settings" hidden>
+<label class="check"><input type="checkbox" id="index-enabled"> 启用指数配比与风控</label>
+<p class="note" id="index-hint"></p>
+<div id="index-fields" hidden>
+<div class="grid">
+<label>价差系数 K<input id="index-factor" type="number" min="0.000001" max="10000" step="any" value="1"></label>
+<label>低位观察区（%）<input id="index-low" type="number" min="0" max="100" step="any" value="30"></label>
+<label>高位观察区（%）<input id="index-high" type="number" min="0" max="100" step="any" value="70"></label>
+<label>时段和日界线<select id="index-zone"><option value="Asia/Shanghai">北京时间</option><option value="America/New_York">纽约时间（自动夏令时）</option></select></label>
+<label>允许新开仓起始<input id="index-start" type="time" value="00:00"></label>
+<label>停止新开仓<input id="index-end" type="time" value="00:00"></label>
+<label>组合移动止盈启动（USD）<input id="index-trail-start" type="number" step="0.01" min="0" value="0"></label>
+<label>峰值允许回撤（USD）<input id="index-trail-gap" type="number" step="0.01" min="0" value="0"></label>
+<label>当日亏损上限（USD）<input id="index-daily-limit" type="number" step="0.01" min="0" value="0"></label>
+<label>达到当日上限<select id="index-daily-action"><option value="pause">仅暂停新开仓</option><option value="close">平掉本组合并停手（含全手动模式）</option></select></label>
+</div>
+<p class="note">A 手数为基准，B 手数按 K × A 每点价值 ÷ B 每点价值换算。总手数上限按 A 计。滑点按合成点数设置，B 原价允许偏移为滑点 ÷ K。更改系数前需平仓，重新连接后生效。上下限控制入场，观察分区与动量只作参考。</p>
+<p class="note">起止相同为全天，可跨午夜。时段限制手动和自动开仓。金额填 0 关闭对应保护。自动平仓模式下，组合浮动净收益达到启动金额后按峰值回撤退出，组成员变化重新计峰，原有止盈仍有效。日亏按本组合当日已平净收益加当前浮动净收益计算，含隔夜仓全部浮盈亏及预计返佣。触发后当日禁开，次日需手动启动。</p>
+</div></section>
 <div id="native-reference-settings" hidden><label class="check dynamic-reference-toggle"><input id="native-dynamic-reference" type="checkbox"><span>启用动态参考价差 <span class="field-help" tabindex="0" role="img" aria-label="动态参考价差说明" title="根据最近可成交价差计算平滑参考值。参考窗口越大越稳定，入场偏离越大越谨慎。重新连接后累计 20 个报价才生效，预热期间使用固定阈值；只影响新开仓。">ⓘ</span></span></label><label>参考窗口（分钟）<span class="field-help" tabindex="0" role="img" aria-label="参考窗口说明" title="EMA 的时间平滑窗口。240 分钟表示参考值大约按 4 小时的节奏平滑更新，不是只取 4 小时最高或最低价差。">ⓘ</span><input id="native-reference-window" type="number" min="1" max="43200" step="1" value="240"></label><label>入场偏离参考（USD/报价单位）<span class="field-help" tabindex="0" role="img" aria-label="入场偏离说明" title="卖出首个品种、买入另一个品种，需对应价差高于动态参考加此数值；相反的买卖组合，需对应价差低于动态参考减此数值。数值越大，触发越谨慎。">ⓘ</span><input id="native-entry-deviation" type="number" min="0" max="100000" step="0.1" value="1"></label><p id="native-reference-effective" class="note" role="status">启用后使用最近报价的 EMA 参考，累计至少 20 个报价后生效。</p></div>
 <div class="threshold-field"><label>自动开仓阈值（USD/盎司）<input id="entry" type="number" step="0.01" value="5" min="-100000" max="100000" title="支持负数。“达到或优于”模式按入场价差 ≥ 阈值判断，例如阈值 -15 时，-14 达标，-16 不达标；“等于”模式按比较精度判断。阈值正负不改变所选买卖组合，也不代表交易净收益。"><span id="entry-effective" class="muted">当前生效：未连接</span></label><button id="apply-entry" type="button">应用开仓阈值</button></div>
 <div id="entry-confirmation-settings"><details><summary>开仓连续报价确认</summary><div class="grid">

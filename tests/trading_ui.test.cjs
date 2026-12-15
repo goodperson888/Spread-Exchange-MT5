@@ -1066,6 +1066,7 @@ test('legend visibility immediately rescales a zoom without resurrecting hidden 
  const samples=[now-2000,now-1000,now].map((time_ms,i)=>({...snapshot.quote,time_ms,entry:-.00002+i*.00002,exit:10+i}));
  const f=pageFixture(false,{'/api/trading/status':()=>snapshot,
   '/api/trading/chart?minutes=60':()=>({samples})});
+ f.el('chart-focus').value='both';
  f.el('chart-window').value='60';await f.refresh();f.zoomChart(99,100);f.paint();
  let option=f.charts.at(-1);assert.ok(option.yAxis.max({})>10);
  const name=option.series.find(s=>s.id==='exit').name,calls=f.calls.length;
@@ -1085,6 +1086,7 @@ test('zoomed native band uses its absolute edges and leaves invalid slices empty
   entry:-7.90005+i*.00001,exit:-7.89995+i*.00001}));
  const f=pageFixture(false,{'/api/trading/status':()=>snapshot,
   '/api/trading/chart?minutes=60':()=>({samples})});
+ f.el('chart-focus').value='midpoint';
  f.el('chart-window').value='60';await f.refresh();f.zoomChart(99,100);f.paint();
  let option=f.charts.at(-1);
  assert.ok(option.yAxis.min({})< -7.90005);assert.ok(option.yAxis.max({})> -7.89993);
@@ -1132,6 +1134,7 @@ test('diagnostic wrapper retains native price and terminal tooltip details',asyn
   quote_health:{issues:['B_STALE'],checked_ms:now-1000,b_age_ms:4000,max_quote_age_ms:3000}},snapshot.quote];
  const f=pageFixture(false,{'/api/trading/status':()=>snapshot,
   '/api/trading/chart?minutes=60':()=>({samples:rows})});
+ f.el('chart-focus').value='midpoint';
  f.el('chart-window').value='60';await f.refresh();
  const chart=f.charts.at(-1),hint=chart.tooltip.formatter([
   {seriesId:'midpoint',axisValue:now,value:[now,(snapshot.quote.entry+snapshot.quote.exit)/2]}]);
@@ -1752,12 +1755,13 @@ test('native auto focus follows held forward exit quote and puts its target only
 });
 
 
-test('native default midpoint band preserves negative values, zero crossings and missing intervals',async()=>{
+test('native midpoint band preserves negative values, zero crossings and missing intervals',async()=>{
  const snapshot=nativeChartSnapshot(),at=snapshot.quote.time_ms;
  const samples=[[-10,-8],[-1,1],[8,10]].map(([entry,exit],i)=>({...snapshot.quote,time_ms:at-4000+i*1000,entry,exit}));
  samples.push({...snapshot.quote,time_ms:at-1000,valid:false},{...snapshot.quote});
  const f=pageFixture(false,{'/api/trading/status':()=>snapshot,
   '/api/trading/chart?minutes=60':()=>({samples})});
+ f.el('chart-focus').value='midpoint';
  f.el('chart-window').value='60';await f.refresh();
  const chart=f.charts.at(-1),middle=chart.series.find(s=>s.id==='midpoint'),base=chart.series.find(s=>s.id==='band-base'),band=chart.series.find(s=>s.id==='band-width');
  assert.deepEqual(Array.from(middle.data.slice(0,3),p=>p[1]),[-9,0,9]);
@@ -1780,6 +1784,7 @@ test('midpoint held-position target identifies the executable band edge',async()
   parameters:{target_mode:'contraction',take_contraction_usd:1},valuation:{}}];
  const f=pageFixture(false,{'/api/trading/status':()=>snapshot,
   '/api/trading/chart?minutes=60':()=>({samples:[snapshot.quote]})});
+ f.el('chart-focus').value='midpoint';
  f.el('chart-window').value='60';await f.refresh();
  const marks=f.charts.at(-1).series.find(s=>s.id==='midpoint').markLine.data;
  assert.ok(marks.some(m=>m.yAxis===2.5&&/上沿/.test(m.name)));
@@ -1798,6 +1803,7 @@ test('native chart names follow the displayed terminals and stay escaped when sw
   '/api/trading/chart?minutes=60':()=>({samples:[snapshot.quote]})});
  f.el('chart-focus').options=[{value:'forward'},{value:'reverse'}];
  f.el('direction-mode').options=[{value:'auto'},{value:'forward'},{value:'reverse'}];
+ f.el('chart-focus').value='midpoint';
  f.el('chart-window').value='60';await f.refresh();
  assert.equal(f.el('live-entry-label').textContent,'卖 平台甲<&／买 平台乙');
  assert.equal(f.el('chart-focus').options[0].textContent,'卖 平台甲<&／买 平台乙');
@@ -2026,7 +2032,9 @@ test('manual PAXG shows signed net and follows the close quote, hides estimates 
  assert.ok(line('exit').lineStyle.width>line('entry').lineStyle.width);
  assert.deepEqual(Array.from(line('exit').markLine.data,m=>m.name),['实际开仓','动态保本','#paxg 已锁定止盈']);
  f.el('chart-position-levels').checked=false;f.el('chart-position-levels').onchange();
- assert.equal(line('exit').markLine.data.length,0);assert.equal(line('entry').markLine.data.length,1);
+ assert.equal(line('exit').markLine.data.length,0);assert.equal(line('entry').data.length,0);
+ f.el('chart-focus').value='both';f.el('chart-focus').onchange();
+ assert.equal(line('entry').markLine.data.length,1);
  f.ageRisk(4000);assert.equal(f.el('position-net').textContent,'—');assert.equal(f.el('position-levels').textContent,'');
  assert.ok(f.calls.every(c=>c.method!=='POST'));
 });
@@ -2062,4 +2070,34 @@ test('closed Lighter group retains the deferred exit and separates pending commi
  assert.match(hint,/价差已不达标.*-23.0836.*-22.0264.*-0.0132.*68/);
  assert.match(f.el('groups').innerHTML,/Lighter 成交手续费 1\/2.*缺少手续费字段.*资金费 · 已核验/);
  assert.doesNotMatch(f.el('groups').innerHTML,/资金费待核对|整组费用已核验/);
+});
+
+
+test('smart chart follows a PAXG position, then reverts to entry after closing; profit view is scoped',async()=>{
+ const s=manualSnapshot(),q=s.quote;s.strategy_runtime.direction_mode='forward';
+ const f=pageFixture(false,{'/api/trading/status':()=>s,'/api/trading/chart?minutes=60':()=>({samples:[q]})});
+ const series=id=>f.charts.at(-1).series.find(r=>r.id===id);
+ f.el('chart-window').value='60';await f.refresh();
+ assert.equal(series('entry').data.length,1);assert.equal(series('exit').data.length,0);
+ s.state.groups=[{id:'paxg',key:q.key,pair:q.pair,status:'open',entry:-10,qty:1,contract:100,lots:.01,costs:{},
+   parameters:{target_mode:'contraction',take_contraction_usd:1},valuation:{net:-.3,remaining:{binance:1,mt5:1}}}];
+ await f.refresh();f.paint();assert.equal(series('exit').data.length,1);assert.equal(series('entry').data.length,0);
+ f.el('chart-focus').value='profit';f.el('chart-focus').onchange();
+ assert.equal(series('net-profit').data.at(-1)[1],-.3);assert.equal(series('net-profit').markLine.data[0].yAxis,0);
+ assert.ok(Math.abs(series('net-profit').markLine.data[1].yAxis-.9)<1e-8);
+ s.state.groups=[];await f.refresh();f.paint();assert.equal(series('net-profit').data.length,0);
+ f.el('chart-focus').value='auto';f.el('chart-focus').onchange();assert.equal(series('entry').data.length,1);
+ assert.equal(series('exit').data.length,0);assert.ok(f.calls.every(c=>c.method==='GET'));
+});
+
+test('round-trip widget rejects stale or incomplete depth and shows immediate cost only once',async()=>{
+ const s=manualSnapshot(),q=s.quote;
+ const row={direction:'forward',state:'ready',round_trip:{loss:1.146,top:.84,impact:.306,fees:0,rebate:0,lots:.01}};
+ s.manual_entry_preview={key:q.key,checked_ms:q.time_ms,quote_time_ms:q.time_ms,quote_valid:true,rows:[row]};
+ const f=pageFixture(false,{'/api/trading/status':()=>s,'/api/trading/chart?minutes=60':()=>({samples:[q]})});
+ f.el('chart-window').value='60';await f.refresh();
+ assert.equal(f.el('chart-cost-total').textContent,'1.146 USD');assert.match(f.el('chart-cost-detail').textContent,/0.840.*0.306/);
+ delete row.round_trip;row.depth={code:'LIQUIDITY_DEPTH'};await f.refresh();f.paint();
+ assert.equal(f.el('chart-cost-total').textContent,'—');assert.match(f.el('chart-cost-detail').textContent,/深度不足/);
+ f.ageRisk(4000);assert.match(f.el('chart-cost-detail').textContent,/等待新鲜同步报价/);
 });

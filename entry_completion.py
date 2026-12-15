@@ -43,6 +43,8 @@ def assess(g, first, q, now, book=None):
         fx=1. if native else q.get('usdt_usd',c['usdt_usd'])
         first_fx=1. if native or leg=='mt5' else first.get('fx',c['usdt_usd'])
         second_fx=1. if native or other=='mt5' else fx
+        if leg=='mt5': first_fx*=g.get('index_factor',1)
+        if other=='mt5': second_fx*=g.get('index_factor',1)
         price=first['result']['price'];sell=order_sells(g,other,'open')
         ref=q[other]['bid' if sell else 'ask'];signal=g.get('entry_signal',g['entry'])
         adverse=s['entry_completion_slippage_usd'];floor=signal-adverse
@@ -81,8 +83,8 @@ def assess(g, first, q, now, book=None):
         fees={}
         for side in ('binance','mt5'):
             if native or side=='mt5':
-                opening=g['lots']*fee_rate(g,side,'open')
-                closing=g['lots']*fee_rate(g,side,'close')
+                opening=g.get('leg_lots',{}).get(side,g['lots'])*fee_rate(g,side,'open')
+                closing=g.get('leg_lots',{}).get(side,g['lots'])*fee_rate(g,side,'close')
             else:
                 opening_price=price if leg==side else second_price
                 opening_fx=first_fx if leg==side else second_fx
@@ -90,12 +92,12 @@ def assess(g, first, q, now, book=None):
                 opening=opening_price*g['qty']*opening_fx*c['binance_taker_percent']/100
                 closing=closing_price*g['qty']*fx*c['binance_taker_percent']/100
             if side==leg and finite(first['result'].get('fee')):
-                opening=first['result']['fee']*first_fx
+                opening=first['result']['fee']*(1 if native else first_fx)
             fees[side]=opening+closing
         rebate=sum(max(0,fees[side])*c.get(('mt5_short_rebate_percent' if native else 'binance_rebate_percent') if side=='binance' else 'mt5_rebate_percent',0)/100 for side in fees)
         if native:
-            a,b=(g['lots']*g['leg_contracts'][k] for k in ('binance','mt5'))
-            scale=a if math.isclose(a,b,rel_tol=1e-9,abs_tol=1e-10) else None
+            a,b=(g.get('leg_lots',{}).get(k,g['lots'])*g['leg_contracts'][k] for k in ('binance','mt5'))
+            scale=a if math.isclose(a*g.get('index_factor',1),b,rel_tol=1e-9,abs_tol=1e-10) else None
         else: scale=g['qty']
         cost_guard=not native and g.get('pair',{}).get('exchange')=='lighter' and s.get('liquidity_guard_enabled',False)
         buffer=s.get('liquidity_buffer_usd',.1)*g['qty'] if cost_guard else 0.

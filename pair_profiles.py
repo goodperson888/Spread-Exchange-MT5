@@ -1,4 +1,5 @@
 """Credential-free combination presets. Activation is gated by the runtime, not this file."""
+import index_hedge
 import copy
 import re
 import uuid
@@ -42,6 +43,10 @@ def clean_profile(body, config):
         p[key]=value
     is_pool=p['type']=='mt5_mt5' and body.get('mode')=='pool'
     p.pop('mode',None);p.pop('mt5_pool',None)
+    if (is_pool or p['type']!='mt5_mt5' or p['id']!=pair_info(config)['id'] or
+            any(p[k]!=pair_info(config)[k] for k in ('short_symbol','long_symbol'))):
+        p.pop('index_factor',None)
+        for k in index_hedge.DEFAULTS: p['strategy'].pop(k,None)
     if is_pool:
         from mt5_pool_config import clean_pool
         p['mode']='pool'
@@ -78,6 +83,8 @@ def activate(config, profile):
     # Older saved profiles may predate newly added strategy controls.
     c['strategy']=copy.deepcopy(config.get('strategy',{}));c['strategy'].update(copy.deepcopy(profile.get('strategy',{})))
     saved_strategy=profile.get('strategy',{})
+    for k in index_hedge.DEFAULTS:
+        if k not in saved_strategy: c['strategy'].pop(k,None)
     c['strategy'].update({k:copy.deepcopy(saved_strategy.get(k,v)) for k,v in COMPLETION_DEFAULTS.items()})
     if 'entry_completion_slippage_usd' not in saved_strategy:
         c['strategy']['entry_completion_slippage_usd']=saved_strategy.get('max_slippage_usd',c['strategy'].get('max_slippage_usd',.5))

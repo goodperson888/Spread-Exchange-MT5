@@ -25,6 +25,7 @@ LABELS = {
     'GROUP_LIMIT': '最大交易组数已用满',
     'LOTS_LIMIT': '总手数额度不足',
     'COOLDOWN': '开仓冷却中',
+    'INDEX_GUARD': '指数开仓时段或当日亏损限制',
     'ENTRY_PAUSED': '自动新开仓尚未启用或已暂停',
     'OTHER_CANDIDATE': '本轮优先评估其他候选方向',
     'EXIT_PROCESSING': '本轮优先处理平仓或其他已有订单',

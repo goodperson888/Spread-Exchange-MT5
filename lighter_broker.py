@@ -969,7 +969,11 @@ class LighterBookTicker(BinanceBookTicker):
                 gap=round(max(0,received_counter-previous)*1000,3)
                 self.activity.update(book_gap_ms=gap,max_book_gap_ms=max(gap,self.activity.get('max_book_gap_ms',0)))
             self.activity_times['book']=received_counter
-            self.activity.update(last_book_ms=now,book_messages=self.activity.get('book_messages',0)+1)
+            same=not snapshot and self.value and all(q[k]==self.value[k] for k in ('bid','ask'))
+            self.activity.update(last_book_ms=now,book_messages=self.activity.get('book_messages',0)+1,
+                                 same_price_messages=self.activity.get('same_price_messages',0)+int(bool(same)),
+                                 same_price_streak=self.activity.get('same_price_streak',0)+1 if same else 0,
+                                 book_offset=offset,book_nonce=nonce)
             self.levels=levels;self.offset=offset;self.nonce=nonce
             self.value=q;self.last_received_ms=now;self.connection_state='streaming';self.error=''
             if self._interrupted:

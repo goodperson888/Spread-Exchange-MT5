@@ -12,7 +12,7 @@ from execution_latency import LatencyStats, PROCESS_LATENCY
 from quote_fallback import BackgroundRead
 from pipeline_diagnostics import PhaseTrace
 from channel_evidence import ChannelError
-from quote_health import annotate_invalid, invalid_evidence, gap_context, PROCESS_QUOTE_HEALTH
+from quote_health import book_evidence, annotate_invalid, invalid_evidence, gap_context, PROCESS_QUOTE_HEALTH
 
 
 def milliseconds():
@@ -218,6 +218,8 @@ class QuotePump:
         self.refresh_trigger = None
         self.timing=PhaseTrace();self.history_timing=PhaseTrace()
         self.refresh_policy={}
+        self.rest_latency_ms=0
+        self.rest_measured_at=None
         self.sample_wake = threading.Event()
         self.mt5_fallback = BackgroundRead(lambda:self._read_mt5(discard_older=True),self.changed,'pair-mt5-fallback',source='mt5_fallback')
         self.rest_fallback = BackgroundRead(lambda: observed_quote(self.exchange.quote(self.config['symbol'])),
@@ -265,7 +267,13 @@ class QuotePump:
         """A missing WS book is urgent. Otherwise schedule against its next deadline."""
         status=self.rest_fallback.status(interval)
         lighter=getattr(self.exchange,'name','')=='Lighter'
-        lead=min(max(800 if lighter else 500,status.get('request_ms',0)+100),min(age,skew)*.75)
+        # A single fast response should not erase a recent slow recovery.
+        # Decay the high-water mark once per completed read, not per tick.
+        latency=status.get('request_ms',0)
+        if lighter and status.get('completed_ms')!=self.rest_measured_at:
+            self.rest_measured_at=status.get('completed_ms')
+            self.rest_latency_ms=max(self.rest_latency_ms*.8,latency)
+        lead=min(max(800 if lighter else 500,max(latency,self.rest_latency_ms)+100),min(age,skew)*.75)
         allowed=True;reason='NORMAL';policy=dict(lead_ms=round(lead),interval_ms=round(interval*1000),allowed=True)
         if lighter:
             from lighter_broker import REQUEST_BUDGET
@@ -393,7 +401,10 @@ class QuotePump:
             deadline=remaining
             if getattr(self.exchange,'name','')=='Lighter':
                 deadline=min(remaining,skew-(checked-a_at))
-            if background and a_at<b_at:
+            # Both feeds can be quiet at the same time. Prepare for the next
+            # MT5 tick even if the last WS update arrived just after MT5.
+            quiet=getattr(self.exchange,'name','')=='Lighter' and checked-a_at>=min(age,skew)*.5
+            if background and (a_at<b_at or quiet):
                 rest_interval,allowed,headroom=self._refresh_settings(rest_interval,age,skew,remaining_ms=deadline)
                 self.refresh_policy['needed']=bool(-1000<=checked-b_at<=age and deadline<=headroom)
             # Prepare one throttled background read before the older exchange
@@ -401,7 +412,7 @@ class QuotePump:
             if self.refresh_policy.get('needed'):
                 self.refresh_trigger='AGE_HEADROOM' if age-(checked-a_at)<=deadline else 'ALIGNMENT_HEADROOM'
                 cached,_error=self.rest_fallback.read(rest_interval,allowed=allowed)
-                if remaining<0 and cached is not None:
+                if remaining<0 and cached is not None and cached['observed_ms']>a_at:
                     from trading_config import pair_key
                     from trading_engine import valid_quote
                     if valid_quote(dict(key=pair_key(c),binance=cached,mt5=mt5),c,now=checked):
@@ -430,6 +441,7 @@ class QuotePump:
         elif self.health_pending:
             recovery=dict(checked_ms=checked,a_transport='rest_poll' if self.binance_transport=='REST 回退' else 'ws_push',
                           a_age_ms=checked-market['observed_ms'],b_age_ms=checked-mt5['observed_ms'])
+            recovery.update(book_evidence(market,mt5))
             recovery.update(gap_context(self.stream,self.rest_fallback.status(rest_interval),trigger=self.refresh_trigger,policy=self.refresh_policy))
             PROCESS_QUOTE_HEALTH.recover(q['key'],recovery)
             self.health_pending=False

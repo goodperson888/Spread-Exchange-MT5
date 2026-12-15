@@ -23,7 +23,7 @@ def commission(group, leg, action, now):
     expected = group['symbol'] if a else group['mt5_symbol']
     if (auto and ref.get('symbol') == expected and finite(checked) and 0 <= now-checked <= MAX_AGE_MS
             and row.get('state') == 'ready' and finite(row.get('rate')) and 0 <= row['rate'] <= 10000
-            and finite(row.get('lots')) and abs(row['lots']-group['lots']) <= max(1e-8, group['lots']*.01)
+            and finite(row.get('lots')) and abs(row['lots']-group.get('leg_lots',{}).get(leg,group['lots'])) <= max(1e-8, group.get('leg_lots',{}).get(leg,group['lots'])*.01)
             and row.get('samples', 0) >= MIN_SAMPLES): source = 'history'
     return dict(rate_per_lot_side=rate, source=source)
 
@@ -36,10 +36,10 @@ def estimate(config, plan, quote, reference=None, exchange_reference=None, *, fr
     lots = plan.get('lots')
     if not finite(lots) or lots <= 0: return None
     contracts = plan.get('leg_contracts', {}) if native else {}
-    exposures = ({leg: lots*contracts.get(leg, 0) for leg in ('binance', 'mt5')}
+    exposures = ({leg: plan.get('leg_lots',{}).get(leg,lots)*contracts.get(leg, 0) for leg in ('binance', 'mt5')}
                  if native else dict(binance=plan.get('qty', 0), mt5=lots*plan.get('contract', 0)))
     if not all(finite(v) and v > 0 for v in exposures.values()): return None
-    balanced = math.isclose(exposures['binance'], exposures['mt5'], rel_tol=1e-9, abs_tol=1e-10)
+    balanced = math.isclose(exposures['binance']*plan.get('index_factor',1), exposures['mt5'], rel_tol=1e-9, abs_tol=1e-10)
     scale = exposures['binance'] if balanced else None
     q = quote or {}
     books = {leg:q.get(leg, {}) for leg in exposures}
@@ -50,14 +50,14 @@ def estimate(config, plan, quote, reference=None, exchange_reference=None, *, fr
     directions = ('forward', 'reverse') if s.get('direction_mode') == 'auto' else (s.get('direction_mode','forward'),)
     rows = []
     for direction in directions:
-        group = dict(pair=pair_info(config), direction=direction, costs=c, lots=lots, opened_ms=now,
+        group = dict(pair=pair_info(config), direction=direction, costs=c, lots=lots,leg_lots=plan.get('leg_lots',{}), opened_ms=now,
                      symbol=config['symbol'], mt5_symbol=config['mt5']['symbol'], commission_reference=reference or {})
         fees = {}
         for leg in ('binance', 'mt5'):
             if native or leg == 'mt5':
                 actions = {action:commission(group, leg, action, now) for action in ('open', 'close')}
-                fees[leg] = dict(open=lots*actions['open']['rate_per_lot_side'],
-                                 close=lots*actions['close']['rate_per_lot_side'], basis=actions)
+                fees[leg] = dict(open=plan.get('leg_lots',{}).get(leg,lots)*actions['open']['rate_per_lot_side'],
+                                 close=plan.get('leg_lots',{}).get(leg,lots)*actions['close']['rate_per_lot_side'], basis=actions)
             else:
                 rate = c['binance_taker_percent']
                 fees[leg] = dict(open=books[leg]['ask' if direction=='reverse' else 'bid']*exposures[leg]*fx*rate/100 if prices_ok else None,

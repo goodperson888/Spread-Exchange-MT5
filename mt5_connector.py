@@ -195,7 +195,7 @@ def inspect_linear_terminal(settings, api, terminal, account, result, *, endpoin
             if quote['age_ms'] > 5000 or quote['age_ms'] < -1000:
                 result['warnings'].append(f'{side} {name} 原始时间与本机有偏差；这不是网络延迟，需连接实时行情核对持续更新')
             lots = Decimal(str(settings['pair_lots']))
-            if not lots.is_finite() or not Decimal(str(spec['volume_min'])) <= lots <= Decimal(str(spec['volume_max'])) or lots % Decimal(str(spec['volume_step'])):
+            if not settings.get('index_enabled') and (not lots.is_finite() or not Decimal(str(spec['volume_min'])) <= lots <= Decimal(str(spec['volume_max'])) or lots % Decimal(str(spec['volume_step']))):
                 raise ValueError(f'当前每腿 {lots} 手不符合该品种最小/最大手数或步长')
             row['passed'] = True
         except Exception as exc:
@@ -217,11 +217,16 @@ def inspect_linear_terminal(settings, api, terminal, account, result, *, endpoin
         result['pair_lot_rules'] = dict(min=float(minimum), max=float(maximum), step=float(step))
     if not result['blockers'] and len(specs) == 2:
         config = dict(pair=dict(type='mt5_mt5', short_symbol=names[0]), symbol=names[0], mt5=dict(symbol=names[1]),
-                      strategy=dict(mt5_lots=settings['pair_lots']))
+                      strategy=dict(mt5_lots=settings['pair_lots'],index_enabled=settings.get('index_enabled',False),index_factor=settings.get('index_factor',1)))
         try:
+            import index_hedge
+            index_hedge.validate(config)
             plan = equal_lot_plan(config, specs)
             result.update(pair_ready=True, pair_lots=plan['lots'], symbol=specs['mt5'], quote=result['pair_checks']['mt5']['quote'],
                           code='PAIR_CHECKED', message='双品种规格、相同手数及 USD 盈亏计算校验通过；检查不会下单。')
+            if plan.get('leg_lots'):
+                result.pop('pair_lot_rules',None)
+                result.update(leg_lots=plan['leg_lots'],message='指数配比、各腿手数与 USD 点值校验通过；检查不会下单。')
         except ValueError as exc:
             result['blockers'].append(str(exc))
     return result

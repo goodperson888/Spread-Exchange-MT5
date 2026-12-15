@@ -1,8 +1,9 @@
-"""Same-terminal equal-lot pairs, reusing durable execution and strict native fill proofs.
+"""Same-terminal weighted pairs, reusing durable execution and strict native fill proofs.
 
 The persisted engine quantity is LOTS for these groups. Conversion to native
 contract quantity happens only at the broker boundary; prices stay unscaled.
 """
+import index_hedge
 import copy
 from pipeline_diagnostics import acquire_lock, lock_scope
 import math
@@ -71,6 +72,7 @@ class NativePairPump:
         self.changed=threading.Event();self.stopped=threading.Event();self.lock=threading.Lock()
         self.latest=None;self.version=0;self.error='';self.last_stamp=0
         self.pending_sample=None;self.sample_wake=threading.Event();self.sampling_error=''
+        self.index_monitor=index_hedge.Monitor() if index_hedge.enabled(self.config) else None
         self.reference_entry=None;self.reference_exit=None;self.reference_samples=0;self.reference_time_ms=None
         self.mt5_transport='MT5 双品种报价轮询';self.binance_transport='MT5 品种 A'
         self.thread=threading.Thread(target=self._loop,name='mt5-pair-quotes',daemon=True)
@@ -114,10 +116,14 @@ class NativePairPump:
                     if rows[name] is None:return None
                     quotes[leg]=r.mt5_freshness.observe(rows[name],{**c['mt5'],'symbol':name},discard_older=background)
                     if quotes[leg] is None:return None
+        weight=index_hedge.factor(c)
         q=dict(key=pair_key(c),time_ms=stamp(),usdt_usd=1.,**quotes,
                binance_transport=self.binance_transport,mt5_transport=self.mt5_transport,
-               pair=pair_info(c),entry=quotes['binance']['bid']-quotes['mt5']['ask'],
-               exit=quotes['binance']['ask']-quotes['mt5']['bid'])
+               pair=pair_info(c),entry=quotes['binance']['bid']-weight*quotes['mt5']['ask'],
+               exit=quotes['binance']['ask']-weight*quotes['mt5']['bid'])
+        if self.index_monitor and valid_group_quote(q,q['key'],c['strategy']):
+            with self.lock:
+                q['index_stats']=self.index_monitor.observe(c,q)
         self._add_reference(q)
         return self.publish(q) if publish else q
 
@@ -370,8 +376,8 @@ class NativePairObserver:
                     if max(amounts.values())<1e-8 and not r.engine.uncertain(g):
                         g.update(status='closing',reason='平台外部平仓，双腿成交历史已核对')
                         r.engine.finalize_flat(g,r.quote)
-                    elif abs(amounts['binance']-amounts['mt5'])>1e-8:
-                        g.update(status='attention',reason='平台外部平仓后双腿手数不一致，请对账后平仓')
+                    elif abs(amounts['binance']*index_hedge.ratio(g)-amounts['mt5'])>1e-8:
+                        g.update(status='attention',reason='平台外部平仓后双腿比例不一致，请对账后平仓')
                 if g['status']=='closed' and verified and not g.get('costs_verified'):
                     g['costs_verified']=True;g['valuation']=r.engine.valuation(g,r.quote);changed=True
             if not errors and exposure_matches(r.engine,c,snapshots):
@@ -475,6 +481,7 @@ class NativePairRuntime:
                 self.engine.pause('双品种已连接；启动新开仓前请核对持仓')
                 self.store.sample(quote)
                 self._disconnect_pair_resources();installed=True
+                self.engine.index_status={}
                 self.config=c;self.plan=plan;self.terminal=terminal;self.spec=None;self.binance=None
                 self.engine.state['control_mode']=c['strategy'].get('control_mode','auto')
                 self._native_snapshots={};self._last_mt5_snapshot=snap;self._last_mt5_snapshot_at=time.monotonic();self._mt5_risk_error=''
@@ -551,7 +558,10 @@ class NativePairRuntime:
                         message=f'总手数剩余额度 {remaining:g} 手不足下一组 {lots:g} 手；不缩量开仓，已有持仓继续管理')
         mode=c['strategy'].get('direction_mode','forward')
         directions=(direction,) if direction else ('forward','reverse') if mode=='auto' else (mode,)
-        batches=[[self.terminal.call('margin',symbol=name,lots=lots,
+        targets=getattr(self,'plan',None) or {}
+        sizes=targets.get('leg_lots',{})
+        label=f"A {lots:g} 手 / B {sizes['mt5']:g} 手" if sizes else f'双腿各 {lots:g} 手'
+        batches=[[self.terminal.call('margin',symbol=name,lots=sizes.get(leg,lots),
                   native_position_side=position_side({'pair':c['pair'],'direction':direction},leg))
                   for leg,name in (('binance',short_symbol(c)),('mt5',c['mt5']['symbol']))]
                   for direction in directions]
@@ -561,7 +571,7 @@ class NativePairRuntime:
             if not math.isfinite(required) or required<=0 or not math.isfinite(available): raise ValueError()
             return dict(ready=required<=available,state='ready' if required<=available else 'insufficient',lots=lots,
                         required=required,available=available,checked_ms=stamp(),**capacity,
-                        message=f'按下一组双腿各 {lots:g} 手估算保证金 {required:.2f} USD，可用 {available:.2f} USD')
+                        message=f'按下一组{label}估算保证金 {required:.2f} USD，可用 {available:.2f} USD')
         except (TypeError,ValueError,KeyError):
             return dict(ready=False,state='unavailable',checked_ms=stamp(),message='双品种新开仓保证金未能核验；已有持仓仍可管理')
 

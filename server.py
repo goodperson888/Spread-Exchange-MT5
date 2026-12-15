@@ -27,6 +27,7 @@ from mt5_mcp import DEFAULT_URL as DEFAULT_MCP_URL, McpTerminal, inspect_mcp_ter
 from mt5_paper import inspect_paper_terminal
 from paper_engine import default_state, step as paper_step
 from trading_brokers import Binance, BinanceBookTicker, Terminal, LiveBroker, PaperBroker
+import index_hedge
 from trading_config import validate as validate_trading, plan as executable_plan, pair_key, rollover_status
 from trading_engine import Engine, valid_group_quote
 from channel_evidence import ChannelError, failure_evidence
@@ -1629,6 +1630,7 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
                                      'rollover_utc_minute':display_config['strategy'].get('rollover_utc_minute',0),
                                      'rollover_guard_minutes':display_config['strategy'].get('rollover_guard_minutes',30),
                                      'rollover_status':rollover_status(display_config['strategy']),
+                                     'index_status':getattr(self.engine,'index_status',{}) if index_hedge.enabled(display_config) else {},
                                      'max_quote_age_ms': self.config['strategy']['max_quote_age_ms'],
                                      'max_clock_skew_ms':display_config['strategy']['max_clock_skew_ms'],
                                      'max_groups':display_config['strategy']['max_groups'],
@@ -1776,7 +1778,7 @@ def connection_key(settings):
 def pair_probe_key(config):
     if not native_pair(config): return None
     return (config['pair'].get('id'), short_symbol(config), config['mt5']['symbol'],
-            config['strategy']['mt5_lots'], config['execution']['mode'])
+            config['strategy']['mt5_lots'], config['execution']['mode'],index_hedge.enabled(config),index_hedge.factor(config))
 
 
 def checked_spec(settings, require_applied=False, config=None):
@@ -2184,6 +2186,8 @@ class Handler(BaseHTTPRequestHandler):
                                     profile['mt5_pool']=copy.deepcopy(old['mt5_pool'])
                                 for key in ('strategy','costs','execution','risk_alerts'):
                                     if key in old: profile[key]=copy.deepcopy(old[key])
+                                if any(old.get(k)!=profile.get(k) for k in ('type','mode','short_symbol','long_symbol')):
+                                    for k in index_hedge.DEFAULTS: profile['strategy'].pop(k,None)
                                 if profile['type']=='exchange_mt5' and old.get('exchange','binance')!=profile.get('exchange','binance'):
                                     profile['costs'].update(usdt_usd=1.,usdt_usd_auto=True,binance_fee_auto=True,binance_rebate_percent=0.)
                             rows=[x for x in rows if x['id']!=profile['id']]+[profile]
@@ -2232,7 +2236,8 @@ class Handler(BaseHTTPRequestHandler):
                         probe_settings = settings
                         if native_pair(checked_config):
                             probe_settings = {**settings_for(checked_config), 'pair_lots':checked_config['strategy']['mt5_lots'],
-                                              'pair_execution_mode':checked_config['execution']['mode']}
+                                              'pair_execution_mode':checked_config['execution']['mode'],
+                                              'index_enabled':index_hedge.enabled(checked_config),'index_factor':index_hedge.factor(checked_config)}
                         result = run_probe(probe_settings)
                     with LOCK:
                         LAST_PROBE = dict(key=connection_key(settings), pair_key=pair_probe_key(checked_config),
@@ -2268,7 +2273,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({'ok': True, 'result': inspect_binance_public_ip(config)})
                 return
             if path == "/api/config":
-                with LOCK:
+                from contextlib import nullcontext
+                index_edit='index_enabled' in body.get('strategy',{}) or 'index_factor' in body.get('strategy',{})
+                with (lock_scope(TRADING.lock,'config') if index_edit else nullcontext()), LOCK:
                     current = load_config()
                     if 'expected_pair_id' in body and body['expected_pair_id']!=current.get('pair',{}).get('id','legacy'):
                         raise ValueError('组合已切换，已拒绝旧页面的参数保存；请刷新后编辑当前组合')
@@ -2293,6 +2300,9 @@ class Handler(BaseHTTPRequestHandler):
                         else: lighter.pop('api_private_key',None)
                     saved = deep_merge(current, incoming)
                     errors = validate_config(saved)
+                    if index_edit and not errors and (TRADING.engine.active() or TRADING.engine.state.get('enabled')):
+                        if (index_hedge.enabled(saved),index_hedge.factor(saved))!=(index_hedge.enabled(current),index_hedge.factor(current)):
+                            errors.append('请先暂停自动开仓并完成当前持仓处理，再切换指数配比或修改系数')
                     if errors:
                         self.send_json({'ok': False, 'errors': errors}, 400)
                         return

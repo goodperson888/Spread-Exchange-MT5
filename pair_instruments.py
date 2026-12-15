@@ -1,4 +1,5 @@
 """Pair definitions. Legacy exchange pairs keep their original key and quantity unit."""
+import index_hedge
 import copy
 import math
 from decimal import Decimal
@@ -86,6 +87,7 @@ def pair_info(config):
                 type='mt5_mt5' if native else 'exchange_mt5',
                 short_symbol=short_symbol(config) if native else config['symbol'],
                 long_symbol=config['mt5']['symbol'], quantity_unit='lot' if native else 'oz')
+    if index_hedge.enabled(config): result['index_factor']=index_hedge.factor(config)
     if not native:
         from exchange_venues import venue
         result['exchange']=venue(config)
@@ -99,13 +101,15 @@ def pair_info(config):
 def equal_lot_plan(config, specs):
     lots = Decimal(str(config['strategy']['mt5_lots']))
     if not lots.is_finite() or lots <= 0: raise ValueError('每腿手数必须大于 0')
-    for leg in ('binance', 'mt5'):
+    base=lots
+    targets=index_hedge.lots_for(config,specs,base)
+    for leg,lots in targets.items():
         s = specs[leg]
         minimum, maximum, step = (Decimal(str(s[k])) for k in ('volume_min', 'volume_max', 'volume_step'))
         contract = float(s['contract_size_oz'])
         if (not all(x.is_finite() and x > 0 for x in (minimum, maximum, step)) or
                 not minimum <= lots <= maximum or lots % step):
-            raise ValueError(f"{s['name']} 不支持 {lots} 手，请使用同时符合两个品种步长的手数")
+            raise ValueError(f"{s['name']} 不支持 {lots} 手，请调整基准手数或系数以同时符合各腿手数范围及步长")
         if not math.isfinite(contract) or contract <= 0 or s.get('currency_profit') != 'USD':
             raise ValueError(f"{s['name']} 合约规格无效或盈亏币种不是 USD")
         if int(s.get('trade_mode', -1)) != 4:
@@ -114,7 +118,10 @@ def equal_lot_plan(config, specs):
         raise ValueError('两条腿必须选择不同品种')
     if config.get('pair',{}).get('endpoints') and specs['binance']['contract_size_oz']!=specs['mt5']['contract_size_oz']:
         raise ValueError('多终端同品种相同手数需要相同合约大小，请核对两个黄金合约规格')
-    return dict(lots=float(lots), qty=float(lots), contract=1., quantity_unit='lot',
+    extra={}
+    if index_hedge.enabled(config):
+        extra=dict(leg_lots={k:float(v) for k,v in targets.items()},index_factor=index_hedge.factor(config))
+    return dict(lots=float(base), qty=float(base), **extra, contract=1., quantity_unit='lot',
                 leg_contracts={k:float(v['contract_size_oz']) for k,v in specs.items()},
                 specs=copy.deepcopy(specs), pair=pair_info(config))
 
@@ -147,7 +154,7 @@ def native_valuation(engine, group, quote):
     if g['mode']=='paper':
         from trading_engine import stamp
         days=max(0,(g.get('closed_ms',stamp())-g['opened_ms'])/86400000)
-        swap=-g['lots']*(c.get('mt5_short_swap_per_lot_day',0)+c['mt5_swap_per_lot_day'])*days
+        swap=-(g['lots']*c.get('mt5_short_swap_per_lot_day',0)+g.get('leg_lots',{}).get('mt5',g['lots'])*c['mt5_swap_per_lot_day'])*days
     gross=sum(pnl.values()); before=gross-sum(fees.values())-sum(exits.values())+swap
     verified=bool(g.get('costs_verified')); flat=max(remaining.values())<1e-8
     rounded=lambda x:round(x,8)

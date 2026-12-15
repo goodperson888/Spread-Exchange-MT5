@@ -36,6 +36,8 @@ class LighterStreamDiagnosticsTests(unittest.TestCase):
         self.assertEqual(timing['timings']['callback']['max_ms'],400)
         self.assertTrue(any(r['kind']=='message_gap' and r['elapsed_ms']==3400 for r in timing['events']))
         self.assertEqual(result['activity']['book_messages'],2)
+        self.assertEqual(result['activity']['same_price_streak'],1)
+        self.assertEqual(result['activity']['book_nonce'],11)
         self.assertNotIn('PRIVATE',json.dumps(result,allow_nan=False))
 
     def socket(self,frames):

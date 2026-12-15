@@ -83,6 +83,7 @@ def refresh(monitor, terminal):
         if monitor.stopped.is_set() or monitor is not r.maintenance or not r.connected: return False
         c = copy.deepcopy(r.config)
         if c['mt5']['adapter'] != 'native': return False
+        sizes=(getattr(r,'plan',None) or {}).get('leg_lots',{})
         names = {'mt5':c['mt5']['symbol']}
         if native_pair(c): names['binance'] = short_symbol(c)
         enabled = {leg:name for leg,name in names.items() if c['costs'].get(
@@ -93,7 +94,7 @@ def refresh(monitor, terminal):
     for leg, name in enabled.items():
         try:
             reader=monitor._terminal('commission',leg) if c.get('pair',{}).get('endpoints') else terminal()
-            legs[leg] = reader.call('commission_reference', symbol=name, lots=c['strategy']['mt5_lots'])
+            legs[leg] = reader.call('commission_reference', symbol=name, lots=sizes.get(leg,c['strategy']['mt5_lots']))
         except Exception:
             legs[leg] = dict(symbol=name, checked_ms=int(time.time()*1000), state='unavailable',
                              message='佣金历史读取失败，保留手填估算')
@@ -143,7 +144,7 @@ def fee_rate(group, leg, action):
     row = ref.get('profiles', {}).get(action+'_'+str(side), {})
     rate = row.get('rate')
     if (row.get('state') == 'ready' and finite(rate) and 0 <= rate <= 10000
-            and finite(row.get('lots')) and abs(row['lots']-group['lots'])<=max(1e-8,group['lots']*.01)
+            and finite(row.get('lots')) and abs(row['lots']-group.get('leg_lots',{}).get(leg,group['lots']))<=max(1e-8,group.get('leg_lots',{}).get(leg,group['lots'])*.01)
             and row.get('samples', 0) >= MIN_SAMPLES):
         return rate
     return fallback

@@ -9,6 +9,7 @@ import time
 from collections import OrderedDict
 from pathlib import Path
 
+import index_hedge
 from pair_instruments import native_pair, short_symbol
 from trading_config import pair_key
 from trading_store import storage_error_message
@@ -317,8 +318,10 @@ class ReferenceHistory:
         # Only fill periods for which local executable quote sampling is missing.
         covered={int(q['time_ms'])//interval for q in local_samples
                  if q.get('valid') is not False and start<=q.get('time_ms',0)<=now}
-        expected=max(1,minutes*60000//interval)
-        if len(covered)>=expected*.95:
+        end=now-now%interval
+        # Ignore the partial bucket at the left edge and the still forming one.
+        missing=[at for at in range(start+(-start)%interval,end,interval) if at//interval not in covered]
+        if not missing:
             return dict(state='local',message='所选窗口已有本机采样，无需补取历史参考。',samples=[])
         key=hashlib.sha256((pair_key(config)+'|'+str(minutes)+'|reference-v3').encode()).hexdigest()
         with self.lock:
@@ -328,7 +331,10 @@ class ReferenceHistory:
                 entry=dict(state='idle',rows=[],updated_at=0)
                 self.entries[key]=entry
             if not self.stopped and entry['state'] not in ('loading','queued'):
-                stale=not entry.get('updated_at') or time.monotonic()-entry['updated_at']>(60 if entry['state']=='error' else CACHE_TTL)
+                retry=entry['state']=='error' or entry.get('diagnostics',{}).get('history_cached')
+                elapsed=time.monotonic()-entry['updated_at']
+                new_gap=missing[-1]>=entry.get('checked_end',end)
+                stale=not entry['updated_at'] or elapsed>=(60 if retry or new_gap else CACHE_TTL)
                 if (connected and stale) or (not connected and not entry.get('cache_checked')):
                     if self.pending and self.pending[0]!=key:
                         self.entries[self.pending[0]]['state']='idle'
@@ -338,8 +344,7 @@ class ReferenceHistory:
                     clean['mt5'].pop('mcp_token',None)
                     clean['binance']={'proxy_url':config.get('binance',{}).get('proxy_url','')}
                     clean['lighter']={k:copy.deepcopy(config.get('lighter',{}).get(k)) for k in ('account_index','api_key_index','proxy_url')}
-                    end=now-now%interval
-                    self.pending=(key,clean,period_for(minutes),start-start%interval,end,connected)
+                    self.pending=(key,clean,period_for(minutes),start-start%interval,end,connected,missing)
                     if self.active_key and self.active_key!=key: self.cancel.set()
                     if self.thread is None or not self.thread.is_alive():
                         self.thread=threading.Thread(target=self._run,name='chart-reference-history',daemon=True)
@@ -353,7 +358,7 @@ class ReferenceHistory:
             diagnostics=copy.deepcopy(entry.get('diagnostics',{}))
         fx=1. if native_pair(config) else float(config['costs']['usdt_usd'])
         if not positive(fx): return dict(state='error',message='参考汇率无效，无法计算历史价差。',samples=[])
-        values=[dict(time_ms=row['time_ms'],spread=row['short_close']*fx-row['long_close'])
+        values=[dict(time_ms=row['time_ms'],spread=row['short_close']*fx-index_hedge.factor(config)*row['long_close'])
                 for row in rows if start<=row['time_ms'] and row['time_ms']+interval<=now]
         values=[row for row in values if math.isfinite(row['spread'])]
         ordered=sorted(row['spread'] for row in values)
@@ -371,9 +376,13 @@ class ReferenceHistory:
                 message+=f" 两腿原始 K 线按同一服务器时间配对；横轴按本次共同偏移 {hours:+g} 小时换算，仅供参考，历史夏令时未校准。"
         if not connected: message='未连接；保留已缓存的历史参考，不发起平台请求。'
         if state=='ready' and not values: message='平台未返回可按同一时间配对的完整 K 线，保留空缺。'
-        return dict(state=state,message=message,samples=[row for row in values if row['time_ms']//interval not in covered],
+        unmatched=len(set(missing)-{v['time_ms'] for v in values})
+        if connected and state=='error':message+='。约 1 分钟后自动重试。'
+        if state=='ready' and unmatched:
+            message+=f' {unmatched} 个完整周期无配对数据（可能休市或历史不足），不跨缺口连线。'
+        return dict(state=state,message=message,unpaired_count=unmatched,samples=[row for row in values if row['time_ms']//interval not in covered],
                     stats=stats,interval_ms=interval,period=period_for(minutes),fx=fx,reference_only=True,
-                    source='MT5 双品种收盘价' if native_pair(config) else ('Lighter' if config.get('pair',{}).get('exchange')=='lighter' else '币安')+'合约成交收盘价 × 当前参考汇率 − MT5 收盘价',
+                    source=f'MT5 收盘价 A − {index_hedge.factor(config):g} × B' if index_hedge.enabled(config) else 'MT5 双品种收盘价' if native_pair(config) else ('Lighter' if config.get('pair',{}).get('exchange')=='lighter' else '币安')+'合约成交收盘价 × 当前参考汇率 − MT5 收盘价',
                     coverage_start=values[0]['time_ms'] if values else None,
                     coverage_end=values[-1]['time_ms']+interval if values else None,cache_warning=warning,diagnostics=diagnostics)
 
@@ -392,7 +401,9 @@ class ReferenceHistory:
                         not positive(r.get('long_close')) for r in rows)): return None
             times=[r['time_ms'] for r in rows]
             if times!=sorted(set(times)) or any(t<data['start'] or t+interval>data['end'] for t in times): return None
-            return HistoryRows(rows,data.get('diagnostics',{}))
+            result=HistoryRows(rows,data.get('diagnostics',{}))
+            result.checked_end=data['end']
+            return result
         except (OSError,ValueError,TypeError,KeyError,AttributeError): return None
 
     def _write_cache(self,key,rows,start,end):
@@ -407,27 +418,54 @@ class ReferenceHistory:
         finally:
             temporary.unlink(missing_ok=True)
 
+    def _fill(self,config,period,start,end,cancel,missing,cached):
+        # One bounded request per pass. Repair the new tail before revisiting
+        # older holes (some markets have no bars on weekends).
+        interval=PERIODS[period]
+        prior=cached if cached and cached.diagnostics.get('stage')=='complete' else None
+        keep={row['time_ms']:row for row in prior or () if start<=row['time_ms']<end}
+        holes=[at for at in missing if at not in keep]
+        if not holes and prior: return prior
+        tail=[at for at in holes if prior and at>=prior.checked_end]
+        wanted=tail or holes
+        lo,hi=wanted[0],wanted[-1]+interval
+        fresh=self.fetch(config,period,lo,hi,cancel)
+        info=dict(getattr(fresh,'diagnostics',{}))
+        if prior and prior.diagnostics.get('display_offset_ms')!=info.get('display_offset_ms'):
+            # Never splice two clock regimes. Re-read under one verified clock.
+            if lo!=missing[0] or hi!=missing[-1]+interval:
+                return self.fetch(config,period,missing[0],missing[-1]+interval,cancel)
+            keep={}
+        keep.update((r['time_ms'],r) for r in fresh if start<=r['time_ms']<end)
+        info.update(fetched_count=len(fresh),paired_count=len(keep),unpaired_count=sum(t not in keep for t in missing))
+        return HistoryRows([keep[t] for t in sorted(keep)],info)
+
     def _run(self):
         while True:
             with self.lock:
                 if self.stopped or self.pending is None:
                     self.active_key=None;self.thread=None;return
-                key,config,period,start,end,allow_fetch=self.pending;self.pending=None
+                key,config,period,start,end,allow_fetch,missing=self.pending;self.pending=None
                 self.active_key=key;self.cancel=threading.Event();cancel=self.cancel
                 self.entries[key]['state']='loading'
             try:
-                rows=self._read_cache(key,start,end,PERIODS[period]);from_cache=rows is not None
+                interval=PERIODS[period]
+                rows=self._read_cache(key,start,end,interval)
+                if rows is not None and allow_fetch and missing[-1]>=rows.checked_end: rows=None
+                from_cache=rows is not None
                 if rows is None and not allow_fetch:
                     with self.lock: self.entries[key].update(state='idle',cache_checked=True)
                     continue
-                if rows is None: rows=self.fetch(config,period,start,end,cancel)
+                if rows is None:
+                    cached=self._read_cache(key,start,end,interval,allow_stale=True)
+                    rows=self._fill(config,period,start,end,cancel,missing,cached)
                 if cancel.is_set(): raise Cancelled()
                 warning=''
                 try:
-                    if not from_cache: self._write_cache(key,rows,start,end)
+                    if not from_cache and not hasattr(rows,'checked_end'): self._write_cache(key,rows,start,end)
                 except OSError as exc: warning='参考历史缓存未写入：'+storage_error_message(exc)
                 with self.lock: self.entries[key].update(state='ready',rows=rows,updated_at=time.monotonic(),error='',cache_warning=warning,cache_checked=True,
-                    diagnostics=getattr(rows,'diagnostics',{}))
+                    checked_end=getattr(rows,'checked_end',end),diagnostics=getattr(rows,'diagnostics',{}))
             except Cancelled:
                 with self.lock: self.entries[key]['state']='idle'
             except Exception as exc:
@@ -438,10 +476,11 @@ class ReferenceHistory:
                 cached=(self._read_cache(key,start,end,PERIODS[period],allow_stale=True)
                         if isinstance(exc,HistoryError) and code in ('inconsistent_clocks','ticks_not_advancing','unconfirmed_clock') else None)
                 if cached and getattr(cached,'diagnostics',{}).get('stage')=='complete':
-                    diagnostics={**cached.diagnostics,'history_cached':True,'cache_fallback_ms':int(time.time()*1000)}
+                    diagnostics={**cached.diagnostics,'history_cached':True,'error_code':code,'cache_fallback_ms':int(time.time()*1000),
+                                 'clock_samples':exc.diagnostics.get('clock_samples',[])}
                     with self.lock:self.entries[key].update(state='ready',rows=cached,error='',updated_at=time.monotonic(),
                         diagnostics=diagnostics,cache_checked=True,
-                        cache_warning='MT5 行情停更或本次时基未确认；仅保留此前已验证的历史缓存，末端空缺不补齐。实时交易仍需新鲜同步报价。')
+                        cache_warning='MT5 行情停更或本次时基未确认；仅保留此前已验证的历史缓存，空缺保留，连接时约 1 分钟后重试。')
                 else:
                     with self.lock: self.entries[key].update(state='error',error='历史参考补取失败：'+storage_error_message(exc),updated_at=time.monotonic(),
                         diagnostics=getattr(exc,'diagnostics',dict(period=period,start_ms=start,end_ms=end,checked_ms=int(time.time()*1000))))

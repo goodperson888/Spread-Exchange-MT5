@@ -4,6 +4,8 @@ import close_cause
 
 
 REASON_LABELS = {
+    'INDEX_TRAIL': '指数组合移动止盈',
+    'INDEX_DAILY': '指数当日亏损上限',
     'NONE': '无当前告警',
     'USER_PAUSE': '手动暂停新开仓',
     'ORDER_UNCONFIRMED': '订单成交待确认，暂停新开仓',
@@ -60,6 +62,8 @@ def reason_code(reason):
         ('并发开仓线程创建失败', 'OPEN_DISPATCH_FAILED'),
         ('并发开仓回报待核验', 'ORDER_UNCONFIRMED'),
         ('并发开仓意图不完整', 'RECONCILE_REQUIRED'),
+        ('指数当日亏损', 'INDEX_DAILY'),
+        ('指数组合移动止盈', 'INDEX_TRAIL'),
         ('亏损上限', 'RISK_LIMIT'),
         ('逐组止盈', 'TARGET_REACHED'),
         ('止盈报价已变化', 'TARGET_DEFERRED'),

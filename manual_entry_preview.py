@@ -42,7 +42,7 @@ def preview(config, plan, quote, book, now, *, available=False, references=None,
         reverse=direction=='reverse';row=dict(direction=direction,state='unavailable')
         if valid:
             a,b=books;ex_price=a['ask' if reverse else 'bid'];mt_price=b['bid' if reverse else 'ask']
-            raw=ex_price*fx-mt_price;row.update(quote_spread=raw,exchange_price=ex_price,mt5_price=mt_price,
+            raw=ex_price*fx-plan.get('index_factor',1)*mt_price;row.update(quote_spread=raw,exchange_price=ex_price,mt5_price=mt_price,
                 worst_spread=raw+(1 if reverse else -1)*2*s['max_slippage_usd'],state='quote_only')
             if not native and config.get('pair',{}).get('exchange')=='lighter':
                 g=dict(pair=pair_info(config),direction=direction,costs=config['costs'],lots=plan['lots'],
@@ -50,6 +50,17 @@ def preview(config, plan, quote, book, now, *, available=False, references=None,
                 depth=assess(book,q,plan['qty'],s,'open',now,costs=config['costs'],contract=plan['contract'],
                     mt5_open_fee=fee_rate(g,'mt5','open'),mt5_close_fee=fee_rate(g,'mt5','close'),direction=direction,manual=True)
                 row.update(state='ready' if depth['ready'] else 'blocked',depth=safe_evidence(depth))
+                # Compare the same snapshot in both directions. Bid/ask already
+                # includes the spread; only add incremental book impact once.
+                if (finite(depth.get('exit_vwap')) and finite(depth.get('estimated_round_trip_fees'))
+                        and a['bid']==max(p for p,size in book['bids'] if size>0)
+                        and a['ask']==min(p for p,size in book['asks'] if size>0)):
+                    qty=plan['qty'];units=plan['lots']*plan['contract']
+                    top=(a['ask']-a['bid'])*fx*qty+(b['ask']-b['bid'])*units
+                    impact=max(0.,(abs(depth['exit_vwap']-depth['vwap'])-(a['ask']-a['bid']))*fx*qty)
+                    fees=depth['estimated_round_trip_fees'];rebate=depth['estimated_rebate']
+                    row['round_trip']=dict(top=top,impact=impact,fees=fees,rebate=rebate,
+                                           loss=top+impact+fees-rebate,qty=qty,lots=plan['lots'])
                 if finite(depth.get('executable_spread')):row['estimated_spread']=(-1 if reverse else 1)*depth['executable_spread']
                 # The actual IOC limit is tightened to the last consumed level.
                 if finite(depth.get('limit')):row['worst_spread']=depth['limit']*fx-mt_price+(1 if reverse else -1)*s['max_slippage_usd']

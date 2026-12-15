@@ -51,6 +51,16 @@ class ReferenceTests(unittest.TestCase):
         self.assertEqual(len(r['samples']),2);self.assertEqual(r['stats']['count'],3)
         self.assertEqual(self.fetch.call_count,1)
 
+    def test_index_reference_uses_weight_and_separate_cache(self):
+        self.c=native_config()
+        self.c['pair']['short_symbol']=self.c['symbol']='US30'
+        self.c['mt5']['symbol']='US500.cash'
+        self.c['strategy'].update(index_enabled=True,index_factor=7)
+        self.assertEqual(self.result()['stats']['median'],4006-7*4000)
+        self.c['strategy']['index_factor']=6
+        self.assertEqual(self.result()['stats']['median'],4006-6*4000)
+        self.assertEqual(self.fetch.call_count,2)
+
     def test_full_local_window_does_not_fetch(self):
         end=self.now-self.now%60000
         r=self.result(local=[dict(time_ms=at,valid=True) for at in range(end-59*60000,end+1,60000)])
@@ -173,6 +183,34 @@ class ReferenceTests(unittest.TestCase):
         self.assertEqual(after['diagnostics']['display_offset_ms'],7200000)
         self.assertLessEqual(after['coverage_end'],end)
         self.assertIn('行情停更',after['cache_warning'])
+
+    def test_tail_retries_after_clock_failure_and_merges_only_verified_bars(self):
+        def fill(c,period,start,end,cancel):
+            return HistoryRows([dict(time_ms=t,short_close=4100,long_close=4101)
+                                for t in range(start,end,PERIODS[period])],dict(stage='complete',display_offset_ms=7200000))
+        self.fetch.side_effect=fill
+        before=self.result();end=before['coverage_end']
+        self.fetch.side_effect=HistoryError('stale',{},'inconsistent_clocks')
+        entry=next(iter(self.svc.entries.values()))
+        with patch('chart_reference.time.time',return_value=self.now/1000+120):
+            entry['updated_at']-=120
+            failed=self.result()
+            self.assertTrue(failed['diagnostics']['history_cached'])
+            self.assertEqual(failed['coverage_end'],end)
+            self.assertEqual(self.fetch.call_count,2)
+            self.fetch.side_effect=fill;entry['updated_at']-=61
+            recovered=self.result()
+        self.assertEqual(self.fetch.call_args.args[2:4],(end,end+120000))
+        self.assertEqual(recovered['unpaired_count'],0)
+        self.assertEqual(recovered['stats']['count'],before['stats']['count'])
+        self.assertEqual(recovered['cache_warning'],'')
+
+    def test_single_missing_complete_bucket_in_dense_window_is_requested(self):
+        end=self.now-self.now%60000
+        local=[dict(time_ms=t,valid=t!=end-120000) for t in range(end-59*60000,end+1,60000)]
+        result=self.result(local=local)
+        self.assertEqual(self.fetch.call_args.args[2:4],(end-120000,end-60000))
+        self.assertEqual([x['time_ms'] for x in result['samples']],[end-120000])
 
     def test_frozen_clock_without_verified_cache_does_not_infer_timezone(self):
         self.fetch.side_effect=HistoryError('frozen',dict(error_code='inconsistent_clocks',stage='clock'))

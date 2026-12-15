@@ -66,6 +66,8 @@ def validate(c):
         raise ValueError('价差比较小数位必须为 0～8 的整数')
     c['execution'].setdefault('entry_dispatch', 'auto')
     c['execution'].setdefault('mt5_quote_poll_ms', 50)
+    import index_hedge
+    index_hedge.validate(c)
     if pool_pair(c):
         from mt5_pool_config import candidates
         for fixed in candidates(c).values(): validate(fixed)
@@ -207,7 +209,9 @@ def pair_key(c):
         digest=hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:24]
         return '|'.join(('mt5_pool' if pool_pair(c) else 'mt5_edge',c['execution']['mode'],str(c['execution']['magic']),c['pair']['id'],digest))
     if native_pair(c):
-        return 'mt5_mt5|'+ '|'.join(str(x) for x in (c['execution']['mode'],c['mt5']['adapter'],
+        import index_hedge
+        prefix=('index:'+str(Decimal(str(index_hedge.factor(c))).normalize())+'|') if index_hedge.enabled(c) else ''
+        return prefix+'mt5_mt5|'+ '|'.join(str(x) for x in (c['execution']['mode'],c['mt5']['adapter'],
             c['mt5'].get('terminal_path'),c['mt5'].get('account'),c['mt5'].get('server'),
             short_symbol(c),c['mt5']['symbol'],c['execution']['magic'],c.get('pair',{}).get('id','legacy')))
     from exchange_venues import venue

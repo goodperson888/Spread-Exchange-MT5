@@ -187,7 +187,7 @@ def build_report(state, events):
         'flat_archive 表示后台连续复核当前双边空仓及无挂单后，用户经实时预览和再次读取确认归档，原发送任务已结束；status=closed 仅表示退出运行管理，不证明历史未成交。原订单仍可为 unknown；无 closed_ms、无合成平仓成交，历史收益与费用不计入统计。',
         'reconcile.empty_lookups/first_empty_ms/last_empty_ms为原订单连续成功查询仍未匹配的次数及首末时间，旧开仓请求遇本机限流时暂停确认，不增加次数，最近有效记录最多保留180秒，须等下一次成功查询。网络或响应异常会重置；至少3次、跨度至少20秒后才后台核验当前持仓与挂单。flat_recovery_check及old_unknown_auto_check记录空仓复核进度，间隔至少30秒连续两次通过才提供人工归档确认；核验过期、连接变化或历史查询连续性中断后须重新核验。历史未知不等于已确认未成交。',
         'pair.exchange=lighter 表示 Lighter 主网 USDC 永续；兼容字段 leg=binance 代表交易所腿，usdt_usd/commissions_usdt 在该组按 USDC/USD 和 USDC 费用解释。未核验的非零 fee tick 保留估算，不当作实付手续费。',
-        'pair.type=mt5_mt5 表示同一 MT5 的相同手数组合；兼容字段 leg=binance 在此类组中代表 MT5 品种 A，leg=mt5 代表 MT5 品种 B；direction=forward 为卖 A 买 B，reverse 为买 A 卖 B，旧组缺失时为 forward。执行价差按实际卖出腿−买入腿归一化，反向组为 B−A，图表统一显示 A−B；parameters.exit_spread_usd 和 exit_decision.target_spread 仍为配置的 A−B 绝对阈值。quantity_unit=lot 时 requested/qty/remaining 均为手数，leg_contracts 为各自每手合约大小；platform=mt5，native_position_side=1 为空头、0 为多头。价差使用原始同报价单位价格相减，盈亏各乘各自合约大小。并发适配器调用不代表同一 MT5 终端能并发撮合。',
+        'pair.type=mt5_mt5 表示同一 MT5 双品种组合；兼容字段 leg=binance 在此类组中代表 MT5 品种 A，leg=mt5 代表 MT5 品种 B；direction=forward 为卖 A 买 B，reverse 为买 A 卖 B，旧组缺失时为 forward。执行价差按实际卖出腿−买入腿归一化，反向组为 B−A，图表统一显示 A−B；parameters.exit_spread_usd 和 exit_decision.target_spread 仍为配置的 A−B 绝对阈值。quantity_unit=lot 时 requested/qty/remaining 均为手数，leg_contracts 为各自每手合约大小；platform=mt5，native_position_side=1 为空头、0 为多头。指数配比组按 A−index_factor×B 计算，leg_lots 为各腿目标手数，其他组合直接相减，盈亏各乘各自合约大小。并发适配器调用不代表同一 MT5 终端能并发撮合。',
         'result.close_cause为已确认外部成交的固定原因证据：MT5保留原reason数字码，6表示Stop Out；币安仅将已签名LIQUIDATION强平订单与原成交编号、方向、数量、均价精确匹配后标记强平。liquidation_protection_armed仅表示已安排保护性平仓，不证明已经双平；liquidation_recovery记录本机发现/安排时间和当时剩余数量。缺失原因不等于手动平仓，平台原始时间不用于推算本机耗时。',
         'quote_source=cache表示下单前使用后台缓存报价，refresh表示走原同步报价读取路径；不是纯网络耗时。开仓第二腿缓存需两边本机接收时间均在250毫秒内，同时满足用户配置的更严格行情时效和时差限制；缓存不足仍走原查询，不放宽开仓敞口时限。',
         'pnl_schema_version=2将币安线性合约价差盈亏先以USDT计算后换汇；已平仓的换算汇率固定，不对开平两笔名义本金分别换汇。旧记录的价差变化不能直接当作净收益。',
@@ -248,6 +248,13 @@ def build_report(state, events):
         if g.get('quantity_unit')=='lot':
             row['quantity_unit']='lot';row['leg_contracts']=numbers(g.get('leg_contracts',{}),'binance mt5')
         row['parameters']=numbers(g.get('parameters',{}),'entry_spread_usd entry_lower_usd exit_spread_usd take_contraction_usd max_slippage_usd unwind_slippage_usd max_unhedged_ms max_quote_age_ms max_clock_skew_ms')
+        if g.get('leg_lots'):
+            row['leg_lots']=numbers(g['leg_lots'],'binance mt5')
+            row.update(numbers(g,'index_factor'))
+            row['parameters'].update(numbers(g['parameters'],'index_daily_limit index_trail_start index_trail_gap index_low index_high'))
+            for k in ('index_open','index_close','index_risk'):
+                if k in g:
+                    row[k]=numbers(g[k],'mid low high mean width position count friction strength_5 strength_15 strength_60 momentum_5 momentum_15 momentum_60 peak floor realized floating total')
         row['parameters'].update(exit_parameters(g.get('parameters',{})))
         row['parameters'].update(numbers(g.get('parameters',{}),'entry_confirmation_decimals entry_forward_confirmation_ticks entry_reverse_confirmation_ticks'))
         for direction in ('forward','reverse'):

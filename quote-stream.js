@@ -116,7 +116,7 @@
         const selected={};
         if(['idle','connecting','subscribed','streaming','reconnecting','unavailable','closed'].includes(stream.state))selected.state=stream.state;
         if(['direct','proxy'].includes(stream.route))selected.route=stream.route;
-        for(const field of ['reconnects','connection_number','data_messages','book_messages','app_pings',
+        for(const field of ['reconnects','connection_number','data_messages','book_messages','same_price_messages','same_price_streak','app_pings',
           'client_pings','control_pongs','since_last_message_ms','since_last_book_ms','pong_age_ms',
           'pending_ping_ms','heartbeat_rtt_ms','book_gap_ms','max_book_gap_ms','decode_ms','book_apply_ms'])
           if(Number.isFinite(stream[field])&&stream[field]>=0)selected[field]=stream[field];
@@ -236,9 +236,10 @@
       const lots=g.pair?.type==='mt5_mt5',remaining=g.valuation?.remaining;
       const a=remaining?.binance*(lots?g.leg_contracts?.binance:1);
       const b=remaining?.mt5*(lots?g.leg_contracts?.mt5:1);
-      if(!Number.isFinite(a)||a<=0||!Number.isFinite(b)||Math.abs(a-b)>1e-8)return summary;
+      if(!Number.isFinite(a)||a<=0||!Number.isFinite(b)||Math.abs(a*(g.index_factor||1)-b)>1e-8)return summary;
       units+=a;weighted+=a*g.entry;
     }
+    summary.units=units;
     if(total!==null)summary.even=price+sign*total/units;
     if(Number.isFinite(weighted))summary.entry=sign*weighted/units;
     return summary;

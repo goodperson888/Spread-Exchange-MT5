@@ -10,12 +10,45 @@ const LEGACY_DRAFT_KEY = 'GoldPairLocal.configDraft.v1';
 const SECRET_IDS = new Set(['trading-api-key','trading-api-secret','mt5-mcp-token','lighter-private-key']);
 const dirtyFields = new Set();
 const dirtySecrets = new Set();
+const indexDefaults={enabled:false,factor:1,low:30,high:70,zone:'Asia/Shanghai',start:'00:00',end:'00:00',trail_start:0,trail_gap:0,daily_limit:0,daily_action:'pause'};
+const indexField=k=>'index-'+k.replaceAll('_','-');
+function indexForm(){
+  if(!$('index-settings')||$('index-settings').hidden)return {};
+  return Object.fromEntries(Object.entries(indexDefaults).map(([k,v])=>{
+    const input=$(indexField(k));
+    return ['index_'+k,k==='enabled'?input.checked:typeof v==='number'?(input.value===''?null:Number(input.value)):input.value];
+  }));
+}
+function indexConfigure(c){
+  const p=c.pair||{},a=p.short_symbol,b=c.mt5.symbol;
+  const family=x=>String(x).match(/(?:(?:US|DJI?|DOW)[._-]?30|(?:US|SPX?)[._-]?500|(?:US|NAS|NASDAQ)[._-]?100)(?![0-9])/i)?.[0].match(/[0-9]+/)[0];
+  const box=$('index-settings');if(!box)return;
+  box.hidden=!(p.type==='mt5_mt5'&&p.mode!=='pool'&&!p.endpoints&&family(a)&&family(b));
+  const preset=family(a)==='30'&&family(b)==='500';
+  for(const [k,v] of Object.entries(indexDefaults)){
+    const input=$(indexField(k));
+    if(k==='enabled')input.checked=!box.hidden&&c.strategy.index_enabled===true;
+    else input.value=c.strategy['index_'+k]??(k==='factor'&&preset?7:v);
+  }
+  $('index-hint').textContent=a+' − K × '+b+'。'+(preset?'7 是研究预设，可修改。':'')+'启用后请重新核对手数和开仓上下限。';
+  syncIndex();
+}
+function syncIndex(){
+  if(!$('index-settings')||$('index-settings').hidden)return;
+  const on=$('index-enabled').checked;
+  $('index-fields').hidden=!on;
+  if(on){$('lots').min='0.000001';$('lots').max='10000';$('lots').step='any';}
+  const label=$('lots').closest('label');
+  const title=label&&[...label.childNodes].find(x=>x.nodeType===3&&x.textContent.trim());
+  if(title)title.textContent=on?'品种 A 基准手数':'每组每腿手数（两腿相同）';
+  $('pair-active-detail').textContent=on?'同一 MT5 · 指数配比':'同一 MT5 · 双腿相同手数';
+}
 const sectionFields = {
   mt5: new Set([...Object.values(bindings.mt5), 'mt5-mcp-token']),
   lighter:new Set(['lighter-account-index','lighter-api-key-index','lighter-private-key','lighter-proxy']),
   binance: new Set(['symbol','recv-window','binance-proxy','trading-api-key','trading-api-secret']),
   execution: new Set(['exec-mode','entry-leg','entry-dispatch','mt5-quote-poll-ms','poll-ms','magic','close-retries']),
-  strategy: new Set([...Object.values(bindings.strategy),'entry-completion-on','entry-confirm-mode','entry-spread-guard-on','liquidity-guard-on','grid-enabled','cooldown','max-total','exit-mode','target-mode','native-dynamic-reference','native-reference-window','native-entry-deviation',
+  strategy: new Set([...Object.keys(indexDefaults).map(indexField),...Object.values(bindings.strategy),'entry-completion-on','entry-confirm-mode','entry-spread-guard-on','liquidity-guard-on','grid-enabled','cooldown','max-total','exit-mode','target-mode','native-dynamic-reference','native-reference-window','native-entry-deviation',
     'absolute-exit','direction-mode','entry-lower','require-net','min-net','group-loss-on','group-loss','total-loss-on','total-loss','max-hold','rollover-guard-on','rollover-utc-hour','rollover-utc-minute','rollover-guard-minutes']),
   risk_alerts: new Set(Object.values(bindings.risk_alerts)),
 };
@@ -78,7 +111,7 @@ function formConfig() {
     risk_alerts:Object.fromEntries(Object.entries(bindings.risk_alerts).map(([key,id])=>[key,Number(value(id))])),
     lighter:{account_index:value('lighter-account-index')===''?null:Number(value('lighter-account-index')),api_key_index:Number(value('lighter-api-key-index')||3),api_private_key:value('lighter-private-key'),proxy_url:value('lighter-proxy')},
     binance:{recv_window_ms:Number(value('recv-window')),proxy_url:value('binance-proxy'),api_key:value('trading-api-key'),api_secret:value('trading-api-secret')},
-    strategy:{...Object.fromEntries(Object.entries(bindings.strategy).map(([key,id]) => [key, Number(value(id))])),entry_forward_confirmation_mode:value('entry-confirm-mode')||'at_or_better',entry_reverse_confirmation_mode:value('entry-confirm-mode')||'at_or_better',liquidity_guard_enabled:$('liquidity-guard-on').checked,entry_spread_guard_enabled:$('entry-spread-guard-on').checked,control_mode:value('control-mode')||'auto',direction_mode:value('direction-mode')||'forward',entry_lower_usd:Number(value('entry-lower')||-5),dynamic_reference_enabled:$('native-dynamic-reference').checked,reference_window_minutes:Number(value('native-reference-window')||240),entry_deviation_usd:Number(value('native-entry-deviation')||0),grid_enabled:$('grid-enabled').checked,
+    strategy:{...indexForm(),...Object.fromEntries(Object.entries(bindings.strategy).map(([key,id]) => [key, Number(value(id))])),entry_forward_confirmation_mode:value('entry-confirm-mode')||'at_or_better',entry_reverse_confirmation_mode:value('entry-confirm-mode')||'at_or_better',liquidity_guard_enabled:$('liquidity-guard-on').checked,entry_spread_guard_enabled:$('entry-spread-guard-on').checked,control_mode:value('control-mode')||'auto',direction_mode:value('direction-mode')||'forward',entry_lower_usd:Number(value('entry-lower')||-5),dynamic_reference_enabled:$('native-dynamic-reference').checked,reference_window_minutes:Number(value('native-reference-window')||240),entry_deviation_usd:Number(value('native-entry-deviation')||0),grid_enabled:$('grid-enabled').checked,
       ...entryCompletion,cooldown_seconds:Number(value('cooldown')),max_total_lots:Number(value('max-total')),exit_mode:value('exit-mode'),target_mode:value('target-mode'),exit_spread_usd:Number(value('absolute-exit')),
       require_net_profit:$('require-net').checked,min_net_profit_usd:Number(value('min-net')),group_loss_enabled:$('group-loss-on').checked,group_max_loss_usd:Number(value('group-loss')),
       total_loss_enabled:$('total-loss-on').checked,total_max_loss_usd:Number(value('total-loss')),max_hold_minutes:Number(value('max-hold')),
@@ -202,6 +235,7 @@ function populate(c) {
   syncConditionalFields();
   window.GoldPairPairs?.configure(c);
   window.GoldPairPool?.configure(c);
+  indexConfigure(c);
 }
 function visible(id, show) { $(id).classList.toggle('is-hidden', !show); }
 function syncConditionalFields(source='') {
@@ -219,7 +253,7 @@ function syncConditionalFields(source='') {
       compatibility.textContent='多 MT5 使用各自的 Windows 原生终端；纸面模式读取真实行情，两腿相同手数并核验相同合约大小。';
       compatibility.classList.toggle('error',value('mt5-adapter')!=='native');
     } else if(same) {
-      compatibility.textContent='同一 MT5 双品种使用 Windows 原生终端；纸面模式也需读取该终端的两路真实行情，双腿相同手数。';
+      compatibility.textContent='同一 MT5 双品种使用 Windows 原生终端；纸面模式也需读取该终端的两路真实行情，默认双腿相同手数，指数配比按点值换算。';
       compatibility.classList.toggle('error',value('mt5-adapter')!=='native');
     } else if (incompatible) {
       compatibility.textContent='当前组合不能实盘：MT5 MCP 只提供只读行情。页面保留你的选择；需要实盘时请改用 Windows MT5 原生终端。';
@@ -415,6 +449,7 @@ function showPairResult(r) {
     if(row.verification?.passed)lines.push('USD 线性盈亏计算：多空、涨跌四项校验通过');
     for(const error of row.errors||[])lines.push(`${side}待处理：${error}`);
   }
+  if(r.leg_lots)lines.push('指数配比已核验 · A '+r.leg_lots.binance+' 手 / B '+r.leg_lots.mt5+' 手');
   if(r.pair_lot_rules) {
     const rule=r.pair_lot_rules;
     lines.push(`两腿共同手数规则：最小 ${rule.min} / 步长 ${rule.step} / 最大 ${rule.max} 手${r.pair_lots!==undefined?'；当前每腿 '+r.pair_lots+' 手':''}`);
@@ -437,6 +472,7 @@ function previewPlan() {
   if(window.GoldPairPool?.preview())return;
   if(window.GoldPairPairs?.info()?.type==='mt5_mt5') {
     const p=window.GoldPairPairs.info();
+    if(indexForm().index_enabled){message('plan-result',p.short_symbol+' − '+value('index-factor')+' × '+value('mt5-symbol')+' · A '+value('lots')+' 手。检查 MT5 后显示按点值换算的双腿手数。');return;}
     message('plan-result',`卖 ${p.short_symbol} / 买 ${value('mt5-symbol')}：每腿 ${value('lots')} 手。\n连接时分别读取两腿合约大小、手数范围和步长；相同手数可能对应不同名义金额。`);
     return;
   }
@@ -544,7 +580,8 @@ $('check-mt5').onclick = () => action('check-mt5', async () => {
     for (const [key,id] of [['contract_size_oz','contract'], ['volume_min','volume-min'], ['volume_step','volume-step']]) $(id).value = mt5[key];
     const rule=same?result.pair_lot_rules:null;
     $('lots').step = rule?.step??mt5.volume_step; $('lots').min = rule?.min??mt5.volume_min; $('lots').max = rule?.max??mt5.volume_max;
-    message('config-status', same?'已核对两腿并应用终端账户与规格；两腿按共同手数规则校验，仍未启用交易。':'已自动应用终端账户、服务器和黄金规格。仍未启用交易。');
+    syncIndex();
+    message('config-status', same?'已核对两腿并应用终端账户与规格；两腿手数规则已校验，仍未启用交易。':'已自动应用终端账户、服务器和黄金规格。仍未启用交易。');
     await calculatePlan(true);
   }
 });
@@ -601,11 +638,12 @@ for(const input of document.querySelectorAll('input:not([readonly]), select')) {
       message('public-ip-result','代理配置已修改，请重新检测币安出口 IP。');
     }
     if(Object.values(bindings.mt5).includes(input.id) || input.id==='mt5-mcp-token' ||
-       (window.GoldPairPairs?.info()?.type==='mt5_mt5'&&['lots','exec-mode'].includes(input.id))) {
+       (window.GoldPairPairs?.info()?.type==='mt5_mt5'&&['lots','exec-mode','index-enabled','index-factor'].includes(input.id))) {
       hasResult=false; controls();
       message('mt5-result','连接配置已修改，请重新检查 MT5；显示的规格为上次保存值。');
     }
-    if(['lots','symbol','mt5-symbol','mt5-adapter','account','mt5-server'].includes(input.id)) {
+    if(input.id.startsWith('index-'))syncIndex();
+    if(['index-enabled','index-factor','lots','symbol','mt5-symbol','mt5-adapter','account','mt5-server'].includes(input.id)) {
       previewPlan();
       clearTimeout(planTimer);
       if(hasResult) planTimer=setTimeout(()=>calculatePlan(true),500);
