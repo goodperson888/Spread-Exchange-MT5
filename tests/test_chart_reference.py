@@ -66,6 +66,17 @@ class ReferenceTests(unittest.TestCase):
         r=self.result(local=[dict(time_ms=at,valid=True) for at in range(end-59*60000,end+1,60000)])
         self.assertEqual(r['state'],'local');self.fetch.assert_not_called()
 
+    def test_compensation_is_visible_in_history_and_export(self):
+        from reference_diagnostics import ReferenceDiagnostics
+        self.c=native_config()
+        self.fetch.side_effect=lambda *args:HistoryRows(self.rows(*args),dict(stage='complete',
+            display_offset_ms=7200000,clock_state='shared_compensated',history_clock_adjustment_ms=-27019))
+        self.assertIn('自动补偿 -27.0 秒',self.result()['message'])
+        export=ReferenceDiagnostics();export.set_chart(self.svc.diagnostics())
+        chart=export.snapshot()['chart_reference'][0]
+        self.assertEqual(chart['clock_state'],'shared_compensated')
+        self.assertEqual(chart['history_clock_adjustment_ms'],-27019)
+
     def test_unsupported_adapter_keeps_local_history_without_synthetic_reference(self):
         self.c['mt5']['adapter']='paper'
         r=self.result()
@@ -338,6 +349,41 @@ class ClockTests(unittest.TestCase):
     def test_stale_common_ticks_and_different_leg_clocks_remain_blocked(self):
         with self.assertRaisesRegex(HistoryError,'未确认服务器时间'):self.verify(self.probes(advancing=False))
         with self.assertRaisesRegex(HistoryError,'两腿时间不一致'):self.verify(self.probes(other_offset=3600000))
+
+    def test_only_stable_shared_drift_is_compensated(self):
+        for zone,skew in [(7200000,-27000),(-7200000,27000),(0,-27000)]:
+            probes=self.probes(offset=zone+skew)
+            for i,probe in enumerate(probes):
+                if i%3:probe['ticks']['A']=probes[i-1]['ticks']['A']
+            offset,diag=self.verify(probes)
+            self.assertEqual(offset,zone)
+            self.assertEqual(diag['history_clock_adjustment_ms'],skew)
+        for case in ('one_symbol','different','large','unstable'):
+            with self.subTest(case=case):
+                probes=self.probes(offset=7200000-27000)
+                for i,probe in enumerate(probes):
+                    if case=='one_symbol':probe['ticks']['A']=probes[0]['ticks']['A']
+                    if case=='different':probe['ticks']['A']-=5000
+                    if case=='large':probe['ticks']={k:t-50000 for k,t in probe['ticks'].items()}
+                    if case=='unstable':probe['ticks']={k:t+1000*i for k,t in probe['ticks'].items()}
+                with self.assertRaisesRegex(HistoryError,'未能确认'):self.verify(probes)
+
+    def test_compensated_read_preserves_bar_grid_and_excludes_forming_candle(self):
+        c=native_config();zone=7200000;skew=-27000;end=1700000040000;start=end-120000
+        terminal=Mock();cancel=threading.Event();cancel.wait=Mock(return_value=False)
+        observations=iter(end+5000+400*i for i in range(10))
+        def call(command,**kw):
+            now=next(observations);tick=now+zone+skew
+            if command=='chart_clock':
+                return dict(observed_ms=now,ticks={name:tick for name in (c['symbol'],c['mt5']['symbol'])})
+            self.assertEqual(kw['clock_offset_ms'],zone)
+            return dict(symbol=kw['symbol'],observed_ms=now,tick_time_ms=tick,current_bar_ms=tick//60000*60000,
+                        bars=[dict(t=start+zone,close=4),dict(t=start+zone+60000,close=99)])
+        terminal.call.side_effect=call
+        with patch('trading_brokers.Terminal',return_value=terminal):
+            rows=fetch_bars(c,'M1',start,end,cancel)
+        self.assertEqual([r['time_ms'] for r in rows],[start])
+        self.assertEqual(rows[0]['source_time_ms'],start+zone)
 
     def test_missing_and_jumping_clock_cannot_create_history(self):
         probes=self.probes();probes[0]['ticks']['A']=None

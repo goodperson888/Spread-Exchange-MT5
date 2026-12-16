@@ -297,6 +297,9 @@
           if(pendingQuotes.length>30000)pendingQuotes=pendingQuotes.slice(-30000);
           const quotes=rows.filter(q=>Number.isFinite(q.entry)&&Number.isFinite(q.exit));
           if(quotes.length&&(!latestLive||quotes.at(-1).time_ms>=latestLive.time_ms))latestLive=quotes.at(-1);
+          const previous=last?.manual_entry_preview;
+          if(previous?.quote_valid&&rows.some(r=>r.key===previous.key&&r.valid===false&&r.time_ms>=previous.quote_time_ms))
+            previous.quote_valid=false;
           const live=payload.live;
           if(live&&live.key===key&&live.time_ms===currentQuote()?.time_ms&&last?.connected){
             if(last.strategy_runtime)last.strategy_runtime.entry_confirmation=live.entry_confirmation;
@@ -628,6 +631,14 @@
     return preview?.quote_valid&&preview.key===q?.key&&now-preview.checked_ms<=age&&
       (preview.valid_until_ms==null||now<=preview.valid_until_ms);
   }
+  // SSE samples depth at most every 100 ms. Display a complete, dated estimate
+  // between samples, never a mix of the new quote and older book calculations.
+  function recentBookPreview(q){
+    const p=last?.manual_entry_preview;
+    if(!freshPreview(q)||!last.capabilities?.reconciled||last.state?.recovery)return null;
+    const lag=q.time_ms-p.quote_time_ms;
+    return lag>=0&&lag<=500?p:null;
+  }
   function renderChecks(q){
     if(!el('entry-check-list'))return;
     const s=last?.strategy_runtime||{},state=last?.state||{},now=Date.now(),labels=nativeLabels(q||last);
@@ -656,17 +667,22 @@
       if(automatic&&cooldown>0)add(`开仓冷却剩余 ${cooldown} 秒`,false);
       if(s.rollover_status?.blocked)add(s.rollover_status.message||'时段保护',false);
       const held=active.find(g=>g.key===q?.key),options=[];
+      const lighter=last.pair?.exchange==='lighter'||q?.pair?.exchange==='lighter';
+      const preview=lighter&&valid?recentBookPreview(q):null;
       for(const d of ['forward','reverse']){
         if(!['auto',d].includes(s.direction_mode||'forward')||held&&(held.direction||'forward')!==d)continue;
         const rev=d==='reverse',v=rev?q?.exit:q?.entry,b=rev?q?.entry_lower_threshold??s.entry_lower_usd:q?.entry_threshold??s.entry_spread_usd;
+        const name=rev?labels.buy:labels.sell;
+        if(lighter){
+          const row=preview?.rows?.find(r=>r.direction===d);
+          if(row?.depth&&Number.isFinite(row.allowed_qty))
+            add(`${name} · 保护价内可用 ${precise(row.allowed_qty)} / 需要 ${precise(row.required_qty)} · 最近试算${row.state==='ready'?'通过':'未通过'}`,row.state==='ready'?true:null);
+          else add(`${name} · ${valid?'等待盘口试算':'等待新鲜同步报价'}`,null);
+        }
         if(!valid||![v,b].every(Number.isFinite))continue;
         const distance=entryDistance(s,d,v,b),confirmed=s.entry_confirmation?.[d];
         const sign=s[`entry_${d}_confirmation_mode`]==='equal'?'≈':rev?'≤':'≥';
-        const name=rev?labels.buy:labels.sell;
         options.push({distance,label:`${name} · ${precise(v)} ${sign} ${precise(b)} · ${distance?'还差 '+precise(distance):'已到价'}${confirmed?` · 连续 ${confirmed.count}/${confirmed.required}`:''}`});
-        const row=last.manual_entry_preview?.rows?.find(r=>r.direction===d);
-        if(row?.depth&&freshPreview(q)&&(!last.manual_entry_preview.quote_time_ms||last.manual_entry_preview.quote_time_ms===q.time_ms))
-          add(`${name} · 保护价内可用 ${precise(row.allowed_qty)} / 需要 ${precise(row.required_qty)} · ${row.state==='ready'?'试算通过':'试算未通过'}`,row.state==='ready'?true:null);
       }
       if(automatic&&options.length){
         options.sort((a,b)=>a.distance-b.distance);
@@ -674,7 +690,15 @@
       }
     }
     text('entry-check-summary',checks.find(x=>x.ok===false)?.label||'查看实时条件 · 提交前再次核验');
-    if(el('entry-checks').open)el('entry-check-list').innerHTML=checks.map(x=>`<div class="${x.ok?'check-ok':x.ok===false?'check-wait':''}">${escape(x.label)}</div>`).join('');
+    if(!el('entry-checks').open)return;
+    const list=el('entry-check-list'),style=x=>x.ok?'check-ok':x.ok===false?'check-wait':'';
+    if(list.children?.length!==checks.length){
+      list.innerHTML=checks.map(x=>`<div class="${style(x)}">${escape(x.label)}</div>`).join('');
+    }else checks.forEach((x,i)=>{
+      const node=list.children[i];
+      if(node.className!==style(x))node.className=style(x);
+      if(node.textContent!==x.label)node.textContent=x.label;
+    });
   }
   let pnlHistory=null,pnlChart=null,position=null,trendScope='',lastTrendAt=0,profitPoints=[],profitScope='';
   const money=x=>Math.abs(x)>0&&Math.abs(x)<.005?`${x>0?'+':''}${precise(x)} USD`:usd(x);
@@ -1604,10 +1628,10 @@
     const direction=view.held||(view.mode==='reverse'||view.mode==='auto'&&view.field==='exit'?'reverse':'forward');
     const d=preview?.rows?.find(r=>r.direction===direction),row=report?.rows?.find(r=>r.direction===direction);
     const ready=last?.connected&&!currentQuoteWait()&&freshPair(q);
-    const aligned=ready&&freshPreview(q)&&preview.quote_time_ms===q.time_ms;
+    const sampled=lighter&&ready&&recentBookPreview(q);
     const snapshot=ready&&report?.quote_fresh&&last.quote?.key===q.key&&report.quote_time_ms===q.time_ms&&row?
       {loss:row.immediate_round_trip_loss,top:row.spread_loss,fees:row.total_fees,rebate:row.estimated_rebate,lots:report.lots}:null;
-    let estimate=lighter?(aligned?d?.round_trip:null):snapshot;
+    let estimate=lighter?(sampled?d?.round_trip:null):snapshot;
     // Native commissions are per lot. Keep the connected pair's fee basis,
     // but reprice BOTH spreads from this tick, including unequal index lots.
     if(!estimate&&!lighter&&ready&&isNative(last)&&q.key===last.quote?.key&&row&&
@@ -1627,13 +1651,13 @@
     el('chart-cost').hidden=!last?.connected;
     const unit=v=>Number.isFinite(v)?v.toFixed(3):'—';
     const size=legs?`${view.labels.a} ${precise(legs.binance)} 手 / ${view.labels.b} ${precise(legs.mt5)} 手`:lots?precise(lots)+' 手':'';
-    text('chart-cost-label',(lighter?'整笔':'一档')+'即开即平预计磨损'+(loss!==null&&size?' · '+size:''));
+    text('chart-cost-label',(lighter?'整笔':'一档')+'即开即平预计磨损'+(size?' · '+size:'')+(sampled?' · '+date(sampled.checked_ms)+' 试算':''));
     text('chart-cost-total',loss===null?'—':unit(loss)+' USD');
     const action=direction==='reverse'?view.labels.buy:view.labels.sell;
     const spread=ready&&isNative(last)&&Number.isFinite(q.exit-q.entry)?'价差带宽 '+unit(q.exit-q.entry)+' 点 · ':'';
     text('chart-cost-detail',loss!==null?action+' · '+spread+'一档点差 '+unit(estimate.top)+(lighter?' + 多档冲击 '+unit(estimate.impact):'')+
       ' + 手续费 '+unit(estimate.fees)+' − 预计返佣 '+unit(estimate.rebate)+' USD':!ready?'等待新鲜同步报价':
-      aligned&&d?.depth?.code==='LIQUIDITY_DEPTH'?'保护价内往返深度不足，无法估算整笔成本':'等待成本估算');
+      sampled&&d?.depth?.code==='LIQUIDITY_DEPTH'?'保护价内往返深度不足，无法估算整笔成本':lighter?'等待盘口试算':'等待成本估算');
     const second=Math.floor(now/1000),prev=costPoints.at(-1);
     if(prev?.[0]===second&&prev[1]===loss)return;
     if(prev?.[0]===second)costPoints.pop();
@@ -1646,7 +1670,7 @@
       path+=(prior&&at-prior<=3?'L':'M')+(158-156*(second-at)/Math.max(15,second-costPoints[0][0])).toFixed(1)+' '+
         (max===min?16:29-26*(v-min)/(max-min)).toFixed(1);prior=at;
     }
-    el('cost-history').hidden=loss===null||!path.includes('L');
+    el('cost-history').hidden=!path.includes('L');
     el('cost-spark').innerHTML=el('cost-history').hidden?'':'<title>最低 '+unit(min)+' · 最高 '+unit(max)+' USD</title><path fill="none" stroke="#a65e21" stroke-width="1.7" d="'+path+'"/>';
   }
   function drawProfit(now,start,end){
@@ -2125,7 +2149,7 @@
         if(!freshPair(currentQuote())||currentQuoteWait()||!freshPreview(currentQuote()))renderManualControls(pendingControls||last.config_pending||Boolean(connectionConfigNotice()));
         else renderClosePreview();
         if(hadPosition&&!position||el('chart-focus').value==='profit'&&Date.now()-lastPaintAt>=1000)paintSoon();
-        if(!freshPair(currentQuote())||currentQuoteWait())renderRoundTrip(nativeChartView(),Date.now());
+        if(!freshPair(currentQuote())||currentQuoteWait()||last.pair?.exchange==='lighter'&&!recentBookPreview(currentQuote()))renderRoundTrip(nativeChartView(),Date.now());
       }
     }
   }},1000);

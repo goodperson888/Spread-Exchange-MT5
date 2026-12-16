@@ -2102,6 +2102,34 @@ test('round-trip widget rejects stale or incomplete depth and shows immediate co
  f.ageRisk(4000);assert.match(f.el('chart-cost-detail').textContent,/等待新鲜同步报价/);
 });
 
+test('Lighter checks and cost survive faster quotes but retire blocked, invalid or expired estimates',async()=>{
+ const s=manualSnapshot(),q=s.quote,t=q.time_ms;
+ s.strategy_runtime.direction_mode='forward';
+ const row={direction:'forward',depth:{code:'LIQUIDITY_READY'},state:'ready',allowed_qty:8.15864,required_qty:1,
+   round_trip:{loss:1.075,top:.88,impact:.195,fees:0,rebate:0,lots:.01}};
+ const preview={key:q.key,checked_ms:t,quote_time_ms:t,valid_until_ms:t+3000,quote_valid:true,rows:[row]};
+ const f=pageFixture(false,{'/api/trading/status':()=>({...s,manual_entry_preview:preview}),'/api/trading/chart?minutes=60':()=>({samples:[q]})});
+ f.el('chart-window').value='60';f.el('entry-checks').open=true;await f.refresh();f.listeners.visibilitychange();await flushUI();
+ const checks=()=>f.el('entry-check-list').innerHTML,total=()=>f.el('chart-cost-total').textContent;
+ const count=()=>checks().match(/<div/g).length,initial=count();
+ const tick=(ms,detail,valid=true)=>{
+   const time_ms=t+ms;
+   f.streams.at(-1).emit({samples:[{...q,time_ms,valid,entry:q.entry+ms/1000}],
+     live:detail&&{key:q.key,time_ms,preview:{...preview,checked_ms:time_ms,quote_time_ms:time_ms,...detail}}});f.paint();
+ };
+ for(const ms of [20,45,80]){
+   tick(ms);assert.deepEqual([count(),total()],[initial,'1.075 USD']);assert.match(checks(),/8\.15864/);
+ }
+ tick(100,{rows:[{...row,round_trip:undefined,state:'blocked',depth:{code:'LIQUIDITY_DEPTH'}}]});
+ tick(130);assert.equal(total(),'—');assert.match(f.el('chart-cost-detail').textContent,/深度不足/);assert.doesNotMatch(checks(),/试算通过/);
+ tick(200,{});assert.equal(total(),'1.075 USD');tick(220,null,false);assert.equal(total(),'—');
+ tick(240);assert.equal(total(),'—');assert.doesNotMatch(checks(),/8\.15864/);
+ tick(300,{valid_until_ms:t+340});tick(320);f.ageRisk(400);
+ assert.deepEqual([count(),total()],[initial,'—']);assert.doesNotMatch(checks(),/8\.15864/);
+ tick(420,{});tick(960);assert.equal(total(),'—');assert.doesNotMatch(checks(),/8\.15864/);
+ assert.ok(f.calls.every(c=>c.method==='GET'));
+});
+
 test('US index cost tracks the latest streamed quote with both lot sizes and hides the empty sparkline',async()=>{
  const s=manualSnapshot(),q=s.quote;
  s.pair=q.pair={type:'mt5_mt5',short_symbol:'US30cash',long_symbol:'US500cash',index_factor:7};

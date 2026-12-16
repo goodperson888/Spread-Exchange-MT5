@@ -19,6 +19,8 @@ from reference_diagnostics import PROCESS_REFERENCE_DIAGNOSTICS
 PERIODS={'M1':60000,'M5':300000,'M15':900000}
 CACHE_TTL=900
 MAX_POINTS=4000
+MAX_HISTORY_ADJUSTMENT_MS=60000
+HISTORY_JITTER_MS=2000
 
 
 class Cancelled(Exception): pass
@@ -57,7 +59,7 @@ def native_clock(terminal, names, cancel, check, diagnostics):
         return observed,[ticks[n] for n in names]
     observed,ticks=capture(first)
     offsets=[t-observed for t in ticks]
-    if all(abs(x)<=120000 for x in offsets):
+    if all(abs(x)<=120000 for x in offsets) and (len(names)!=2 or min(map(abs,offsets))<=10000):
         diagnostics.update(clock_state='utc_compatible',display_offset_ms=0)
         return 0
     if len(names)==2:
@@ -72,6 +74,9 @@ def native_clock(terminal, names, cancel, check, diagnostics):
                     if gap>120 else 'MT5 最新报价过旧或本机与平台时间偏移无法确认')
             raise HistoryError(reason+'，请检查行情和本机时间',diagnostics,'inconsistent_clocks')
         advances=[0,0]
+        # A fixed residual on both advancing symbols may be PC clock drift or
+        # a delayed feed. It is evidence for display only, never tick freshness.
+        changes=[]
         for _ in range(8):
             if cancel.wait(.35): raise Cancelled()
             observed2,ticks2=capture(terminal.call('chart_clock',timeout_seconds=check()))
@@ -81,14 +86,30 @@ def native_clock(terminal, names, cancel, check, diagnostics):
                 residual=after-observed2-offset
                 if abs(residual)>120000:
                     raise HistoryError('MT5 报价时间跳变或过旧，暂不配对历史，请稍后重试',diagnostics,'clock_jump')
-                if after>before and abs(residual)<=10000:
-                    advances[i]+=1
+                if after>before:
+                    changes.append((observed2,i,residual))
+                    if abs(residual)<=10000:advances[i]+=1
             # One fresh update from each symbol or two from the more active
             # one. Both results must still pass their own bar clock checks.
             if sum(advances)>=2:
                 diagnostics['clock_state']='shared_advancing' if all(advances) else 'single_advancing'
                 return offset
+            if (len({at for at,_,_ in changes})>=3 and len({leg for _,leg,_ in changes})==2
+                    and changes[-1][0]-changes[0][0]>=1000):
+                # The newest relative tick has the least sampling delay. Keep
+                # the quarter-hour offset separate so bar keys stay aligned.
+                residuals=[v for _,_,v in changes]
+                adjustment=max(residuals)
+                if (10000<abs(adjustment)<=MAX_HISTORY_ADJUSTMENT_MS
+                        and adjustment-min(residuals)<=HISTORY_JITTER_MS):
+                    diagnostics.update(clock_state='shared_compensated',history_clock_adjustment_ms=adjustment,
+                                       clock_tolerance_ms=10000)
+                    return offset
             observed,ticks=observed2,ticks2
+        if changes and not sum(advances):
+            delta=max(v for _,_,v in changes)/1000
+            raise HistoryError(f'MT5 报价有更新，扣除时区后与本机相差约 {abs(delta):.1f} 秒，未能确认两品种的稳定偏差',
+                               diagnostics,'unconfirmed_clock')
         raise HistoryError('MT5 未确认服务器时间，可能休市、报价稀疏或本机时间有偏差，请检查终端行情和系统时间',diagnostics,'ticks_not_advancing')
     offset=round(sum(offsets)/len(offsets)/60000)*60000
     if abs(offset)>14*3600000 or any(abs(x-offset)>10000 for x in offsets):
@@ -197,6 +218,7 @@ def fetch_bars(config,period,start,end,cancel):
             offset=exchange_clock(terminal,settings['symbol'],cancel,check,diagnostics)
         if offset%interval:
             raise HistoryError('报价时间偏移与历史周期不匹配，暂不换算显示时间',diagnostics)
+        adjustment=diagnostics.get('history_clock_adjustment_ms',0)
         def read(symbol,leg):
             diagnostics['stage']='rates'
             result=terminal.call('chart_rates',symbol=symbol,period=period,start_ms=start+offset,end_ms=end+offset,
@@ -208,18 +230,22 @@ def fetch_bars(config,period,start,end,cancel):
             row=dict(clock_row(leg,tick,observed),bar_count=len(result.get('bars',[])))
             if positive(result.get('current_bar_ms')): row['current_bar_ms']=result['current_bar_ms']
             diagnostics['legs'].append(row)
-            tolerance=120000 if native_pair(config) else diagnostics['clock_tolerance_ms']
-            if not positive(tick) or not positive(observed) or abs(tick-observed-offset)>tolerance:
+            tolerance=diagnostics.get('clock_tolerance_ms',120000)
+            if not positive(tick) or not positive(observed) or abs(tick-observed-offset-adjustment)>tolerance:
                 detail=f'（平台原始时间−本机 {int(tick-observed)} ms）' if positive(tick) and positive(observed) else '（时间字段缺失）'
                 raise HistoryError('MT5 最新报价过旧或原始时间与已验证偏移不一致'+detail+'，历史时基尚未确认',diagnostics)
-            if not native_pair(config):
-                previous=diagnostics['clock_samples'][-1]
+            if adjustment or not native_pair(config):
+                previous=next(s for s in reversed(diagnostics['clock_samples']) if s['leg']==leg)
                 if observed<previous['observed_ms'] or tick<previous['tick_time_ms']:
                     raise HistoryError('MT5 历史读取期间时间倒退，暂不配对历史，请稍后重试',diagnostics,'clock_jump')
             current=result.get('current_bar_ms')
-            if (offset or not native_pair(config)) and (not positive(current) or current%interval or
-                           not 0<=tick-current<interval+(120000 if native_pair(config) else 0)):
+            if (offset or adjustment or not native_pair(config)) and (not positive(current) or current%interval or
+                           not 0<=tick-current<interval+(120000 if native_pair(config) and not adjustment else 0)):
                 raise HistoryError('MT5 当前 K 线与报价的原始时基不一致，暂不换算历史，请导出诊断',diagnostics,'bar_clock_mismatch')
+            if adjustment:
+                # A fast PC may already be in the next minute. Do not cache
+                # the server's forming candle as a completed historical bar.
+                return [bar for bar in result['bars'] if bar['t']+interval<=current]
             return result['bars']
         long=read(settings['symbol'],'mt5')
         if native_pair(config): short=read(short_symbol(config),'binance')
@@ -406,6 +432,9 @@ class ReferenceHistory:
                 message+=f" 两腿原始 K 线按同一服务器时间配对；横轴按本次共同偏移 {hours:+g} 小时换算，仅供参考，历史夏令时未校准。"
         if not connected: message='未连接；保留已缓存的历史参考，不发起平台请求。'
         if state=='ready' and not values: message='平台未返回可按同一时间配对的完整 K 线，保留空缺。'
+        if state=='ready' and connected and diagnostics.get('history_clock_adjustment_ms'):
+            delta=diagnostics['history_clock_adjustment_ms']/1000
+            message+=f' 历史校验已自动补偿 {delta:+.1f} 秒（扣除时区后 MT5 相对本机），不影响实盘校验。'
         unmatched=len(set(missing)-{v['time_ms'] for v in values})
         if connected and state=='error':message+='。约 1 分钟后自动重试。'
         if state=='ready' and unmatched:
