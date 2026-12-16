@@ -60,6 +60,36 @@ def native_clock(terminal, names, cancel, check, diagnostics):
     if all(abs(x)<=120000 for x in offsets):
         diagnostics.update(clock_state='utc_compatible',display_offset_ms=0)
         return 0
+    if len(names)==2:
+        # A single terminal supplies both raw bar series. Last-trade times
+        # can differ, so use the newer symbol, never the mean of two ticks.
+        quantum=15*60000
+        offset=round(max(offsets)/quantum)*quantum
+        diagnostics.update(clock_tolerance_ms=120000,display_offset_ms=offset)
+        if abs(offset)>14*3600000 or any(abs(x-offset)>120000 for x in offsets):
+            gap=abs(ticks[0]-ticks[1])/1000
+            reason=(f'MT5 两腿时间不一致，{names[ticks.index(min(ticks))]} 最新报价落后 {gap:g} 秒'
+                    if gap>120 else 'MT5 最新报价过旧或本机与平台时间偏移无法确认')
+            raise HistoryError(reason+'，请检查行情和本机时间',diagnostics,'inconsistent_clocks')
+        advances=[0,0]
+        for _ in range(8):
+            if cancel.wait(.35): raise Cancelled()
+            observed2,ticks2=capture(terminal.call('chart_clock',timeout_seconds=check()))
+            if observed2<=observed or any(b<a for a,b in zip(ticks,ticks2)):
+                raise HistoryError('MT5 报价时间跳变，暂不配对历史，请稍后重试',diagnostics,'clock_jump')
+            for i,(before,after) in enumerate(zip(ticks,ticks2)):
+                residual=after-observed2-offset
+                if abs(residual)>120000:
+                    raise HistoryError('MT5 报价时间跳变或过旧，暂不配对历史，请稍后重试',diagnostics,'clock_jump')
+                if after>before and abs(residual)<=10000:
+                    advances[i]+=1
+            # One fresh update from each symbol or two from the more active
+            # one. Both results must still pass their own bar clock checks.
+            if sum(advances)>=2:
+                diagnostics['clock_state']='shared_advancing' if all(advances) else 'single_advancing'
+                return offset
+            observed,ticks=observed2,ticks2
+        raise HistoryError('MT5 未确认服务器时间，可能休市、报价稀疏或本机时间有偏差，请检查终端行情和系统时间',diagnostics,'ticks_not_advancing')
     offset=round(sum(offsets)/len(offsets)/60000)*60000
     if abs(offset)>14*3600000 or any(abs(x-offset)>10000 for x in offsets):
         raise HistoryError('MT5 两腿时间不一致或报价停更，无法确认共同历史时基；请导出诊断',diagnostics,'inconsistent_clocks')

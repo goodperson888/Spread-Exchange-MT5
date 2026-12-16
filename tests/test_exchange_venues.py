@@ -64,7 +64,7 @@ class VenueTests(unittest.TestCase):
         c=config();c['lighter']=dict(account_index=123,api_private_key='secret-private')
         p=clean_profile(dict(name='Lighter 黄金',type='exchange_mt5',exchange='lighter',short_symbol='XAU',long_symbol='XAUUSD'),c)
         self.assertEqual(p['exchange'],'lighter');self.assertNotIn('secret-private',json.dumps(p))
-        saved=activate(c,p);self.assertEqual(venue(saved),'lighter');self.assertEqual(saved['lighter'],c['lighter'])
+        saved=activate(c,p);self.assertEqual(venue(saved),'lighter');self.assertIsNone(saved['lighter']['account_index']);self.assertFalse(saved['lighter']['api_private_key'])
         self.assertEqual(capture(saved)['exchange'],'lighter')
         self.assertTrue(p['costs']['usdt_usd_auto']);self.assertEqual(p['costs']['usdt_usd'],1)
         c['costs'].update(usdt_usd=.9,binance_rebate_percent=80)

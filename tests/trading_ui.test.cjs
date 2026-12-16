@@ -2101,3 +2101,23 @@ test('round-trip widget rejects stale or incomplete depth and shows immediate co
  assert.equal(f.el('chart-cost-total').textContent,'—');assert.match(f.el('chart-cost-detail').textContent,/深度不足/);
  f.ageRisk(4000);assert.match(f.el('chart-cost-detail').textContent,/等待新鲜同步报价/);
 });
+
+test('US index cost tracks the latest streamed quote with both lot sizes and hides the empty sparkline',async()=>{
+ const s=manualSnapshot(),q=s.quote;
+ s.pair=q.pair={type:'mt5_mt5',short_symbol:'US30cash',long_symbol:'US500cash',index_factor:7};
+ s.plan={lots:.01,leg_lots:{binance:.01,mt5:.07},leg_contracts:{binance:1,mt5:1}};
+ const fees={binance:{round_trip:.01},mt5:{round_trip:0}};
+ s.entry_economics={mode:'paper',lots:.01,quote_fresh:true,quote_time_ms:q.time_ms,exposures:{binance:.01,mt5:.07},
+   rows:[{direction:'forward',fees,total_fees:.01,estimated_rebate:0,immediate_round_trip_loss:12}]};
+ const f=pageFixture(false,{'/api/trading/status':()=>s,'/api/trading/chart?minutes=60':()=>({samples:[q]})});
+ f.el('chart-window').value='60';await f.refresh();f.listeners.visibilitychange();await flushUI();
+ const tick={...q,time_ms:q.time_ms+25,entry:-712.76,exit:-709.66,
+   binance:{...q.binance,bid:48290.04,ask:48290.34},mt5:{...q.mt5,bid:7000,ask:7000.4}};
+ f.streams.at(-1).emit({samples:[tick]});f.paint();
+ assert.equal(f.el('chart-cost-total').textContent,'0.041 USD');
+ assert.match(f.el('chart-cost-label').textContent,/US30cash 0.01 手.*US500cash 0.07 手/);
+ assert.match(f.el('chart-cost-detail').textContent,/3.100 点/);
+ assert.equal(f.el('cost-history').hidden,true);
+ f.streams.at(-1).emit({samples:[{...tick,time_ms:tick.time_ms+100,valid:false}]});f.paint();
+ assert.equal(f.el('chart-cost-total').textContent,'—');
+});

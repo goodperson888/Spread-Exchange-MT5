@@ -18,7 +18,7 @@ class ReferenceDiagnostics:
                               ('stage',('initialize','clock','rates','exchange','align','complete')),
                               ('error_code',('unconfirmed_clock','missing_time','inconsistent_clocks','clock_jump',
                                              'unstable_offset','ticks_not_advancing','bar_clock_mismatch','fetch_failed')),
-                              ('clock_state',('utc_compatible','shared_advancing','mt5_advancing')),
+                              ('clock_state',('utc_compatible','shared_advancing','single_advancing','mt5_advancing')),
                               ('alignment',('mt5_to_exchange_utc',))]:
                 if entry.get(k) in allowed:item[k]=entry[k]
             for key in ('clock_samples','legs'):

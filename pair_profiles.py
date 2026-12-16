@@ -1,6 +1,8 @@
 """Credential-free combination presets. Activation is gated by the runtime, not this file."""
 import index_hedge
 import copy
+import json
+from pathlib import Path
 import re
 import uuid
 from pair_instruments import pair_info,pool_pair
@@ -72,8 +74,68 @@ def clean_profile(body, config):
     return p
 
 
-def activate(config, profile):
+CONNECTION_SECTIONS=('mt5','binance','lighter')
+CREDENTIAL_FIELDS={'binance':('api_key','api_secret'),
+                   'lighter':('account_index','api_key_index','api_private_key')}
+
+
+def connections(config):
+    # Private local config only. Never include these in capture() / the catalogue.
+    return {section:copy.deepcopy(config.get(section,{})) for section in CONNECTION_SECTIONS}
+
+
+def credential_sources(config, profiles, archive):
+    """Deduplicate complete bundles locally. Never put secrets in the picker."""
+    target=pair_info(config)
+    venue=target.get('exchange')
+    if venue not in CREDENTIAL_FIELDS: return {}
+    current=config.get(venue,{})
+    # Never complete an unrelated half-entered key with another account's secret.
+    if venue=='binance' and (current.get('api_key') or current.get('api_secret')): return {}
+    if venue=='lighter' and current.get('api_private_key'): return {}
+    options={};seen=set()
+    for profile in profiles:
+        pid=profile['id']
+        if pid==target['id']: continue
+        source=archive.get(pid,{}).get(venue,{})
+        bundle={k:source.get(k) for k in CREDENTIAL_FIELDS[venue]}
+        if venue=='lighter':
+            if (type(bundle['account_index']) is not int or not 0<=bundle['account_index']<2**48 or
+                type(bundle['api_key_index']) is not int or not 2<=bundle['api_key_index']<=254 or
+                not re.fullmatch(r'(?:0x)?[0-9a-fA-F]{80}',str(bundle['api_private_key']))): continue
+            if current.get('account_index') is not None and current['account_index']!=bundle['account_index']: continue
+            if (current.get('account_index') is not None or current.get('api_key_index',3)!=3) and current.get('api_key_index',3)!=bundle['api_key_index']: continue
+        elif not all(isinstance(v,str) and v.strip() for v in bundle.values()): continue
+        identity=tuple(bundle.values())
+        if identity in seen: continue
+        seen.add(identity)
+        options[pid]=bundle
+    return options
+
+
+def reuse_credentials(config, profiles, archive, source_id=None):
+    venue=pair_info(config).get('exchange')
+    options=credential_sources(config,profiles,archive)
+    if source_id is None:
+        if len(options)!=1 or config[venue].get('credentials_cleared'): return
+        source_id=next(iter(options))
+    if source_id not in options:
+        raise ValueError('当前凭据已填写或来源已变化，请刷新后核对当前组合')
+    settings=config[venue]
+    settings.update(options[source_id])
+    settings.pop('credentials_cleared',None)
+    settings['credential_source']=source_id
+
+
+def activate(config, profile, saved_connections=None):
     c=copy.deepcopy(config)
+    if profile['id']!=pair_info(config)['id']:
+        defaults=json.loads(Path(__file__).with_name('config.example.json').read_text(encoding='utf-8'))
+        c.update(connections(defaults))
+        for section in CONNECTION_SECTIONS:
+            c[section].update(copy.deepcopy((saved_connections or {}).get(section,{})))
+        if not saved_connections:
+            c['mt5']['adapter']='native'
     c['pair']={k:profile[k] for k in ('id','name','type','short_symbol')}
     if profile['type']=='exchange_mt5': c['pair']['exchange']=profile.get('exchange','binance')
     c.pop('mt5_pool',None)

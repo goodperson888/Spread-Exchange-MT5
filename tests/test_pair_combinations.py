@@ -64,12 +64,12 @@ class PairDefinitionTests(unittest.TestCase):
         for value in ('PRIVATE','SECRET','TOKEN','mcp_token','api_key','terminal_path','account','server'):
             self.assertNotIn(value,text)
 
-    def test_native_activation_preserves_shared_credentials_and_uses_unit_fx(self):
+    def test_native_activation_starts_without_credentials_and_uses_unit_fx(self):
         c=config();c['binance']['api_key']='shared-key'
         p=pair_profiles.capture(native_config());p['costs']['usdt_usd']=.99
         switched=pair_profiles.activate(c,p)
         self.assertTrue(native_pair(switched));self.assertEqual(switched['costs']['usdt_usd'],1)
-        self.assertEqual(switched['binance']['api_key'],'shared-key')
+        self.assertFalse(switched['binance']['api_key'])
         self.assertEqual(switched['mt5']['symbol'],'GOLD-SPOT')
 
     def test_new_profile_gets_distinct_magic_but_does_not_change_source(self):

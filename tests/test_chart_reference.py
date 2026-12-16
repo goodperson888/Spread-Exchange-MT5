@@ -324,8 +324,19 @@ class ClockTests(unittest.TestCase):
         self.assertEqual(len(diag['clock_samples']),4)
         self.assertEqual(self.verify(self.probes(offset=-7200000))[0],-7200000)
 
+    def test_same_terminal_can_use_active_symbol_while_other_quote_is_older(self):
+        for leg in ('A','B'):
+            probes=self.probes()
+            older=probes[0]['ticks'][leg]-45000
+            for probe in probes:probe['ticks'][leg]=older
+            offset,diag=self.verify(probes)
+            self.assertEqual(offset,7200000);self.assertEqual(diag['clock_state'],'single_advancing')
+            self.assertEqual(len(diag['clock_samples']),6)
+            probes[1]['ticks'][leg]=probes[1]['observed_ms']+7200000
+            self.assertEqual(self.verify(probes)[1]['clock_state'],'shared_advancing')
+
     def test_stale_common_ticks_and_different_leg_clocks_remain_blocked(self):
-        with self.assertRaisesRegex(HistoryError,'未同时确认报价更新'):self.verify(self.probes(advancing=False))
+        with self.assertRaisesRegex(HistoryError,'未确认服务器时间'):self.verify(self.probes(advancing=False))
         with self.assertRaisesRegex(HistoryError,'两腿时间不一致'):self.verify(self.probes(other_offset=3600000))
 
     def test_missing_and_jumping_clock_cannot_create_history(self):

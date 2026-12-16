@@ -70,7 +70,7 @@
     node('entry-leg').options[0].textContent=same?'品种 A 优先（买卖随本组方向）':'币安优先（先卖币安，再买 MT5）';
     node('entry-leg').options[1].textContent=same?'品种 B 优先（买卖随本组方向）':'MT5 优先（先买 MT5，再卖币安）';
     for(const [id,key] of [['mt5-short-fee','mt5_short_commission_per_lot_side'],['mt5-short-rebate','mt5_short_rebate_percent'],['mt5-short-swap','mt5_short_swap_per_lot_day']])node(id).value=config.costs[key]??0;
-    // Connection settings are shared; instrument identity lives in the selected combination.
+    // Named combinations own the symbols edited in the combination manager.
     for(const id of ['exchange-symbol-field','mt5-symbol']) {
       const input=id==='mt5-symbol'?node(id):node('symbol');
       if(input)input.disabled=Boolean(config.pair?.id&&config.pair.id!=='legacy');
@@ -116,7 +116,7 @@
     node('pair-template').value=p?.type==='mt5_mt5'?'native':'exchange';
     node('pair-exchange').value=p?.exchange||'binance';
     node('pair-native-mode').value=p?.mode==='pool'?'pool':'same';
-    node('pair-short').value=p?.short_symbol||'XAUUSDT';node('pair-long').value=p?.long_symbol||current?.mt5?.symbol||'';
+    node('pair-short').value=p?.short_symbol||'XAUUSDT';node('pair-long').value=p?.long_symbol||'';
     node('pair-activate').disabled=!p||p.id===catalogue.active_id;
     node('pair-delete').disabled=!p||p.id===catalogue.active_id;
     const s=p?.strategy,c=p?.costs;
@@ -146,6 +146,7 @@
   node('pair-manage').onclick=()=>work(async()=>{
     if(!loaded)throw Error('本机配置尚未加载，请稍后重试');
     if(dirtyFields.size||credentialsDirty)await saveConfig();
+    await window.GoldPairPool?.save();
     await refresh();node('pair-manager-result').classList.remove('error');
     node('pair-manager-result').textContent='选择组合仅预览；设为当前组合后需要重新连接和对账。';
     node('pair-manager').showModal();
@@ -180,8 +181,10 @@
        (p.mode==='pool')!==(node('pair-template').value==='native'&&node('pair-native-mode').value==='pool'))throw Error('组合有未保存修改，请先保存');
     await api('/api/pairs/activate',{id:selected});
     const response=await api('/api/config');
-    clearDraft();dirtyFields.clear();populate(response.config);
-    await refresh(selected);node('pair-manager-result').textContent='已切换当前组合，自动交易未启动。请到连接设置检查，再连接行情与对账。';
+    clearDraft();dirtyFields.clear();populate(response.config);previewPlan();updateSaveButton();
+    const c=response.config;
+    const hint=c.credential_source_name?`已从「${c.credential_source_name}」复制同平台凭据。`:c.credential_choices?.length?'请在连接设置中选择凭据来源，或自行填写。':'';
+    await refresh(selected);node('pair-manager-result').textContent=`已切换当前组合，自动交易未启动。${hint}请检查连接并对账。`;
     window.dispatchEvent(new Event('gold-pair-activated'));
   });
   node('pair-delete').onclick=()=>work(async()=>{

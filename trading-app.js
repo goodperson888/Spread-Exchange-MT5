@@ -1605,20 +1605,35 @@
     const d=preview?.rows?.find(r=>r.direction===direction),row=report?.rows?.find(r=>r.direction===direction);
     const ready=last?.connected&&!currentQuoteWait()&&freshPair(q);
     const aligned=ready&&freshPreview(q)&&preview.quote_time_ms===q.time_ms;
-    const estimate=lighter?(aligned?d?.round_trip:null):ready&&report?.quote_fresh&&report.quote_time_ms===q.time_ms&&row?
+    const snapshot=ready&&report?.quote_fresh&&last.quote?.key===q.key&&report.quote_time_ms===q.time_ms&&row?
       {loss:row.immediate_round_trip_loss,top:row.spread_loss,fees:row.total_fees,rebate:row.estimated_rebate,lots:report.lots}:null;
+    let estimate=lighter?(aligned?d?.round_trip:null):snapshot;
+    // Native commissions are per lot. Keep the connected pair's fee basis,
+    // but reprice BOTH spreads from this tick, including unequal index lots.
+    if(!estimate&&!lighter&&ready&&isNative(last)&&q.key===last.quote?.key&&row&&
+        Number.isFinite(row.total_fees)&&Number.isFinite(row.estimated_rebate)){
+      const legs=['binance','mt5'],exposure=report.exposures;
+      if(legs.every(k=>Number.isFinite(exposure?.[k])&&exposure[k]>0&&Number.isFinite(q[k]?.bid)&&
+          Number.isFinite(q[k]?.ask)&&q[k].bid>0&&q[k].ask>=q[k].bid)){
+        const top=legs.reduce((sum,k)=>sum+(q[k].ask-q[k].bid)*exposure[k],0);
+        estimate={top,fees:row.total_fees,rebate:row.estimated_rebate,lots:report.lots,loss:top+row.total_fees-row.estimated_rebate};
+      }
+    }
     const loss=Number.isFinite(estimate?.loss)?estimate.loss:null;
     const lots=estimate?.lots??report?.lots??last?.plan?.lots;
-    const key=JSON.stringify([q?.key,direction,lots,report?.mode]);
+    const legs=last?.plan?.leg_lots;
+    const key=JSON.stringify([q?.key,direction,lots,legs?.mt5,report?.mode]);
     if(key!==costScope){costPoints=[];costScope=key;}
     el('chart-cost').hidden=!last?.connected;
     const unit=v=>Number.isFinite(v)?v.toFixed(3):'—';
-    text('chart-cost-label','新开一组立即平仓 · '+(lots?precise(lots)+' 手 · ':'')+(lighter?'整笔预计磨损':'一档预计磨损'));
+    const size=legs?`${view.labels.a} ${precise(legs.binance)} 手 / ${view.labels.b} ${precise(legs.mt5)} 手`:lots?precise(lots)+' 手':'';
+    text('chart-cost-label',(lighter?'整笔':'一档')+'即开即平预计磨损'+(loss!==null&&size?' · '+size:''));
     text('chart-cost-total',loss===null?'—':unit(loss)+' USD');
     const action=direction==='reverse'?view.labels.buy:view.labels.sell;
-    text('chart-cost-detail',action+' · '+(loss!==null?'一档点差 '+unit(estimate.top)+(lighter?' + 多档冲击 '+unit(estimate.impact):'')+
+    const spread=ready&&isNative(last)&&Number.isFinite(q.exit-q.entry)?'价差带宽 '+unit(q.exit-q.entry)+' 点 · ':'';
+    text('chart-cost-detail',loss!==null?action+' · '+spread+'一档点差 '+unit(estimate.top)+(lighter?' + 多档冲击 '+unit(estimate.impact):'')+
       ' + 手续费 '+unit(estimate.fees)+' − 预计返佣 '+unit(estimate.rebate)+' USD':!ready?'等待新鲜同步报价':
-      aligned&&d?.depth?.code==='LIQUIDITY_DEPTH'?'保护价内往返深度不足，无法估算整笔成本':'等待对应报价的成本快照'));
+      aligned&&d?.depth?.code==='LIQUIDITY_DEPTH'?'保护价内往返深度不足，无法估算整笔成本':'等待成本估算');
     const second=Math.floor(now/1000),prev=costPoints.at(-1);
     if(prev?.[0]===second&&prev[1]===loss)return;
     if(prev?.[0]===second)costPoints.pop();
@@ -1631,7 +1646,8 @@
       path+=(prior&&at-prior<=3?'L':'M')+(158-156*(second-at)/Math.max(15,second-costPoints[0][0])).toFixed(1)+' '+
         (max===min?16:29-26*(v-min)/(max-min)).toFixed(1);prior=at;
     }
-    el('cost-spark').innerHTML=values.length?'<title>最低 '+unit(min)+' · 最高 '+unit(max)+' USD</title><path fill="none" stroke="#a65e21" stroke-width="1.7" d="'+path+'"/>':'';
+    el('cost-history').hidden=loss===null||!path.includes('L');
+    el('cost-spark').innerHTML=el('cost-history').hidden?'':'<title>最低 '+unit(min)+' · 最高 '+unit(max)+' USD</title><path fill="none" stroke="#a65e21" stroke-width="1.7" d="'+path+'"/>';
   }
   function drawProfit(now,start,end){
     const hasData=profitPoints.some(p=>Number.isFinite(p[1]));
@@ -1973,7 +1989,7 @@
     await saveBeforeTrading();
     connectionUncertain=false;connectionRequestBusy=true;connectionRequestedAt=Date.now();
     try {
-      render(await request('/api/trading/connect',{api_key:el('trading-api-key').value.trim(),api_secret:el('trading-api-secret').value.trim(),mt5_mcp_token:el('mt5-mcp-token').value.trim()}));
+      render(await request('/api/trading/connect',{expected_pair_id:window.GoldPairPairs?.info()?.id||'legacy',api_key:el('trading-api-key').value.trim(),api_secret:el('trading-api-secret').value.trim(),mt5_mcp_token:el('mt5-mcp-token').value.trim()}));
     } catch(error) {
       if(error.requestTimedOut)connectionUncertain=true;
       await status(false).catch(()=>{});

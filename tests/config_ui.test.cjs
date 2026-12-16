@@ -578,3 +578,22 @@ test('Lighter API private key stays out of drafts and blank fields preserve serv
   assert.equal(f.el('lighter-private-key').value,'');assert.match(f.el('lighter-key-status').textContent,/已保存在本机/);
   assert.equal(f.run('formConfig().lighter.api_private_key'),'');
 });
+
+test('choosing a saved exchange key sends only the source and pair identity and clears the picker',async()=>{
+  const f=await fixture({'/api/pairs/reuse-credentials':()=>{
+    f.config.credential_choices=[];f.config.credential_source_name='平台甲';
+    f.config.lighter.api_private_key_configured=true;return {};
+  }},{readyState:'loading'});
+  f.config.pair={id:'dest',name:'组合乙',type:'exchange_mt5',exchange:'lighter'};
+  f.config.symbol='PAXG';f.config.credential_choices=[{id:'one',name:'平台甲'},{id:'two',name:'平台乙'}];
+  f.loadPairUI();await f.domReady();
+  assert.equal(f.el('pair-credential-picker').hidden,false);
+  f.edit('pair-credential-source','one');
+  assert.equal(f.run('dirtyFields.size'),0);
+  await f.el('pair-credential-apply').onclick();
+  const posts=f.calls.filter(c=>c.body!==undefined);
+  assert.deepEqual(posts,[{url:'/api/pairs/reuse-credentials',body:{expected_pair_id:'dest',exchange:'lighter',source_id:'one'}}]);
+  assert.equal(f.el('pair-credential-picker').hidden,true);
+  assert.match(f.el('pair-credential-note').textContent,/平台甲/);
+  assert.equal(f.el('lighter-private-key').value,'');
+});

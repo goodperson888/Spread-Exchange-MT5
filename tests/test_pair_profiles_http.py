@@ -26,7 +26,7 @@ class PairProfilesHttpTests(unittest.TestCase):
     def save(self,**fields):
         return self.request('/api/pairs/save',dict(name='同终端测试',type='mt5_mt5',short_symbol='GOLD-FUT',long_symbol='GOLD-SPOT',**fields))
 
-    def test_presets_save_without_activation_and_share_only_account_config(self):
+    def test_presets_save_without_activation_or_exposing_account_config(self):
         config=server.load_config();config['binance'].update(api_key='SECRET-KEY',api_secret='SECRET-TOKEN')
         config['mt5']['account']='12345';config['mt5']['mcp_token']='PRIVATE-TOKEN';server.write_config(config)
         code,result=self.save();self.assertEqual(code,200,result)
@@ -34,13 +34,13 @@ class PairProfilesHttpTests(unittest.TestCase):
         text=json.dumps(result)+ (server.DATA/'combinations.json').read_text(encoding='utf-8')
         for secret in ('SECRET-KEY','SECRET-TOKEN','PRIVATE-TOKEN','12345'):self.assertNotIn(secret,text)
 
-    def test_activation_persists_pair_and_retains_credentials_without_arming(self):
+    def test_activation_persists_pair_and_isolates_credentials_without_arming(self):
         config=server.load_config();config['binance']['api_key']='local-key';server.write_config(config)
         _,result=self.save();profile=next(p for p in result['profiles'] if p['id']!='legacy')
         code,result=self.request('/api/pairs/activate',{'id':profile['id']});self.assertEqual(code,200,result)
         saved=server.load_config();self.assertEqual(saved['pair']['id'],profile['id'])
         self.assertEqual(saved['symbol'],'GOLD-FUT');self.assertEqual(saved['mt5']['symbol'],'GOLD-SPOT')
-        self.assertEqual(saved['mt5']['adapter'],'native');self.assertEqual(saved['binance']['api_key'],'local-key')
+        self.assertEqual(saved['mt5']['adapter'],'native');self.assertFalse(saved['binance']['api_key'])
         self.assertFalse(self.runtime.engine.state['enabled']);self.runtime._disconnect_pair_resources.assert_called_once()
         self.assertEqual(self.request('/api/pairs')[1]['active_id'],profile['id'])
 
@@ -139,6 +139,88 @@ class PairParameterIsolationTests(unittest.TestCase):
     setUp=PairProfilesHttpTests.setUp
     tearDown=PairProfilesHttpTests.tearDown
     save=PairProfilesHttpTests.save
+    def exchange_pair(self,name,venue='binance'):
+        code,res=self.request('/api/pairs/save',dict(name=name,exchange=venue,type='exchange_mt5',
+            short_symbol='XAU' if venue=='lighter' else 'XAUUSDT',long_symbol='XAUUSD'))
+        self.assertEqual(code,200,res)
+        pid=res['saved_id']
+        code,res=self.request('/api/pairs/activate',dict(id=pid))
+        self.assertEqual(code,200,res)
+        return pid
+
+    def test_auto_reuse_distinct_sets_picker_and_explicit_clear(self):
+        a=dict(api_key='key-A',api_secret='secret-A')
+        b=dict(api_key='key-B',api_secret='secret-B')
+        self.assertEqual(self.request('/api/config',dict(binance=a,mt5=dict(account='101')))[0],200)
+        first=self.exchange_pair('first')
+        self.assertEqual(server.load_config()['binance']['api_secret'],'secret-A')
+        self.assertFalse(server.load_config()['mt5']['account'])
+        second=self.exchange_pair('second')
+        self.assertEqual(server.load_config()['binance']['api_secret'],'secret-A')
+        self.assertEqual(self.request('/api/config',dict(binance=b))[0],200)
+        third=self.exchange_pair('third')
+        displayed=self.request('/api/config')[1]['config']
+        self.assertFalse(displayed['binance']['api_key'])
+        self.assertEqual(len(displayed['credential_choices']),2)
+        self.assertNotIn('secret-',json.dumps(displayed))
+        pick=dict(expected_pair_id=third,source_id=second,exchange='binance')
+        self.assertEqual(self.request('/api/pairs/reuse-credentials',dict(pick,expected_pair_id=first))[0],400)
+        self.assertEqual(self.request('/api/pairs/reuse-credentials',pick)[0],200)
+        self.assertEqual(server.load_config()['binance']['api_secret'],'secret-B')
+        self.assertEqual(self.request('/api/pairs/reuse-credentials',dict(pick,source_id='legacy'))[0],400)
+        self.assertEqual(self.request('/api/config',dict(clear_credentials=True))[0],200)
+        self.assertEqual(self.request('/api/pairs/delete',dict(id=second))[0],200)
+        self.assertEqual(self.request('/api/pairs/activate',dict(id=first))[0],200)
+        self.assertEqual(server.load_config()['binance']['api_secret'],'secret-A')
+        self.assertEqual(self.request('/api/pairs/activate',dict(id=third))[0],200)
+        self.assertFalse(server.load_config()['binance']['api_secret'])
+        self.assertEqual(len(self.request('/api/config')[1]['config']['credential_choices']),1)
+
+    def test_lighter_reuses_identity_and_secret_together_without_leaking_to_binance(self):
+        self.exchange_pair('L1','lighter')
+        bundle=dict(account_index=0,api_key_index=9,api_private_key='a'*80)
+        self.assertEqual(self.request('/api/config',dict(lighter=bundle))[0],200)
+        other=self.exchange_pair('B')
+        self.assertFalse(server.load_config()['lighter']['api_private_key'])
+        dest=self.exchange_pair('L2','lighter')
+        cfg=server.load_config()['lighter']
+        for field,v in bundle.items():self.assertEqual(cfg[field],v)
+        self.assertNotIn('a'*80,json.dumps(self.request('/api/config')[1]))
+        self.assertEqual(self.request('/api/pairs/activate',dict(id=other))[0],200)
+        self.assertEqual(self.request('/api/config',dict(binance=dict(api_key='partial')))[0],200)
+        self.assertEqual(self.request('/api/pairs/activate',dict(id=dest))[0],200)
+        self.assertEqual(self.request('/api/config',dict(binance=dict(api_key='other',api_secret='full')))[0],200)
+        self.assertEqual(self.request('/api/pairs/activate',dict(id=other))[0],200)
+        self.assertEqual(server.load_config()['binance']['api_key'],'partial')
+        self.assertFalse(server.load_config()['binance']['api_secret'])
+
+    def test_connections_switch_without_exposing_other_accounts_or_restoring_cleared_keys(self):
+        a=server.load_config()
+        a['mt5'].update(terminal_path='terminal-A',account='101',server='broker-A',mcp_token='token-A',volume_step=.1)
+        a['binance'].update(api_key='key-A',api_secret='secret-A',proxy_url='http://127.0.0.1:7891')
+        a['lighter'].update(account_index=444,api_private_key='a'*80)
+        server.write_config(a)
+        selected=self.save()[1]['saved_id']
+        def switch(pid):
+            code,r=self.request('/api/pairs/activate',dict(id=pid));self.assertEqual(code,200,r)
+            self.assertNotIn('secret-A',json.dumps(r))
+            return self.request('/api/config')[1]['config']
+        b=switch(selected)
+        for value in ('terminal-A','broker-A','token-A','key-A','secret-A','7891','_inactive_connections'):
+            self.assertNotIn(value,json.dumps(b))
+        self.assertIsNone(b['lighter']['account_index']);self.assertFalse(b['lighter']['api_private_key_configured'])
+        self.assertEqual(self.request('/api/config',dict(expected_pair_id=selected,
+            mt5=dict(account='202',server='broker-B',terminal_path='terminal-B'),binance=dict(api_key='key-B')))[0],200)
+        restored=switch('legacy')
+        self.assertEqual(restored['mt5'],a['mt5']);self.assertEqual(restored['binance']['api_secret'],'secret-A')
+        self.assertEqual(server.load_config()['lighter'],a['lighter'])
+        self.assertEqual(self.request('/api/config',dict(expected_pair_id=selected,clear_credentials=True))[0],400)
+        self.assertEqual(self.request('/api/config',dict(expected_pair_id='legacy',clear_credentials=True))[0],200)
+        b=switch(selected);self.assertEqual(b['mt5']['terminal_path'],'terminal-B');self.assertEqual(b['binance']['api_key'],'key-B')
+        self.assertFalse(switch('legacy')['binance']['api_secret'])
+        self.assertEqual(self.request('/api/pairs/delete',dict(id=selected))[0],200)
+        self.assertNotIn('key-B',server.CONFIG_PATH.read_text())
+
     # Retain only setup/helpers; functional tests below exercise complete HTTP saves and switches.
     def test_parameters_roundtrip_independently_including_risk_and_direction(self):
         original=server.load_config();original['strategy']['mt5_lots']=.01

@@ -169,11 +169,25 @@ function removeDraftFields(ids) {
     else localStorage.removeItem(DRAFT_KEY);
   } catch (_) {}
 }
+function showCredentialSources(c) {
+  const picker=$('pair-credential-picker'),note=$('pair-credential-note'),select=$('pair-credential-source');
+  const exchange=c.pair?.exchange||'binance',native=c.pair?.type==='mt5_mt5';
+  const options=native?[]:c.credential_choices||[];
+  picker.hidden=!options.length;
+  select.dataset.exchange=exchange;
+  select.replaceChildren();
+  if(options.length)select.replaceChildren(new Option('请选择来源组合',''),...options.map(p=>new Option(p.name,p.id)));
+  note.hidden=native||(!options.length&&!c.credential_source_name);
+  note.textContent=c.credential_source_name?`已从「${c.credential_source_name}」复制${exchange==='lighter'?' Lighter':'币安'}凭据。两组分别保存，后续修改互不影响。`:
+    '可从已有组合复制一套完整凭据，也可以自行填写。终端和代理仍使用本组合设置。';
+}
 function populate(c) {
   const context=JSON.stringify([c.pair?.id||'legacy',c.pair?.type||'exchange_mt5',c.pair?.exchange||'binance',c.symbol,c.mt5?.symbol]);
   if(context!==configContext) {
     message('binance-result','当前组合的交易所连接尚未检查。');
     publicIpValue='';message('public-ip-result','尚未检测。');
+    hasResult=false;clearTimeout(planTimer);planGeneration++;
+    $('mt5-symbols')?.replaceChildren?.();
     configContext=context;
   }
   configPairId=c.pair?.id||'legacy';configPairName=c.pair?.name||`${c.symbol} × ${c.mt5.symbol}`;
@@ -217,7 +231,7 @@ function populate(c) {
   $('liquidity-usage').value=s.liquidity_max_usage_percent??80;
   $('liquidity-buffer').value=s.liquidity_buffer_usd??0.1;
   $('control-mode').value=s.control_mode||'auto';$('direction-mode').value=s.direction_mode||'forward';$('entry-lower').value=s.entry_lower_usd??-5;$('native-dynamic-reference').checked=Boolean(s.dynamic_reference_enabled);$('native-reference-window').value=s.reference_window_minutes??240;$('native-entry-deviation').value=s.entry_deviation_usd??1;$('entry-spread-guard-on').checked=s.entry_spread_guard_enabled===true;
-  $('pair-parameter-scope').textContent=`参数属于「${configPairName}」；策略、执行、费用及风险提醒按组合保存，账户连接共用。已有组保留原规则。`;
+  $('pair-parameter-scope').textContent=`参数属于「${configPairName}」；连接、策略、执行、费用及风险提醒均按组合保存。已有组保留原规则。`;
   const extra={cooldown_seconds:'cooldown',max_total_lots:'max-total',exit_mode:'exit-mode',target_mode:'target-mode',exit_spread_usd:'absolute-exit',min_net_profit_usd:'min-net',group_max_loss_usd:'group-loss',total_max_loss_usd:'total-loss',max_hold_minutes:'max-hold',rollover_utc_hour:'rollover-utc-hour',rollover_utc_minute:'rollover-utc-minute',rollover_guard_minutes:'rollover-guard-minutes'};
   for(const [key,id] of Object.entries(extra)) $(id).value=s[key] ?? $(id).value;
   for(const [key,id] of Object.entries({require_net_profit:'require-net',group_loss_enabled:'group-loss-on',total_loss_enabled:'total-loss-on',grid_enabled:'grid-enabled'})) $(id).checked=Boolean(s[key]);
@@ -230,7 +244,9 @@ function populate(c) {
   for(const [key,id] of [['contract_size_oz','contract'],['volume_min','volume-min'],['volume_step','volume-step']])
     $(id).value=c.mt5?.[key]??'';
   $('lots').min=c.mt5?.volume_min??'';$('lots').max=c.mt5?.volume_max??'';$('lots').step=c.mt5?.volume_step??'any';
-  message('mt5-result','已恢复保存的目标账户与规格；连接检查状态需重新验证。');
+  if($('connection-scope'))$('connection-scope').textContent=`当前组合「${configPairName}」 · 终端和代理按组合保存。`;
+  showCredentialSources(c);
+  message('mt5-result',c.mt5.account||c.mt5.server?'已恢复本组合的目标账户与规格，请重新检查连接。':'本组合尚未绑定账户，请核对终端路径并检查 MT5。');
   credentialsDirty=false; dirtySecrets.clear();
   syncConditionalFields();
   window.GoldPairPairs?.configure(c);
@@ -366,11 +382,27 @@ async function autoSaveConfig() {
   finally { autoSaving=false; }
 }
 $('save-config').onclick=()=>action('save-config',saveConfig);
+$('pair-credential-apply').onclick=()=>action('pair-credential-apply',async()=>{
+  const select=$('pair-credential-source'),source=select.value,exchange=select.dataset.exchange;
+  if(!source)throw Error('请先选择凭据来源组合');
+  const pairId=configPairId,at=revision;
+  await saveQueue;
+  if(dirtyFields.size||credentialsDirty)await saveConfig();
+  if(revision!==at||pairId!==configPairId)throw Error('配置已变化，请重新选择凭据来源');
+  await api('/api/pairs/reuse-credentials',{expected_pair_id:pairId,exchange,source_id:source});
+  const {config}=await api('/api/config');
+  if(revision!==at||(config.pair?.id||'legacy')!==pairId)throw Error('配置已变化，请刷新后核对当前组合');
+  populate(config);
+  message('binance-result','已复用凭据，请检查当前组合的交易所连接，再重新连接生效。');
+  window.dispatchEvent(new Event('gold-config-saved'));
+});
 $('clear-credentials').onclick=()=>action('clear-credentials',async()=>{
-  await api('/api/config',{clear_credentials:true});
+  await saveQueue;
+  await api('/api/config',{clear_credentials:true,expected_pair_id:configPairId});
   $('trading-api-key').value='';$('trading-api-secret').value='';$('mt5-mcp-token').value='';$('lighter-private-key').value='';$('lighter-key-status').textContent='API 私钥已清除。';
   credentialsDirty=false; dirtySecrets.clear();
-  message('config-status','已清除本机保存的 API Key、Secret 和 MCP Token。');
+  showCredentialSources((await api('/api/config')).config);
+  message('config-status','已清除当前组合的交易所密钥和 MCP Token。');
 });
 function showResult(r) {
   if(r.pair_check) { showPairResult(r);return; }
@@ -514,7 +546,7 @@ async function calculatePlan(save=true) {
 }
 $('check-binance').onclick = () => action('check-binance', async () => {
   await saveConfigSections(['binance','lighter','execution']);
-  const {result:r}=await api('/api/binance/check',{
+  const {result:r}=await api('/api/binance/check',{expected_pair_id:configPairId,
     api_key:$('trading-api-key').value.trim(),api_secret:$('trading-api-secret').value.trim()
   });
   const lines=[r.message,`${r.symbol} ${r.status||''} · ${r.base_asset}/${r.quote_asset} · ${r.transport}`,
@@ -556,7 +588,7 @@ $('check-mt5').onclick = () => action('check-mt5', async () => {
   // live/native to paper/paper would be validated against the stale mode.
   const same=window.GoldPairPairs?.info()?.type==='mt5_mt5';
   await saveConfigSections(same?['mt5','execution','strategy']:['mt5','execution']);
-  const {result} = await api('/api/mt5/check', {mcp_token:$('mt5-mcp-token').value.trim()});
+  const {result} = await api('/api/mt5/check', {expected_pair_id:configPairId,mcp_token:$('mt5-mcp-token').value.trim()});
   if (at !== revision) {
     message('mt5-result', '检查期间连接配置有修改，请重新检查当前配置。');
     return;
@@ -565,7 +597,7 @@ $('check-mt5').onclick = () => action('check-mt5', async () => {
   
   // 检查成功后自动应用结果
   if (result.connected && result.identity_matches && result.symbol && (!same||result.pair_ready)) {
-    await api('/api/mt5/apply', {});
+    await api('/api/mt5/apply', {expected_pair_id:configPairId});
     const mt5 = result.symbol;
     // 应用账户和服务器信息
     if (result.identity) {
@@ -618,6 +650,10 @@ for(const input of document.querySelectorAll('input:not([readonly]), select')) {
     if(['trade-control-mode','control-mode','manual-close-group','speed-count','speed-dispatch'].includes(input.id))return;
     if(input.id.startsWith('chart-')||input.id.startsWith('pool-')||input.id==='record-pair-filter'||input.id.startsWith('pair-')||input.id.startsWith('adoption-')||input.id.startsWith('exit-rule-')) return;
     revision++;
+    if(['trading-api-key','trading-api-secret','lighter-private-key','lighter-account-index','lighter-api-key-index'].includes(input.id)){
+      $('pair-credential-note').hidden=true;
+      if(SECRET_IDS.has(input.id))$('pair-credential-picker').hidden=true;
+    }
     if(SECRET_IDS.has(input.id)) {
       credentialsDirty=true; dirtySecrets.add(input.id);
       message('config-status','连接凭据已修改，等待保存到本机…'); queueAutoSave(); updateSaveButton();

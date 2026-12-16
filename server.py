@@ -1713,7 +1713,10 @@ def deep_merge(base, incoming):
 
 def load_config():
     saved = read_json(CONFIG_PATH, {})
-    config = deep_merge(DEFAULT, saved)
+    # Inactive connections are private to the local file, never part of a
+    # runtime config, a settings response, a preset or a diagnostics export.
+    saved.pop('_inactive_connections',None)
+    config = deep_merge(copy.deepcopy(DEFAULT), saved)
     # Keep existing manual commission choices until the user enables learning.
     if saved:
         for key in ('mt5_fee_auto','mt5_short_fee_auto'):
@@ -1754,18 +1757,26 @@ def load_config():
     return config
 
 
-def write_config(config):
-    # Atomic replace prevents a stopped app from leaving half a configuration.
-    fd, name = tempfile.mkstemp(dir=DATA, prefix='config-', suffix='.tmp')
+def inactive_connections():
     try:
-        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
-            json.dump(config, handle, ensure_ascii=False, indent=2, allow_nan=False)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(name, CONFIG_PATH)
-    finally:
-        if os.path.exists(name):
-            os.unlink(name)
+        return json.loads(CONFIG_PATH.read_text(encoding='utf-8')).get('_inactive_connections',{})
+    except FileNotFoundError:
+        return {}
+
+
+def write_config(config, *, inactive=None):
+    # Swap the active settings and their private archive in one atomic replace.
+    with LOCK:
+        if inactive is None: inactive=inactive_connections()
+        record=dict(config)
+        record.pop('_inactive_connections',None)
+        if inactive: record['_inactive_connections']=inactive
+        atomic_write_json(CONFIG_PATH,record)
+
+
+def check_pair_id(config,body):
+    if 'expected_pair_id' in body and body['expected_pair_id']!=config.get('pair',{}).get('id','legacy'):
+        raise ValueError('组合已切换，已拒绝旧页面的操作；请刷新后编辑当前组合')
 
 
 def connection_key(settings):
@@ -1776,7 +1787,7 @@ def connection_key(settings):
 
 
 def pair_probe_key(config):
-    if not native_pair(config): return None
+    if not native_pair(config): return config.get('pair',{}).get('id','legacy')
     return (config['pair'].get('id'), short_symbol(config), config['mt5']['symbol'],
             config['strategy']['mt5_lots'], config['execution']['mode'],index_hedge.enabled(config),index_hedge.factor(config))
 
@@ -2072,7 +2083,14 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/config":
             with LOCK:
                 config = load_config()
+                profiles=read_json(DATA/'combinations.json',{}).get('profiles',[])
+                choices=pair_profiles.credential_sources(config,profiles,inactive_connections())
             safe = json.loads(json.dumps(config))
+            safe['credential_choices']=[dict(id=p['id'],name=p['name']) for p in profiles if p['id'] in choices]
+            if not native_pair(config):
+                source=config[exchange_venues.venue(config)].get('credential_source')
+                if source:
+                    safe['credential_source_name']=next((p['name'] for p in profiles if p['id']==source),'已删除组合')
             safe["binance"]["api_key_configured"] = bool(safe["binance"].get("api_key"))
             safe["binance"]["api_secret_configured"] = bool(safe["binance"].get("api_secret"))
             if 'lighter' in safe:
@@ -2178,6 +2196,9 @@ class Handler(BaseHTTPRequestHandler):
                     if path=='/api/pairs/delete':
                         if not profile or profile['id']==active: raise ValueError('只能删除非当前组合')
                         rows=[x for x in rows if x['id']!=profile['id']]
+                        archive=inactive_connections()
+                        if archive.pop(profile['id'],None) is not None:
+                            write_config(config,inactive=archive)
                     else:
                         if path=='/api/pairs/save':
                             old=profile;profile=pair_profiles.clean_profile(body,config)
@@ -2196,18 +2217,24 @@ class Handler(BaseHTTPRequestHandler):
                             if TRADING._native_connection_pending(): raise ValueError('双品种行情仍在连接，请完成后再修改或切换组合')
                             if TRADING.engine.state.get('enabled') or TRADING.engine.active() or TRADING.engine.state.get('recovery'):
                                 raise ValueError('已有运行任务、未平组或待确认订单，当前组合继续管理；请先完成处理再切换')
-                            replacement=pair_profiles.activate(config,profile)
+                            archive=inactive_connections()
+                            if profile['id']!=active:
+                                archive[active]=pair_profiles.connections(config)
+                            replacement=pair_profiles.activate(config,profile,archive.pop(profile['id'],None))
+                            if profile['id']!=active:
+                                pair_profiles.reuse_credentials(replacement,rows,archive)
                             errors=validate_config(replacement)
                             if errors: raise ValueError('；'.join(errors))
                             # Keep the outgoing pair's latest parameters durable
                             # before replacing the active configuration.
                             atomic_write_json(DATA/'combinations.json',dict(profiles=rows))
-                            write_config(replacement)
+                            write_config(replacement,inactive=archive)
                             TRADING._disconnect_pair_resources()
                             TRADING.config=None;TRADING.plan=None;TRADING.quote=None;TRADING.position_report=None
                             TRADING.adoption_preview=None
                             TRADING.market_meta={};TRADING.external_close_status=None;TRADING.last_error=''
                             TRADING.connection_attempt=None
+                            TRADING.exchange_connection=None
                             LAST_PROBE=None
                     atomic_write_json(DATA/'combinations.json',dict(profiles=rows))
                     result=pair_profiles.catalogue(load_config(),dict(profiles=rows))
@@ -2221,6 +2248,7 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     with LOCK:
                         checked_config=load_config();settings=checked_config['mt5']
+                        check_pair_id(checked_config,body)
                     if pool_pair(checked_config):raise ValueError('多终端模式请分别使用终端卡片上的“检查此终端”')
                     LAST_PROBE = None
                     token = str(body.get('mcp_token') or settings.get('mcp_token', ''))
@@ -2240,6 +2268,8 @@ class Handler(BaseHTTPRequestHandler):
                                               'index_enabled':index_hedge.enabled(checked_config),'index_factor':index_hedge.factor(checked_config)}
                         result = run_probe(probe_settings)
                     with LOCK:
+                        if pair_probe_key(load_config())!=pair_probe_key(checked_config):
+                            raise ValueError('检查期间组合已切换，请重新检查当前组合')
                         LAST_PROBE = dict(key=connection_key(settings), pair_key=pair_probe_key(checked_config),
                                           result=result, at=time.monotonic())
                     self.send_json({'ok': True, 'result': result})
@@ -2249,6 +2279,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/api/mt5/apply':
                 with LOCK:
                     config = load_config()
+                    check_pair_id(config,body)
                     result = checked_spec(config['mt5'], config=config)
                     spec = result['symbol']
                     config['mt5'].update(account=result['identity']['account'], server=result['identity']['server'],
@@ -2263,6 +2294,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/api/binance/check':
                 with LOCK:
                     config = load_config()
+                    check_pair_id(config,body)
                 result = inspect_binance(config, str(body.get('api_key') or config.get('binance', {}).get('api_key', '')),
                                          str(body.get('api_secret') or config.get('binance', {}).get('api_secret', '')))
                 self.send_json({'ok': True, 'result': result})
@@ -2272,21 +2304,43 @@ class Handler(BaseHTTPRequestHandler):
                     config = load_config()
                 self.send_json({'ok': True, 'result': inspect_binance_public_ip(config)})
                 return
+            if path=='/api/pairs/reuse-credentials':
+                with LOCK:
+                    current=load_config()
+                    if (not body.get('expected_pair_id') or native_pair(current) or
+                            body.get('exchange')!=exchange_venues.venue(current) or not isinstance(body.get('source_id'),str)):
+                        raise ValueError('请核对当前交易所和凭据来源')
+                    check_pair_id(current,body)
+                    profiles=read_json(DATA/'combinations.json',{}).get('profiles',[])
+                    pair_profiles.reuse_credentials(current,profiles,inactive_connections(),body['source_id'])
+                    errors=validate_config(current)
+                    if errors: raise ValueError('；'.join(errors))
+                    write_config(current)
+                self.send_json({'ok':True});return
             if path == "/api/config":
                 from contextlib import nullcontext
                 index_edit='index_enabled' in body.get('strategy',{}) or 'index_factor' in body.get('strategy',{})
                 with (lock_scope(TRADING.lock,'config') if index_edit else nullcontext()), LOCK:
                     current = load_config()
-                    if 'expected_pair_id' in body and body['expected_pair_id']!=current.get('pair',{}).get('id','legacy'):
-                        raise ValueError('组合已切换，已拒绝旧页面的参数保存；请刷新后编辑当前组合')
+                    check_pair_id(current,body)
+                    if 'pair' in body and body['pair']!=current.get('pair'):
+                        raise ValueError('请通过组合管理修改或切换组合')
                     if body.get('clear_credentials'):
                         current.setdefault('binance', {})['api_key'] = ''
                         current.setdefault('binance', {})['api_secret'] = ''
                         current.setdefault('mt5', {})['mcp_token'] = ''
                         current.setdefault('lighter',{})['api_private_key']=''
+                        for venue in pair_profiles.CREDENTIAL_FIELDS:
+                            current[venue]['credentials_cleared']=True
+                            current[venue].pop('credential_source',None)
                     incoming = deep_merge({}, body)
                     incoming.pop('clear_credentials', None)
                     incoming.pop('expected_pair_id',None)
+                    incoming.pop('credential_choices',None)
+                    incoming.pop('credential_source_name',None)
+                    for venue in pair_profiles.CREDENTIAL_FIELDS:
+                        incoming.get(venue,{}).pop('credential_source',None)
+                        incoming.get(venue,{}).pop('credentials_cleared',None)
                     b = incoming.get("binance", {})
                     for name in ('api_key', 'api_secret'):
                         if name in b: b[name] = str(b[name] or '').strip()
@@ -2299,6 +2353,11 @@ class Handler(BaseHTTPRequestHandler):
                         if key: lighter['api_private_key']=key
                         else: lighter.pop('api_private_key',None)
                     saved = deep_merge(current, incoming)
+                    for venue,fields in pair_profiles.CREDENTIAL_FIELDS.items():
+                        if any(current[venue].get(k)!=saved[venue].get(k) for k in fields):
+                            saved[venue].pop('credential_source',None)
+                            if venue=='binance' and not saved[venue].get('api_key') and not saved[venue].get('api_secret'):
+                                saved[venue]['credentials_cleared']=True
                     errors = validate_config(saved)
                     if index_edit and not errors and (TRADING.engine.active() or TRADING.engine.state.get('enabled')):
                         if (index_hedge.enabled(saved),index_hedge.factor(saved))!=(index_hedge.enabled(current),index_hedge.factor(current)):
@@ -2314,6 +2373,7 @@ class Handler(BaseHTTPRequestHandler):
 
             if path == '/api/trading/connect':
                 config = load_config()
+                check_pair_id(config,body)
                 result = TRADING.connect(config,
                                          str(body.get('api_key') or config.get('binance', {}).get('api_key', '')),
                                          str(body.get('api_secret') or config.get('binance', {}).get('api_secret', '')),
