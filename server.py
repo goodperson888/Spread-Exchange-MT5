@@ -44,6 +44,7 @@ import exchange_fee_reference
 from entry_economics import estimate as estimate_entry_economics
 from execution_diagnostics import export_report,register_transport,register_connection,register_runtime_lock
 from chart_reference import ReferenceHistory
+from chart_periods import MAX_WINDOW_MINUTES
 import position_adoption
 import exit_rules
 import external_closes
@@ -1005,6 +1006,7 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
         incoming=copy.deepcopy(current_config);effective=copy.deepcopy(self.config)
         if not effective: return False
         incoming.pop('risk_alerts', None);effective.pop('risk_alerts', None)
+        effective.pop('_pair_factor',None)
         if effective['costs']['usdt_usd_auto']:
             incoming['costs']['usdt_usd']=effective['costs']['usdt_usd']
         if effective['costs']['binance_fee_auto'] and effective['execution']['mode']=='live':
@@ -1104,7 +1106,7 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
             if any(g['status'] in ('opening','closing','unwinding') for g in self.engine.active()):
                 raise ValueError('双腿正在执行，请等待本次操作完成后切换模式')
             saved=load_config()
-            if self.connected and pair_key(saved)!=pair_key(self.config):raise ValueError('当前组合已变化，请先重新连接')
+            if self.connected and pair_key(saved)!=pair_key(self.config,configured=True):raise ValueError('当前组合已变化，请先重新连接')
             self.engine.pause('交易控制模式已切换；自动开仓须另行点击启动')
             saved['strategy']['control_mode']=mode
             validate_trading(saved);write_config(saved)
@@ -1193,7 +1195,7 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
             # Persist only this field; never overwrite newer saved credentials
             # or other pending edits with the older runtime configuration.
             saved = load_config()
-            if pair_key(saved)!=pair_key(self.config): raise ValueError('当前组合已变化，请重新连接后应用')
+            if pair_key(saved)!=pair_key(self.config,configured=True): raise ValueError('当前组合已变化，请重新连接后应用')
             changes={'entry_spread_usd':threshold}
             if entry_lower_usd is not None:
                 if isinstance(entry_lower_usd,bool) or not str(entry_lower_usd).strip(): raise ValueError('请填写反向开仓下限')
@@ -1789,7 +1791,7 @@ def connection_key(settings):
 def pair_probe_key(config):
     if not native_pair(config): return config.get('pair',{}).get('id','legacy')
     return (config['pair'].get('id'), short_symbol(config), config['mt5']['symbol'],
-            config['strategy']['mt5_lots'], config['execution']['mode'],index_hedge.enabled(config),index_hedge.factor(config))
+            config['execution']['mode'],index_hedge.sizing_key(config))
 
 
 def checked_spec(settings, require_applied=False, config=None):
@@ -2124,7 +2126,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/trading/chart":
             query = urlparse(self.path).query
             try:
-                minutes = max(1, min(43200, int(next((x.split('=', 1)[1] for x in query.split('&') if x.startswith('minutes=')), '1440'))))
+                minutes = max(1, min(MAX_WINDOW_MINUTES, int(next((x.split('=', 1)[1] for x in query.split('&') if x.startswith('minutes=')), '1440'))))
             except ValueError:
                 self.send_json({'ok': False, 'error': 'minutes 参数无效'}, 400)
                 return
@@ -2208,7 +2210,7 @@ class Handler(BaseHTTPRequestHandler):
                                 for key in ('strategy','costs','execution','risk_alerts'):
                                     if key in old: profile[key]=copy.deepcopy(old[key])
                                 if any(old.get(k)!=profile.get(k) for k in ('type','mode','short_symbol','long_symbol')):
-                                    for k in index_hedge.DEFAULTS: profile['strategy'].pop(k,None)
+                                    for k in index_hedge.PROFILE_FIELDS: profile['strategy'].pop(k,None)
                                 if profile['type']=='exchange_mt5' and old.get('exchange','binance')!=profile.get('exchange','binance'):
                                     profile['costs'].update(usdt_usd=1.,usdt_usd_auto=True,binance_fee_auto=True,binance_rebate_percent=0.)
                             rows=[x for x in rows if x['id']!=profile['id']]+[profile]
@@ -2265,7 +2267,8 @@ class Handler(BaseHTTPRequestHandler):
                         if native_pair(checked_config):
                             probe_settings = {**settings_for(checked_config), 'pair_lots':checked_config['strategy']['mt5_lots'],
                                               'pair_execution_mode':checked_config['execution']['mode'],
-                                              'index_enabled':index_hedge.enabled(checked_config),'index_factor':index_hedge.factor(checked_config)}
+                                              'index_enabled':index_hedge.enabled(checked_config),
+                                              **{k:checked_config['strategy'][k] for k in index_hedge.SIZING_FIELDS if k in checked_config['strategy']}}
                         result = run_probe(probe_settings)
                     with LOCK:
                         if pair_probe_key(load_config())!=pair_probe_key(checked_config):
@@ -2319,8 +2322,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({'ok':True});return
             if path == "/api/config":
                 from contextlib import nullcontext
-                index_edit='index_enabled' in body.get('strategy',{}) or 'index_factor' in body.get('strategy',{})
-                with (lock_scope(TRADING.lock,'config') if index_edit else nullcontext()), LOCK:
+                sizing_edit=any(k in body.get('strategy',{}) for k in (*index_hedge.SIZING_FIELDS,'index_enabled','mt5_lots'))
+                with (lock_scope(TRADING.lock,'config') if sizing_edit else nullcontext()), LOCK:
                     current = load_config()
                     check_pair_id(current,body)
                     if 'pair' in body and body['pair']!=current.get('pair'):
@@ -2334,6 +2337,7 @@ class Handler(BaseHTTPRequestHandler):
                             current[venue]['credentials_cleared']=True
                             current[venue].pop('credential_source',None)
                     incoming = deep_merge({}, body)
+                    incoming.pop('_pair_factor',None)
                     incoming.pop('clear_credentials', None)
                     incoming.pop('expected_pair_id',None)
                     incoming.pop('credential_choices',None)
@@ -2359,9 +2363,11 @@ class Handler(BaseHTTPRequestHandler):
                             if venue=='binance' and not saved[venue].get('api_key') and not saved[venue].get('api_secret'):
                                 saved[venue]['credentials_cleared']=True
                     errors = validate_config(saved)
-                    if index_edit and not errors and (TRADING.engine.active() or TRADING.engine.state.get('enabled')):
-                        if (index_hedge.enabled(saved),index_hedge.factor(saved))!=(index_hedge.enabled(current),index_hedge.factor(current)):
-                            errors.append('请先暂停自动开仓并完成当前持仓处理，再切换指数配比或修改系数')
+                    if (sizing_edit and not errors and index_hedge.single_terminal(current)
+                            and index_hedge.sizing_key(saved)!=index_hedge.sizing_key(current)
+                            and (TRADING.engine.active() or TRADING.engine.state.get('enabled') or
+                                 TRADING.engine.state.get('recovery') or TRADING._native_connection_pending())):
+                        errors.append('请先暂停自动开仓，等待连接、持仓及待确认订单处理完成，再修改双腿手数、配比或指数风控开关')
                     if errors:
                         self.send_json({'ok': False, 'errors': errors}, 400)
                         return

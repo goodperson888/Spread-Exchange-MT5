@@ -500,19 +500,19 @@ class BinanceBookTicker:
 
 def native_chart_rates(mt,symbol,period,start_ms,end_ms,clock_offset_ms=0):
     """Bounded, completed bars for display only, with an explicit raw clock probe."""
-    intervals={'M1':60000,'M5':300000,'M15':900000}
-    interval=intervals.get(period)
+    from chart_periods import PERIODS, MAX_POINTS
+    interval=PERIODS.get(period)
     if (not isinstance(clock_offset_ms,int) or isinstance(clock_offset_ms,bool) or abs(clock_offset_ms)>14*3600000
             or clock_offset_ms%60000): raise ValueError('历史显示时间偏移无效')
     if (interval is None or any(not isinstance(x,int) or isinstance(x,bool) for x in (start_ms,end_ms))
-            or start_ms<=0 or end_ms<=start_ms or (end_ms-start_ms)//interval>4000
+            or start_ms<=0 or end_ms<=start_ms or (end_ms-start_ms)//interval>MAX_POINTS
             or start_ms%interval!=clock_offset_ms%interval or end_ms%interval!=clock_offset_ms%interval
             or end_ms>int(time.time()*1000)+clock_offset_ms):
         raise ValueError('历史参考请求的周期或时间范围无效')
     rates=mt.copy_rates_range(symbol,getattr(mt,'TIMEFRAME_'+period),
         _utc_datetime_from_timestamp(start_ms/1000),_utc_datetime_from_timestamp(end_ms/1000))
     if rates is None: raise ValueError('MT5 尚无可读取的历史 K 线，请在终端加载该品种历史后重试')
-    if len(rates)>4001: raise ValueError('MT5 历史 K 线数量超过显示上限')
+    if len(rates)>MAX_POINTS+1: raise ValueError('MT5 历史 K 线数量超过显示上限')
     bars=[dict(t=int(row['time'])*1000,close=float(row['close'])) for row in rates
           if start_ms<=int(row['time'])*1000 and int(row['time'])*1000+interval<=end_ms]
     tick=mt.symbol_info_tick(symbol)
@@ -612,6 +612,8 @@ class NativeMT5Fills:
                     price=sum(d.volume*d.price for d in rows)/lots, ticket=str(rows[0].order),
                     position_identifier=position_id,
                     fee=-sum(d.commission+d.fee for d in rows), fee_verified=True, swap=sum(d.swap for d in rows))
+        if order['action']=='close' and all(type(getattr(d,'profit',None)) in (int,float) and math.isfinite(d.profit) for d in rows):
+            data['realized_usd']=sum(d.profit for d in rows)
         if position: data['position'] = position
         return data
 
@@ -943,17 +945,20 @@ def worker_main():
                 elif cmd=='pair_spec':
                     tick=mt.symbol_info_tick(s.name)
                     if not tick: raise ValueError('MT5 无报价：'+s.name)
-                    lots=s.volume_min; delta=max(s.point*100,1.)
-                    buy=mt.order_calc_profit(mt.ORDER_TYPE_BUY,s.name,lots,tick.ask,tick.ask+delta)
-                    sell=mt.order_calc_profit(mt.ORDER_TYPE_SELL,s.name,lots,tick.bid,tick.bid-delta)
-                    expected=lots*s.trade_contract_size*delta
-                    if (s.currency_profit!='USD' or not all(isinstance(x,(int,float)) and math.isfinite(x)
-                        and abs(x-expected)<=max(.01,abs(expected)*.001) for x in (buy,sell))):
-                        raise ValueError('当前仅支持已核验按合约大小线性计算 USD 盈亏的品种：'+s.name)
                     data=dict(name=s.name,contract_size_oz=s.trade_contract_size,volume_min=s.volume_min,
                               volume_max=s.volume_max,volume_step=s.volume_step,trade_mode=s.trade_mode,
                               currency_base=s.currency_base,currency_profit=s.currency_profit,
                               expiration_time=s.expiration_time,linear_usd_verified=True)
+                    if getattr(s,'custom',False) or (s.expiration_time and s.expiration_time<=time.time()):
+                        raise ValueError('不支持自定义或已到期品种：'+s.name)
+                    if s.currency_profit=='USD':
+                        from mt5_connector import verify_cfd_profit
+                        checked=verify_cfd_profit(mt,s,a,tick,data,linear=True)
+                        if not checked['passed']: raise ValueError(s.name+'：'+checked['reason'])
+                    elif len(settings.get('pair_symbols',[]))==2:
+                        from native_points import converted_points
+                        data['usd_points']=converted_points(mt,s,a,tick)
+                    else: raise ValueError('终端池仅支持 USD 盈亏品种：'+s.name)
                 elif cmd=='quote':
                     tick=mt.symbol_info_tick(s.name)
                     if not tick: raise ValueError('MT5 报价读取失败')

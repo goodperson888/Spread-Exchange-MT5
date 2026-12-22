@@ -1,4 +1,4 @@
-"""Single-terminal US index overlays. Observations never generate entry signals."""
+"""Single-terminal lot sizing and optional US index overlays. Observations never generate entry signals."""
 import math
 import re
 from collections import deque
@@ -16,9 +16,18 @@ def family(name):
     return re.search(r'[0-9]+', m[0])[0] if m else None
 
 
+SIZING_FIELDS = ('pair_lot_mode', 'pair_lots_b', 'index_factor')
+PROFILE_FIELDS = (*DEFAULTS, 'pair_lot_mode', 'pair_lots_b')
+
+
+def single_terminal(c):
+    p = c.get('pair', {})
+    return p.get('type') == 'mt5_mt5' and not p.get('endpoints') and p.get('mode') != 'pool'
+
+
 def eligible(c):
     p = c.get('pair', {})
-    return (p.get('type') == 'mt5_mt5' and not p.get('endpoints') and p.get('mode') != 'pool'
+    return (single_terminal(c)
             and bool(family(p.get('short_symbol')) and family(c['mt5']['symbol'])))
 
 
@@ -26,22 +35,47 @@ def enabled(c):
     return c.get('strategy', {}).get('index_enabled') is True and eligible(c)
 
 
+def lot_mode(c):
+    # Before independent sizing, enabling index monitoring also enabled K.
+    return c.get('strategy', {}).get('pair_lot_mode', 'factor' if enabled(c) else 'equal')
+
+
+def sizing_key(c):
+    mode, s = lot_mode(c), c['strategy']
+    return (mode, s.get('mt5_lots'), s.get('pair_lots_b') if mode == 'manual' else
+            s.get('index_factor') if mode == 'factor' else None, enabled(c))
+
+
 def factor(c):
-    return c['strategy']['index_factor'] if enabled(c) else 1
+    mode = lot_mode(c)
+    if mode == 'manual':
+        # Only the runtime can resolve K, after both linear USD contracts pass.
+        if '_pair_factor' not in c: raise ValueError('请先连接 MT5，核验两个品种的每点价值')
+        return c['_pair_factor']
+    return c['strategy']['index_factor'] if mode == 'factor' else 1
+
+
+def check_number(value, name):
+    if type(value) not in (int, float) or not .000001 <= value <= 10000:
+        raise ValueError(name+'须在 0.000001 到 10000 之间')
 
 
 def validate(c):
     s = c['strategy']
     if type(s.get('index_enabled', False)) is not bool:
         raise ValueError('指数配比必须是开关')
+    mode = lot_mode(c)
+    if mode not in ('equal', 'manual', 'factor'): raise ValueError('双腿手数配比方式无效')
+    if mode != 'equal' and not single_terminal(c): raise ValueError('自定义配比仅适用于同一 MT5 双品种')
+    if mode == 'manual': check_number(s.get('pair_lots_b'), '品种 B 手数')
+    if mode == 'factor': check_number(s.get('index_factor', 1 if 'pair_lot_mode' not in s else None), '价差系数 K')
     if not s.get('index_enabled'): return
     if not eligible(c): raise ValueError('指数配比仅适用于同一 MT5 的两个美股指数品种')
     for key, default in DEFAULTS.items(): s.setdefault(key, default)
-    for key in ('index_factor','index_low','index_high','index_trail_start','index_trail_gap','index_daily_limit'):
+    for key in ('index_low','index_high','index_trail_start','index_trail_gap','index_daily_limit'):
         x = s[key]
         if type(x) not in (int,float) or not math.isfinite(x) or not 0 <= x <= 1e9:
             raise ValueError('指数参数无效：'+key)
-    if not .000001 <= s['index_factor'] <= 10000: raise ValueError('指数系数须在 0.000001 到 10000 之间')
     if not s['index_low'] < s['index_high'] <= 100: raise ValueError('指数观察分区应满足 0 ≤ 低位 < 高位 ≤ 100')
     if s['index_zone'] not in ('Asia/Shanghai','America/New_York'): raise ValueError('指数时区无效')
     ZoneInfo(s['index_zone'])
@@ -53,8 +87,11 @@ def validate(c):
 
 
 def lots_for(c, specs, base):
-    if not enabled(c): return dict(binance=base, mt5=base)
-    a,b = (Decimal(str(specs[k]['contract_size_oz'])) for k in ('binance','mt5'))
+    mode = lot_mode(c)
+    if mode == 'equal': return dict(binance=base, mt5=base)
+    if mode == 'manual': return dict(binance=base, mt5=Decimal(str(c['strategy']['pair_lots_b'])))
+    from native_points import points
+    a,b = (Decimal(str(points(specs[k])['mid'])) for k in ('binance','mt5'))
     if not all(v.is_finite() and v>0 for v in (a,b)): raise ValueError('两腿每点价值无效')
     return dict(binance=base, mt5=base*Decimal(str(factor(c)))*a/b)
 
@@ -128,13 +165,13 @@ def risk(engine, c, key, ms, q=None, *, update=False):
     now = local(s,ms)
     day = now.date().isoformat()
     midnight = now.replace(hour=0,minute=0,second=0,microsecond=0).timestamp()*1000
-    scope = key.split('|',1)[1] if key.startswith('index:') else key
+    scope = key.split('|',1)[1] if key.startswith(('index:', 'manual:')) else key
     state = engine.state
     realized = floating = 0.
     members = []
     for g in state['groups']:
         k = g.get('key') or ''
-        if (k.split('|',1)[1] if k.startswith('index:') else k) != scope: continue
+        if (k.split('|',1)[1] if k.startswith(('index:', 'manual:')) else k) != scope: continue
         if g['status']=='closed':
             if midnight <= (g.get('closed_ms') or 0) <= ms:
                 realized += g.get('valuation',{}).get('net',0)

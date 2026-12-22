@@ -138,6 +138,7 @@ def verify_cfd_profit(api, info, account, tick, spec, *, linear=False):
 def inspect_linear_terminal(settings, api, terminal, account, result, *, endpoint=False):
     """Read-only validation for one pool endpoint or both same-terminal symbols."""
     names = [settings.get('symbol')] if endpoint else settings['pair_symbols']
+    mode = 'equal' if endpoint else settings.get('pair_lot_mode','factor' if settings.get('index_enabled') else 'equal')
     prefix = 'endpoint' if endpoint else 'pair'
     result.update({prefix+'_check':True, prefix+'_ready':False, prefix+'_checks':{}, prefix+'_specs':{}})
     result.update(candidates=[], code='ENDPOINT_BLOCKED' if endpoint else 'PAIR_BLOCKED',
@@ -180,27 +181,41 @@ def inspect_linear_terminal(settings, api, terminal, account, result, *, endpoin
             base=str(getattr(info,'currency_base','')).upper()
             if endpoint and base not in ('XAU','USD') and not any(token in name.upper() for token in ('XAU','GOLD','GC')):
                 raise ValueError('终端池品种需是可核验的黄金现货或黄金期货（例如 XAUUSD、GC）')
-            if info.currency_profit != 'USD': raise ValueError('盈亏币种不是 USD')
+            # Report independent lot and currency blockers in a single check.
+            lot_error=''
+            if mode != 'factor' or leg=='binance':
+                lots=Decimal(str(settings['pair_lots_b'] if mode=='manual' and leg=='mt5' else settings['pair_lots']))
+                lo,hi,step=(Decimal(str(spec[k])) for k in ('volume_min','volume_max','volume_step'))
+                if not lots.is_finite() or not lo<=lots<=hi or lots%step:
+                    lot_error=f'当前 {lots} 手不符合该品种规则（最小 {lo} / 最大 {hi} / 步长 {step} 手），请在「每组数量与配平」调整'
+            if lot_error: row['errors'].append(lot_error)
+            if endpoint and info.currency_profit != 'USD':
+                raise ValueError(f'盈亏币种为 {info.currency_profit}，当前仅支持 USD 盈亏品种，调整手数无法解决币种问题')
             if info.trade_mode != getattr(api, 'SYMBOL_TRADE_MODE_FULL', 4): raise ValueError('品种未开放完整双向交易')
             if spec['expiration_time'] and spec['expiration_time'] <= time.time(): raise ValueError('该合约已到期')
             tick = api.symbol_info_tick(name)
             quote = quote_diagnostics(tick)
             row['quote'] = quote
             if not quote['valid_price'] or not quote['valid_time']: raise ValueError('尚无有效 Bid/Ask 或报价时间，请检查市场报价和休市时间')
-            verification = verify_cfd_profit(api, info, account, tick, spec, linear=True)
+            if info.currency_profit == 'USD':
+                verification = verify_cfd_profit(api, info, account, tick, spec, linear=True)
+            else:
+                from native_points import converted_points
+                spec['usd_points'] = converted_points(api, info, account, tick)
+                verification = dict(passed=True, method='converted_usd_profit', account_currency='USD')
             row['verification'] = verification
             if not verification['passed']: raise ValueError(verification['reason'])
             spec['linear_usd_verified'] = True
             result[prefix+'_specs'][leg] = spec
             if quote['age_ms'] > 5000 or quote['age_ms'] < -1000:
                 result['warnings'].append(f'{side} {name} 原始时间与本机有偏差；这不是网络延迟，需连接实时行情核对持续更新')
-            lots = Decimal(str(settings['pair_lots']))
-            if not settings.get('index_enabled') and (not lots.is_finite() or not Decimal(str(spec['volume_min'])) <= lots <= Decimal(str(spec['volume_max'])) or lots % Decimal(str(spec['volume_step']))):
-                raise ValueError(f'当前每腿 {lots} 手不符合该品种最小/最大手数或步长')
+            if lot_error:
+                result['blockers'].append(f'{side} {name}：{lot_error}')
+                continue
             row['passed'] = True
         except Exception as exc:
             row['errors'].append(str(exc) or '品种检查失败')
-            result['blockers'].append(f'{side} {name}：{row["errors"][-1]}')
+            result['blockers'].extend(f'{side} {name}：{error}' for error in row['errors'])
     specs = result[prefix+'_specs']
     if endpoint:
         if not result['blockers'] and row['passed']:
@@ -208,7 +223,7 @@ def inspect_linear_terminal(settings, api, terminal, account, result, *, endpoin
                           symbol_verification=row['verification'], endpoint_lots=float(settings['pair_lots']),
                           code='ENDPOINT_CHECKED', message='此终端账户、品种、手数及 USD 线性盈亏计算校验通过；检查不会下单。')
         return result
-    if len(specs) == 2:
+    if len(specs) == 2 and mode == 'equal':
         steps = [Decimal(str(s['volume_step'])) for s in specs.values()]
         scale = 10 ** max(max(0, -s.as_tuple().exponent) for s in steps)
         step = Decimal(math.lcm(*(int(s * scale) for s in steps))) / scale
@@ -217,16 +232,17 @@ def inspect_linear_terminal(settings, api, terminal, account, result, *, endpoin
         result['pair_lot_rules'] = dict(min=float(minimum), max=float(maximum), step=float(step))
     if not result['blockers'] and len(specs) == 2:
         config = dict(pair=dict(type='mt5_mt5', short_symbol=names[0]), symbol=names[0], mt5=dict(symbol=names[1]),
-                      strategy=dict(mt5_lots=settings['pair_lots'],index_enabled=settings.get('index_enabled',False),index_factor=settings.get('index_factor',1)))
+                      strategy=dict(mt5_lots=settings['pair_lots'], index_enabled=settings.get('index_enabled',False),
+                                    pair_lot_mode=mode, pair_lots_b=settings.get('pair_lots_b'), index_factor=settings.get('index_factor',1)))
         try:
-            import index_hedge
-            index_hedge.validate(config)
             plan = equal_lot_plan(config, specs)
             result.update(pair_ready=True, pair_lots=plan['lots'], symbol=specs['mt5'], quote=result['pair_checks']['mt5']['quote'],
                           code='PAIR_CHECKED', message='双品种规格、相同手数及 USD 盈亏计算校验通过；检查不会下单。')
+            if plan.get('conversion'):
+                result.update(conversion=plan['conversion'],leg_profit_currencies=plan['leg_profit_currencies'])
             if plan.get('leg_lots'):
                 result.pop('pair_lot_rules',None)
-                result.update(leg_lots=plan['leg_lots'],message='指数配比、各腿手数与 USD 点值校验通过；检查不会下单。')
+                result.update(leg_lots=plan['leg_lots'],index_factor=plan['index_factor'],message='双腿配比、各腿手数与 USD 点值校验通过；检查不会下单。')
         except ValueError as exc:
             result['blockers'].append(str(exc))
     return result

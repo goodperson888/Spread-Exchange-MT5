@@ -31,11 +31,39 @@ def specs():
             (('binance','GOLD-FUT',100),('mt5','GOLD-SPOT',10))}
 
 
+def converted_specs(mid=11):
+    s=specs();s['mt5'].update(currency_profit='EUR',linear_usd_verified=True,usd_points=dict(mid=mid,gain=mid-.01,loss=mid+.01))
+    return s
+
+
 class PairDefinitionTests(unittest.TestCase):
     def test_equal_lots_with_different_multipliers(self):
         c=native_config();c['strategy']['mt5_lots']=.01
         p=equal_lot_plan(c,specs());self.assertEqual(p['qty'],.01);self.assertEqual(p['contract'],1)
         self.assertEqual(p['leg_contracts'],dict(binance=100,mt5=10));validate(c)
+
+    def test_non_index_manual_and_factor_agree_and_never_round_lots(self):
+        c=native_config();s=c['strategy'];s.update(mt5_lots=.01,pair_lot_mode='manual',pair_lots_b=.07)
+        manual=equal_lot_plan(c,specs());self.assertEqual(manual['index_factor'],.7)
+        self.assertEqual(manual['pair']['index_factor'],.7)
+        s.update(pair_lot_mode='factor',index_factor=.7)
+        self.assertEqual(equal_lot_plan(c,specs())['leg_lots'],manual['leg_lots'])
+        s['index_factor']=.75
+        with self.assertRaisesRegex(ValueError,'步长'):equal_lot_plan(c,specs())
+        for bad in (0,-1,None,True,float('nan')):
+            s['index_factor']=bad
+            with self.assertRaises(ValueError):validate(c)
+        other=config();other['strategy'].update(pair_lot_mode='manual',pair_lots_b=.07)
+        with self.assertRaisesRegex(ValueError,'同一 MT5'):validate(other)
+
+    def test_foreign_factor_uses_usd_and_locks_lots_on_reconnect(self):
+        c=native_config();c['strategy'].update(mt5_lots=.01,pair_lot_mode='factor',index_factor=.77)
+        p=equal_lot_plan(c,converted_specs());self.assertEqual(p['leg_lots']['mt5'],.07)
+        with self.assertRaisesRegex(ValueError,'相邻可选'): equal_lot_plan(c,converted_specs(12))
+        updated=equal_lot_plan(c,converted_specs(12),locked=p)
+        self.assertEqual(p['leg_lots'],updated['leg_lots'])
+        self.assertEqual(updated['conversion']['legs']['mt5']['mid'],12)
+        with self.assertRaisesRegex(ValueError,'币种'):equal_lot_plan(c,specs(),locked=p)
 
     def test_both_lot_steps_are_enforced(self):
         c=native_config();c['strategy']['mt5_lots']=.02;s=specs();s['binance']['volume_step']=.1
@@ -93,6 +121,52 @@ class NativePairEngineTests(unittest.TestCase):
 
     def opened(self):
         self.e.tick(self.c,self.p,self.market());return self.e.active()[0]
+
+    def test_foreign_mark_uses_price_changes_and_locks_realized_pnl(self):
+        p=equal_lot_plan(self.c,converted_specs());q=dict(self.market(),conversion=p['conversion'])
+        self.e.tick(self.c,p,q);g=self.e.active()[0]
+        self.assertAlmostEqual(self.e.valuation(g,q)['gross'],-.1-.1*.01*11.01)
+        q=dict(self.market(107,102),conversion=equal_lot_plan(self.c,converted_specs(12))['conversion'])
+        self.assertAlmostEqual(self.e.valuation(g,q)['gross'],2.9+1.9*.01*11.99)
+        self.e.request_close(g['id']);self.e.close_group(g,q)
+        self.assertEqual(g['status'],'closed')
+        self.assertAlmostEqual(self.e.valuation(g,self.market())['gross'],2.9+1.9*.01*11.99)
+        g['mode']='live'
+        for o in self.e.state['orders']:
+            if o['action']=='close': o['result']['realized_usd']=.21 if o['leg']=='mt5' else 2.9
+        self.assertAlmostEqual(self.e.valuation(g,q)['gross'],3.11)
+
+    def test_stale_conversion_blocks_new_orders_and_profit_but_not_manual_close(self):
+        p=equal_lot_plan(self.c,converted_specs());q=dict(self.market(),conversion=p['conversion'])
+        old=dict(p['conversion'],checked_ms=1)
+        self.e.tick(self.c,p,dict(q,conversion=old));self.assertFalse(self.e.state['orders'])
+        self.e.tick(self.c,p,q);g=self.e.active()[0]
+        q=dict(self.market(95),conversion=old);self.e.tick(self.c,p,q)
+        self.assertEqual(g['status'],'open');self.assertTrue(g['valuation']['conversion_stale'])
+        self.e.request_close(g['id']);self.e.close_group(g,q);self.assertEqual(g['status'],'closed')
+
+    def test_reverse_custom_lots_fees_and_partial_close(self):
+        import entry_economics
+        self.c['strategy'].update(pair_lot_mode='manual',pair_lots_b=.07,direction_mode='reverse',entry_lower_usd=-5)
+        self.c['execution']['entry_leg']='mt5'
+        p=equal_lot_plan(self.c,specs());self.c['_pair_factor']=p['index_factor']
+        q=self.market(60);q.update(entry=-10,exit=60.1-.7*99.9)
+        cost=entry_economics.estimate(self.c,p,q,fresh=True)
+        self.assertEqual(cost['usd_per_spread'],1);self.assertAlmostEqual(cost['rows'][0]['total_fees'],.76)
+        self.e.tick(self.c,p,q);g=self.e.active()[0]
+        self.assertEqual(g['status'],'open');self.assertAlmostEqual(g['entry'],-q['exit'])
+        self.assertAlmostEqual(self.e.valuation(g,q)['gross'],-.17)
+        self.assertEqual([o['requested'] for o in self.e.state['orders']],[.07,.01])
+        self.assertAlmostEqual(self.e.state['orders'][0]['slippage'],g['parameters']['max_slippage_usd']/.7)
+        self.e.request_close();original=self.b.submit
+        def partial(o):
+            r=original(o)
+            if o['leg']=='mt5':r['qty']=.05
+            return r
+        self.b.submit=partial;self.e.tick(self.c,p,q)
+        self.b.submit=original;self.e.tick(self.c,p,q)
+        self.assertEqual(g['status'],'closed');self.assertAlmostEqual(self.e.state['orders'][-1]['requested'],.02)
+        self.assertEqual(build_report(self.e.state,[])['groups'][0]['pair_lot_mode'],'manual')
 
     def test_orders_are_equal_lots_and_keep_actual_multipliers(self):
         g=self.opened();self.assertEqual(g['status'],'open')

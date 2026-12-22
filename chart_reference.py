@@ -16,9 +16,8 @@ from trading_store import storage_error_message
 from reference_diagnostics import PROCESS_REFERENCE_DIAGNOSTICS
 
 
-PERIODS={'M1':60000,'M5':300000,'M15':900000}
+from chart_periods import MAX_WINDOW_MINUTES, PERIODS, RESOLUTIONS, MAX_POINTS, MAX_PAGES, PAGE_SIZE
 CACHE_TTL=900
-MAX_POINTS=4000
 MAX_HISTORY_ADJUSTMENT_MS=60000
 HISTORY_JITTER_MS=2000
 
@@ -167,7 +166,7 @@ def exchange_clock(terminal,symbol,cancel,check,diagnostics):
 
 
 def period_for(minutes):
-    return 'M1' if minutes<=1440 else 'M5' if minutes<=10080 else 'M15'
+    return 'M1' if minutes<=1440 else 'M5' if minutes<=10080 else 'M15' if minutes<=43200 else 'H1'
 
 
 def positive(value):
@@ -260,12 +259,12 @@ def fetch_bars(config,period,start,end,cancel):
             else:
                 client=Binance(production=True,proxy_url=config.get('binance',{}).get('proxy_url',''))
                 short=[];cursor=start
-            for _ in range(9):
+            for _ in range(MAX_PAGES):
                 if cursor>=end: break
                 page=client.request('/fapi/v1/klines',dict(symbol=config['symbol'],
-                    interval={'M1':'1m','M5':'5m','M15':'15m'}[period],startTime=cursor,endTime=end-1,limit=499),
+                    interval=RESOLUTIONS[period],startTime=cursor,endTime=end-1,limit=PAGE_SIZE),
                     timeout=min(5,check()))
-                if not isinstance(page,list) or len(page)>499: raise ValueError('币安历史 K 线格式异常')
+                if not isinstance(page,list) or len(page)>PAGE_SIZE: raise ValueError('币安历史 K 线格式异常')
                 if not page: break
                 try: rows=[dict(t=int(row[0]),close=float(row[4])) for row in page]
                 except (ValueError,TypeError,IndexError): raise ValueError('币安历史 K 线字段异常') from None
@@ -275,7 +274,7 @@ def fetch_bars(config,period,start,end,cancel):
                 if next_cursor<=cursor: raise ValueError('币安历史分页未推进')
                 cursor=next_cursor
                 if len(short)>MAX_POINTS: raise ValueError('历史 K 线超过显示上限')
-            if cursor<end and len(page)==499: raise ValueError('历史分页超过单次上限')
+            if cursor<end and len(page)==PAGE_SIZE: raise ValueError('历史分页超过单次上限')
         check()
         diagnostics['stage']='align'
         if native_pair(config):
@@ -367,10 +366,12 @@ class ReferenceHistory:
             self.pending=None;self.cancel.set()
 
     def request(self,config,minutes,local_samples,connected=True):
-        minutes=max(1,min(43200,int(minutes)));interval=PERIODS[period_for(minutes)]
+        minutes=max(1,min(MAX_WINDOW_MINUTES,int(minutes)));interval=PERIODS[period_for(minutes)]
         now=int(time.time()*1000);start=now-minutes*60000
         if not config or config['mt5']['adapter']!='native':
             return dict(state='unavailable',message='历史参考补取需要 Windows 原生 MT5；当前仍显示本机采样。',samples=[])
+        if index_hedge.lot_mode(config)=='manual' and '_pair_factor' not in config:
+            return dict(state='unavailable',message='请连接 MT5 核验双腿点值后，再按实际 K 补取历史。',samples=[])
         # Only fill periods for which local executable quote sampling is missing.
         covered={int(q['time_ms'])//interval for q in local_samples
                  if q.get('valid') is not False and start<=q.get('time_ms',0)<=now}
@@ -441,7 +442,7 @@ class ReferenceHistory:
             message+=f' {unmatched} 个完整周期无配对数据（可能休市或历史不足），不跨缺口连线。'
         return dict(state=state,message=message,unpaired_count=unmatched,samples=[row for row in values if row['time_ms']//interval not in covered],
                     stats=stats,interval_ms=interval,period=period_for(minutes),fx=fx,reference_only=True,
-                    source=f'MT5 收盘价 A − {index_hedge.factor(config):g} × B' if index_hedge.enabled(config) else 'MT5 双品种收盘价' if native_pair(config) else ('Lighter' if config.get('pair',{}).get('exchange')=='lighter' else '币安')+'合约成交收盘价 × 当前参考汇率 − MT5 收盘价',
+                    source=f'MT5 收盘价 A − {index_hedge.factor(config):g} × B' if index_hedge.lot_mode(config)!='equal' else 'MT5 双品种收盘价' if native_pair(config) else ('Lighter' if config.get('pair',{}).get('exchange')=='lighter' else '币安')+'合约成交收盘价 × 当前参考汇率 − MT5 收盘价',
                     coverage_start=values[0]['time_ms'] if values else None,
                     coverage_end=values[-1]['time_ms']+interval if values else None,cache_warning=warning,diagnostics=diagnostics)
 

@@ -7,6 +7,7 @@ from trading_config import pair_key, rollover_status
 from execution_evidence import reason_code, REASON_LABELS, result_evidence, validation_issues
 from execution_dispatch import dispatch_order, dispatch_pair, not_dispatched
 import index_hedge
+import native_points
 from pair_instruments import (native_pair, pair_info, native_valuation, native_thresholds, reverse_pair,
                               position_side, order_sells, direction_quote, entry_direction, entry_ambiguous)
 from commission_reference import fee_rate, attach as attach_commission_reference
@@ -354,7 +355,7 @@ class Engine:
             r=order['result'];ack=order.get('initial_result',{});proof=ack.get('confirmation',{})
             return (r.get('status')=='unknown' and r.get('qty')==0
                 and ack.get('valid') is True and ack.get('retcode')==10009
-                and ack.get('ack_volume')==g['lots'] and ack.get('ack_price')==0
+                and ack.get('ack_volume')==g.get('leg_lots',{}).get(order['leg'],g['lots']) and ack.get('ack_price')==0
                 and bool(r.get('ticket'))
                 and proof.get('stage')=='order_pending' and proof.get('position_matches')==1
                 and proof.get('deal_matches')==1
@@ -471,6 +472,8 @@ class Engine:
             o['position_side']='SHORT' if position_side(g,leg)==1 else 'LONG'
         if leg=='mt5': o['native_position_side']=position_side(g,leg)
         if g.get('pair',{}).get('type')=='mt5_mt5':
+            if action=='close' and g.get('conversion'):
+                o['close_points']=(q.get('conversion') or g['conversion'])['legs'][leg]
             o.update(platform='mt5',quantity_unit='lot',contract_size=g['leg_contracts'][leg],
                      native_position_side=position_side(g,leg))
             o.pop('position_side',None);o.pop('top_qty',None)
@@ -584,7 +587,7 @@ class Engine:
     def _begin_execution(self, g, action, q=None, started=None, started_ms=None):
         q=direction_quote(q,g)
         key='execution_'+action
-        if q and g.get('leg_lots') and q.get('index_stats'):
+        if q and q.get('index_stats'):
             g.setdefault('index_'+action,dict(q['index_stats']))
         if key in g: return
         g[key]={'started_ms':stamp() if started_ms is None else started_ms}
@@ -1100,9 +1103,18 @@ class Engine:
     def open(self, c, p, q, grid_index=0, min_entry_spread=None, direction='forward', *, source='auto', request_id=None):
         now=stamp()
         self._last_entry_block=None
+        mode=index_hedge.lot_mode(c)
+        if p.get('conversion') and native_points.stale(q.get('conversion'), now):
+            self._last_entry_block='MT5 外币点值试算已过期，等待后台刷新'
+            self.observe_entry(c,q,'PREFLIGHT_BLOCKED',direction=direction,stage='preflight')
+            return
+        if mode!='equal' or p.get('leg_lots'):
+            sizes=p.get('leg_lots',{})
+            if (mode!=p.get('pair_lot_mode') or p.get('index_factor')!=index_hedge.factor(c)
+                    or sizes.get('binance')!=c['strategy']['mt5_lots'] or q.get('key')!=pair_key(c)
+                    or (mode=='manual' and sizes.get('mt5')!=c['strategy']['pair_lots_b'])):
+                raise ValueError('双腿手数或配比已变化，请重新连接核验')
         if index_hedge.enabled(c):
-            if p.get('index_factor')!=index_hedge.factor(c) or not p.get('leg_lots') or q.get('key')!=pair_key(c):
-                raise ValueError('指数配比已变化，请重新连接核验')
             self._last_entry_block=index_hedge.blocked(index_hedge.risk(self,c,q['key'],now,q))
             if self._last_entry_block: return
         entry_started=time.monotonic()
@@ -1152,8 +1164,10 @@ class Engine:
         if request_id:g['manual_request_id']=request_id
         if depth:g['liquidity_open']=depth
         if native_pair(c):
-            if index_hedge.enabled(c):
-                g.update(index_factor=p['index_factor'],leg_lots=dict(p['leg_lots']))
+            if p.get('leg_lots'):
+                g.update(index_factor=p['index_factor'],leg_lots=dict(p['leg_lots']),pair_lot_mode=mode)
+            if p.get('conversion'):
+                g.update(conversion=copy.deepcopy(q['conversion']),leg_profit_currencies=dict(p['leg_profit_currencies']))
             g.update(leg_contracts=copy.deepcopy(p['leg_contracts']),quantity_unit='lot',direction=direction)
             if c.get('pair',{}).get('endpoints'): g['magic']=c['execution']['magic']
         attach_commission_reference(self,c,g)
@@ -1458,7 +1472,7 @@ class Engine:
                 and not any(o['group']==g['id'] and o['action']=='close'
                             and o.get('result',{}).get('qty',0)>0 for o in self.state['orders'])):
             v=self.valuation(g,q);s=g['parameters']
-            if (not self.target(g,g['entry'],q['exit']) or
+            if (v.get('conversion_stale') or not self.target(g,g['entry'],q['exit']) or
                     (s['require_net_profit'] and v['net']<s['min_net_profit_usd'])):
                 code='RECHECK_TARGET' if not self.target(g,g['entry'],q['exit']) else 'RECHECK_NET_PROFIT'
                 self._defer_profit(g,code,q,v)
@@ -1593,7 +1607,8 @@ class Engine:
                     evidence['estimated_net_after_depth']=g['valuation']['net']-g['parameters'].get('liquidity_buffer_usd',.1)*self.amounts(g)['binance']
         def profit_quote(g):return self._depth_quote(g,direction_quote(market_quote,g),depth_exits.get(g['id']))
         def profit_net(g):return g['valuation']['net']-(g['parameters'].get('liquidity_buffer_usd',.1)*self.amounts(g)['binance'] if g['id'] in depth_exits else 0)
-        def depth_ready(g):return depth_exits.get(g['id'],{}).get('ready',g['id'] not in depth_exits)
+        def depth_ready(g):
+            return not g['valuation'].get('conversion_stale') and depth_exits.get(g['id'],{}).get('ready',g['id'] not in depth_exits)
         total=sum(g.get('valuation',{}).get('net',0) for g in self.active() if not g.get('imported'))
         loss=c['strategy']['total_loss_enabled'] and total<=-c['strategy']['total_max_loss_usd']
         basket=[g for g in opened if g['parameters']['exit_mode']=='basket' and not g.get('imported')]

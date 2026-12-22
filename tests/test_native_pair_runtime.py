@@ -14,7 +14,7 @@ from trading_brokers import PaperBroker
 from trading_store import Store
 from execution_latency import LatencyStats
 from market_push import QuoteEvents, TickFreshness
-from test_pair_combinations import native_config, specs
+from test_pair_combinations import native_config, specs, converted_specs
 from pair_instruments import equal_lot_plan
 from test_trading_engine import quote
 
@@ -68,6 +68,15 @@ class NativePairRuntimeTests(unittest.TestCase):
                                 'order':str(1000+(0 if leg=='binance' else 1)),'entry':1,'type':1-original['type'],
                                 'magic':0,'comment':'manual','time_msc':self.g['opened_ms']+100,'reason':reason})
         self.snaps[name]['positions']=[]
+
+    def test_external_fx_close_uses_deal_profit_and_does_not_convert_fees(self):
+        self.g['conversion']=equal_lot_plan(self.r.config,converted_specs())['conversion']
+        for leg,profit in [('binance',1.25),('mt5',-.7)]:
+            self.manual_close(leg)
+            self.deals[self.opens[leg]['symbol']][-1]['profit']=profit
+        self.observer.step('history')
+        self.assertTrue(self.g['costs_verified']);self.assertAlmostEqual(self.g['valuation']['gross'],.55)
+        self.assertAlmostEqual(self.g['valuation']['fees'],.12)
 
     def test_external_both_flat_backfills_two_legs_and_freezes_group(self):
         self.manual_close('binance');self.manual_close('mt5')
@@ -263,6 +272,34 @@ class NativePairConnectionTests(unittest.TestCase):
         if command=='snapshot':return dict(account=dict(currency='USD',margin_mode=2),allowed=True,positions=[],orders=[])
         if command=='pair_quotes':return {s['name']:dict(bid=100,ask=101,time_ms=self.clock+1000) for s in specs().values()}
         raise AssertionError('Unexpected native operation: '+command)
+
+    def test_manual_factor_is_bound_before_first_quote_and_not_a_config_edit(self):
+        self.c['strategy'].update(pair_lot_mode='manual',pair_lots_b=.07)
+        result=self.r._native_connect(self.c)
+        self.assertAlmostEqual(result['quote']['entry'],100-.7*101)
+        self.assertAlmostEqual(result['quote']['exit'],101-.7*100)
+        self.assertFalse(result['config_pending']);self.assertNotIn('_pair_factor',self.c)
+        self.assertNotIn('index_stats',result['quote'])
+        self.c['strategy']['pair_lots_b']=.08
+        self.assertTrue(self.r.config_changed(self.c))
+
+    def test_foreign_manual_reconnect_reuses_k_but_refreshes_estimates(self):
+        self.c['strategy'].update(pair_lot_mode='manual',pair_lots_b=.07)
+        previous=self.call;mid=11
+        def changed(command,**kw):
+            if command=='pair_spec' and kw['symbol']=='GOLD-SPOT':return converted_specs(mid)['mt5']
+            return previous(command,**kw)
+        self.call=changed
+        r=self.r;first=r._native_connect(self.c);initial=first['quote']['key']
+        self.assertAlmostEqual(first['quote']['entry'],100-.77*101)
+        mid=12;r.maintenance.refresh_conversion()
+        self.assertEqual(r.pump.refresh(publish=False)['conversion']['legs']['mt5']['mid'],12)
+        owned={**r.plan,'key':initial}
+        with patch.object(r.engine,'active',return_value=[owned]):
+            second=r._native_connect(self.c)
+            self.assertEqual(initial,second['quote']['key']);self.assertAlmostEqual(second['plan']['index_factor'],.77)
+            self.c['mt5']['account']='different'
+            with self.assertRaisesRegex(ValueError,'其他组合'):r._native_connect(self.c)
 
     def test_pending_quote_keeps_status_responsive_and_blocks_start_or_duplicate_connect(self):
         entered=threading.Event();release=threading.Event();result=[];errors=[];original=self.call

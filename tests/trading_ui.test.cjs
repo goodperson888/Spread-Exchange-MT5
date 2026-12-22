@@ -444,6 +444,24 @@ test('changing observation windows supersedes old chart requests without blockin
  await f.el('trading-pause').onclick();
  assert.ok(f.calls.some(c=>c.url==='/api/trading/pause'&&c.method==='POST'));
 });
+test('long chart windows and custom duration only reload on valid apply',async()=>{
+ const f=pageFixture();const select=f.el('chart-window');
+ for(const days of [90,180]){
+  select.value=String(days*1440);await select.onchange();
+  assert.equal(f.charts.at(-1).xAxis.max-f.charts.at(-1).xAxis.min,days*86400000);
+  assert.ok(f.calls.some(c=>c.url==='/api/trading/chart?minutes='+days*1440));
+ }
+ const before=f.calls.length;select.value='custom';f.el('chart-unit').value='1440';select.onchange();
+ assert.equal(f.el('chart-custom').hidden,false);
+ f.el('chart-duration').value='181';await f.el('chart-apply').onclick();
+ assert.equal(f.calls.length,before);assert.match(f.el('chart-duration-hint').textContent,/最长 180 天/);
+ f.el('chart-duration').value='45';await f.el('chart-duration').onkeydown({key:'Enter',preventDefault(){}});
+ assert.equal(f.charts.at(-1).xAxis.max-f.charts.at(-1).xAxis.min,45*86400000);
+ f.el('chart-unit').value='1';f.el('chart-duration').value='17';await f.el('chart-apply').onclick();
+ assert.match(f.el('chart-coverage').textContent,/最近 17 分钟/);
+ assert.ok(f.calls.some(c=>c.url==='/api/trading/chart?minutes=17'));
+});
+
 test('observation window still reloads while a trading connection check is in flight',async()=>{
  let release;
  const f=pageFixture(false,{'/api/trading/reconcile':()=>new Promise(resolve=>{release=resolve;})});
@@ -511,7 +529,7 @@ test('adoption buttons send explicit POST, confirmation stays paused, management
     entry:6,qty:1,lots:.01,opened_ms:1500,parameters:{take_contraction_usd:2,min_net_profit_usd:0}};
   const status=()=>({state:{enabled:false,groups:[group],orders:[]}});
   const {el,calls,charts}=pageFixture(false,{
-    '/api/trading/chart?minutes=0':()=>({samples:[{time_ms:1000,entry:6,exit:7},{time_ms:2000,entry:5,exit:6}]}),
+    '/api/trading/chart?minutes=1440':()=>({samples:[{time_ms:1000,entry:6,exit:7},{time_ms:2000,entry:5,exit:6}]}),
     '/api/trading/adoption/preview':body=>{
       assert.deepEqual(body.tickets,['123']);assert.equal(body.entry_fx,'1');
       return {preview:{...group,positions:[{ticket:'123'}],entry_fx:1,binance_entry:4306,mt5_entry:4300,
@@ -563,7 +581,7 @@ test('hidden page disconnects quotes; resume loads history once and never sends 
 
 test('hidden page cancels outstanding historical request and ignores late response',async()=>{
   let release,signal;
-  const f=pageFixture(false,{'/api/trading/chart?minutes=0':()=>new Promise(r=>{release=r;})});
+  const f=pageFixture(false,{'/api/trading/chart?minutes=1440':()=>new Promise(r=>{release=r;})});
   const work=f.el('chart-latest').onclick();
   signal=f.calls.find(c=>c.url.includes('/chart?')).signal;
   f.doc.hidden=true;f.listeners.visibilitychange();
@@ -796,7 +814,7 @@ test('gray tooltip distinguishes old REST cache from live socket gap and concret
   refresh:{in_flight:true},quote_health:health};
  snapshot.quote_wait=gap;
  const f=pageFixture(false,{'/api/trading/status':()=>snapshot,
-  '/api/trading/chart?minutes=0':()=>({samples:[snapshot.quote,gap,{...snapshot.quote,time_ms:now+20}]})});
+  '/api/trading/chart?minutes=1440':()=>({samples:[snapshot.quote,gap,{...snapshot.quote,time_ms:now+20}]})});
  await f.refresh();f.listeners.visibilitychange();await flushUI();
  f.streams.at(-1).emit({reset:true,samples:[snapshot.quote,gap,{...snapshot.quote,time_ms:now+20}]});await flushUI();
  const tooltip=f.charts.at(-1).tooltip.formatter([{axisValue:now+10,seriesName:'入场',value:[now+10,null]}]);
@@ -811,7 +829,7 @@ test('return from a hidden page restores a brief stored wait and its REST timing
  const snapshot=monitoredSnapshot(),now=snapshot.quote.time_ms;snapshot.quote.pair={exchange:'lighter'};
  let rows=[snapshot.quote];
  const f=pageFixture(false,{'/api/trading/status':()=>snapshot,
-  '/api/trading/chart?minutes=0':()=>({samples:rows})});
+  '/api/trading/chart?minutes=1440':()=>({samples:rows})});
  f.listeners.visibilitychange();await flushUI();f.streams.at(-1).emit({reset:true,samples:[]});await flushUI();
  f.doc.hidden=true;f.listeners.visibilitychange();
  const gap={kind:'quote_wait',key:'a',time_ms:now+10,valid:false,quote_health:{issues:['A_STALE'],
@@ -904,7 +922,7 @@ test('returning to the trading view reloads a reset missed while records were vi
 test('live ticks do not repeatedly abort a history recovery already in flight',async()=>{
  const snapshot=monitoredSnapshot();let finishHistory,hold=false;
  const f=pageFixture(false,{'/api/trading/reconcile':()=>snapshot,'/api/trading/status':()=>snapshot,
-   '/api/trading/chart?minutes=0':()=>hold?new Promise(resolve=>{finishHistory=resolve;}):{samples:[]}});
+   '/api/trading/chart?minutes=1440':()=>hold?new Promise(resolve=>{finishHistory=resolve;}):{samples:[]}});
  await f.el('trading-reconcile').onclick();
  f.listeners.visibilitychange();await flushUI();
  hold=true;
@@ -952,7 +970,7 @@ test('chart shades missing samples and disconnects invalid quotes',async()=>{
    .map(time_ms=>({...snapshot.quote,time_ms}));
  rows.at(-1).valid=false;
  const f=pageFixture(false,{'/api/trading/reconcile':()=>snapshot,
-   '/api/trading/chart?minutes=0':()=>({samples:rows})});
+   '/api/trading/chart?minutes=1440':()=>({samples:rows})});
  await f.el('trading-reconcile').onclick();
  const line=f.charts.at(-1).series[0];
  assert.equal(line.connectNulls,false);
@@ -1080,6 +1098,25 @@ test('legend visibility immediately rescales a zoom without resurrecting hidden 
  assert.equal(f.calls.length,calls);
 });
 
+test('scrolling to a later legend page survives streamed quotes and line toggles',async()=>{
+ const snapshot=nativeChartSnapshot(),q=snapshot.quote;
+ Object.assign(q,{reference_ready:true,reference_entry:2,reference_exit:3});
+ snapshot.strategy_runtime.dynamic_reference_enabled=true;
+ const f=pageFixture(false,{'/api/trading/status':()=>snapshot,
+   '/api/trading/chart?minutes=60':()=>({samples:[q]})});
+ f.el('chart-focus').value='midpoint';f.el('chart-window').value='60';
+ await f.refresh();f.listeners.visibilitychange();await flushUI();f.paint();
+ const legend=()=>f.charts.at(-1).legend;
+ const name=legend().data[3];assert.match(name,/动态上限/);
+ legend().scrollDataIndex=3;
+ f.streams.at(-1).emit({samples:[{...q,time_ms:q.time_ms+25}]});f.paint();
+ assert.equal(legend().scrollDataIndex,3);
+ f.selectSeries(name,false);f.paint();
+ assert.equal(legend().scrollDataIndex,3);assert.equal(legend().selected[name],false);
+ f.el('chart-dynamic-lines').checked=false;f.el('chart-dynamic-lines').onchange();
+ assert.equal(legend().scrollDataIndex,0);
+});
+
 test('zoomed native band uses its absolute edges and leaves invalid slices empty',async()=>{
  const snapshot=nativeChartSnapshot(),now=snapshot.quote.time_ms;
  const samples=[now-2000,now-1000,now].map((time_ms,i)=>({...snapshot.quote,time_ms,
@@ -1107,7 +1144,7 @@ test('grey intervals identify Lighter and show recorded ages and limits without 
    a_age_ms:4200,b_age_ms:100,local_skew_ms:4100,max_quote_age_ms:3000,max_clock_skew_ms:2000}},
   snapshot.quote];
  const f=pageFixture(false,{'/api/trading/reconcile':()=>snapshot,
-  '/api/trading/chart?minutes=0':()=>({samples:rows})});
+  '/api/trading/chart?minutes=1440':()=>({samples:rows})});
  await f.el('trading-reconcile').onclick();
  const chart=f.charts.at(-1),line=chart.series[0],message=f.el('chart-gaps').textContent;
  assert.ok(line.markArea.data.some(x=>/Lighter报价过期/.test(x[0].name)));
@@ -1983,10 +2020,10 @@ test('unequal MT5 contracts show each exposure and no invented fixed spread prof
   await f.el('trading-reconcile').onclick();
   assert.match(f.el('entry-economics-basis').textContent,/报价过期或未就绪/);
   const html=f.el('entry-economics-rows').innerHTML;
-  assert.match(html,/两腿合约不同，不能固定换算/);
+  assert.match(html,/两腿点值不匹配，不能固定换算/);
   assert.match(html,/期货 A 1／现货 B 0\.1/);
   assert.doesNotMatch(html,/价差有利变化 1 ≈/);
-  assert.match(html,/合约不等量，需按两腿估值/);
+  assert.match(html,/需按两腿点值分别估算/);
 });
 
 test('monitor shows tiny negative boundary miss and only eligible missed checks, with escaped reasons',async()=>{

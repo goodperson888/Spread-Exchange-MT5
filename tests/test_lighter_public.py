@@ -159,13 +159,14 @@ class LighterPublicTests(unittest.TestCase):
 
 class LighterHistoryPaginationTests(unittest.TestCase):
     def test_short_window_and_last_page_request_exact_count_back(self):
-        for period,count in [('M1',2),('M1',360),('M1',499),('M5',500),('M15',2880)]:
+        for period,count in [('M1',2),('M1',360),('M1',499),('M5',500),('M15',2880),('H1',4320)]:
             with self.subTest(period=period,count=count):
                 client=Lighter({});client.spec=Mock(return_value=dict(market_id=92))
-                interval={'M1':60000,'M5':300000,'M15':900000}[period]
+                interval={'M1':60000,'M5':300000,'M15':900000,'H1':3600000}[period]
                 end=1795177980000//interval*interval;start=end-count*interval
                 def page(path,params):
                     self.assertEqual(path,'/api/v1/candles')
+                    if period=='H1':self.assertEqual(params['resolution'],'1h')
                     page_end=params['end_timestamp']+1
                     self.assertEqual(params['count_back'],(page_end-params['start_timestamp'])//interval)
                     self.assertLessEqual(params['count_back'],499)

@@ -61,6 +61,26 @@ class ReferenceTests(unittest.TestCase):
         self.assertEqual(self.result()['stats']['median'],4006-6*4000)
         self.assertEqual(self.fetch.call_count,2)
 
+    def test_manual_reference_requires_verified_factor_and_separates_contract_changes(self):
+        self.c=native_config();self.c['strategy'].update(pair_lot_mode='manual',pair_lots_b=.07)
+        self.assertEqual(self.result()['state'],'unavailable');self.fetch.assert_not_called()
+        for weight in (.7,7):
+            self.c['_pair_factor']=weight
+            self.assertEqual(self.result()['stats']['median'],4006-weight*4000)
+        self.assertEqual(self.fetch.call_count,2)
+
+    def test_long_windows_use_hourly_bars_and_preserve_full_range(self):
+        for days in (31,90,180):
+            result=self.result(days*1440)
+            self.assertEqual(result['period'],'H1');self.assertEqual(result['interval_ms'],3600000)
+            _,_,lo,hi,_=self.fetch.call_args.args
+            self.assertEqual(hi-lo,(days*24-1)*3600000)
+        mt=Mock();end=self.now//3600000*3600000;start=end-4320*3600000
+        mt.copy_rates_range.return_value=[dict(time=t//1000,close=100) for t in range(start,end+1,3600000)]
+        mt.copy_rates_from_pos.return_value=[dict(time=end//1000)]
+        rows=native_chart_rates(mt,'GOLD','H1',start,end)
+        self.assertEqual(len(rows['bars']),4320);self.assertEqual(rows['bars'][-1]['t'],end-3600000)
+
     def test_full_local_window_does_not_fetch(self):
         end=self.now-self.now%60000
         r=self.result(local=[dict(time_ms=at,valid=True) for at in range(end-59*60000,end+1,60000)])

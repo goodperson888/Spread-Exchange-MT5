@@ -4,6 +4,7 @@ The persisted engine quantity is LOTS for these groups. Conversion to native
 contract quantity happens only at the broker boundary; prices stay unscaled.
 """
 import index_hedge
+import native_points
 import copy
 from pipeline_diagnostics import acquire_lock, lock_scope
 import math
@@ -70,6 +71,7 @@ class NativePairPump:
         self.runtime=runtime;self.terminal=terminal;self.bridge=runtime.push_bridge
         self.config=copy.deepcopy(config if config is not None else runtime.config)
         self.changed=threading.Event();self.stopped=threading.Event();self.lock=threading.Lock()
+        self.conversion=None
         self.latest=None;self.version=0;self.error='';self.last_stamp=0
         self.pending_sample=None;self.sample_wake=threading.Event();self.sampling_error=''
         self.index_monitor=index_hedge.Monitor() if index_hedge.enabled(self.config) else None
@@ -121,6 +123,7 @@ class NativePairPump:
                binance_transport=self.binance_transport,mt5_transport=self.mt5_transport,
                pair=pair_info(c),entry=quotes['binance']['bid']-weight*quotes['mt5']['ask'],
                exit=quotes['binance']['ask']-weight*quotes['mt5']['bid'])
+        if self.conversion: q['conversion']=self.conversion
         if self.index_monitor and valid_group_quote(q,q['key'],c['strategy']):
             with self.lock:
                 q['index_stats']=self.index_monitor.observe(c,q)
@@ -226,7 +229,9 @@ class NativePairObserver:
         self.runtime=runtime;self.stopped=threading.Event();self.lock=threading.Lock();self.terminals={}
         self.threads=[]
     def start(self):
-        for lane in ('account','history','commission'):
+        lanes=['account','history','commission'] if self.runtime.config['execution']['mode']=='live' else []
+        if self.runtime.plan.get('conversion'): lanes.append('conversion')
+        for lane in lanes:
             t=threading.Thread(target=self._loop,args=(lane,),name='mt5-pair-'+lane,daemon=True)
             self.threads.append(t);t.start()
     def close(self):
@@ -256,7 +261,16 @@ class NativePairObserver:
         try:
             if self is not r.maintenance or not r.connected: return
             c=copy.deepcopy(r.config);key=pair_key(c)
-            groups=[g for g in r.engine.state['groups'] if g.get('key')==key and g.get('mode')=='live'
+            def same_history(g):
+                if g.get('key')==key: return True
+                # Flat groups can still await deal history after a new session
+                # resolves a different K. Compare the full identity with the original K.
+                return (lane=='history' and g.get('status')=='closed' and g.get('conversion') and
+                        g.get('pair_lot_mode')=='manual' and index_hedge.lot_mode(c)=='manual' and
+                        g.get('key')==pair_key({**c,'_pair_factor':g['index_factor']}) and
+                        g.get('leg_contracts')==r.plan['leg_contracts'] and
+                        g.get('leg_profit_currencies')==r.plan.get('leg_profit_currencies'))
+            groups=[g for g in r.engine.state['groups'] if g.get('mode')=='live' and same_history(g)
                     and (g['status']!='closed' or not g.get('costs_verified'))]
             # Bounded history work; active groups always take precedence.
             groups=sorted(groups,key=lambda g:g['status']=='closed')[:50]
@@ -323,7 +337,13 @@ class NativePairObserver:
                         if opening.get('endpoint'): o['endpoint']=copy.deepcopy(opening['endpoint'])
                         updates.append(o)
                     for o in state['orders']:
-                        if o['group']!=g['id'] or o['leg']!=leg or o.get('source')=='external' or not o['result'].get('qty'): continue
+                        if o['group']!=g['id'] or o['leg']!=leg or not o['result'].get('qty'): continue
+                        if o.get('source')=='external':
+                            if g.get('conversion') and 'realized_usd' not in o['result']:
+                                matched=[d for d in deals if str(d['ticket']) in o['external_deal_ids']]
+                                if matched and all(type(d.get('profit')) in (int,float) and math.isfinite(d['profit']) for d in matched):
+                                    fees.append((o['id'],dict(realized_usd=sum(d['profit'] for d in matched))))
+                            continue
                         found=broker.query(o)
                         if (found.get('status')=='done' and found.get('fee_verified') is True and
                             abs(found.get('qty',-1)-o['result']['qty'])<1e-8): fees.append((o['id'],found))
@@ -353,7 +373,7 @@ class NativePairObserver:
             changed=False
             for oid,found in fees:
                 o=next(o for o in r.engine.state['orders'] if o['id']==oid)
-                for field in ('fee','swap','fee_verified','position','position_identifier'):
+                for field in ('fee','swap','fee_verified','position','position_identifier','realized_usd'):
                     if field in found and o['result'].get(field)!=found[field]: o['result'][field]=found[field];changed=True
             for o in updates:
                 if o.pop('_evidence_only',False):
@@ -378,6 +398,9 @@ class NativePairObserver:
                         r.engine.finalize_flat(g,r.quote)
                     elif abs(amounts['binance']*index_hedge.ratio(g)-amounts['mt5'])>1e-8:
                         g.update(status='attention',reason='平台外部平仓后双腿比例不一致，请对账后平仓')
+                if g.get('conversion') and g['status']=='closed' and verified:
+                    verified=all('realized_usd' in o['result'] for o in r.engine.state['orders']
+                                 if o['group']==g['id'] and o['action']=='close' and o['result'].get('qty'))
                 if g['status']=='closed' and verified and not g.get('costs_verified'):
                     g['costs_verified']=True;g['valuation']=r.engine.valuation(g,r.quote);changed=True
             if not errors and exposure_matches(r.engine,c,snapshots):
@@ -403,7 +426,34 @@ class NativePairObserver:
                                          message=errors[0] if errors else 'MT5 双腿持仓与成交后台核对中')
             r.market_wake.set()
             if getattr(r,'pool_owner',None): r.pool_owner.recovery_updated()
+    def refresh_conversion(self):
+        r=self.runtime
+        with lock_scope(r.lock,'maintenance_capture'):
+            if self is not r.maintenance or not r.connected: return
+            plan=r.plan
+        specs=dict(plan['specs'])
+        for leg, spec in specs.items():
+            if spec['currency_profit']=='USD': continue
+            latest=self._terminal('conversion').call('pair_spec',symbol=spec['name'])
+            if any(latest[k]!=spec[k] for k in ('name','currency_profit','contract_size_oz','volume_step','volume_min','volume_max','trade_mode')):
+                raise ValueError('MT5 合约规格变化，请重新连接核验')
+            specs[leg]=latest
+        data=native_points.snapshot(specs)
+        with lock_scope(r.lock,'maintenance_publish'):
+            if self is not r.maintenance or plan is not r.plan: return
+            plan['conversion']=r.pump.conversion=data
+            plan.pop('conversion_error',None)
+
     def _loop(self,lane):
+        if lane=='conversion':
+            while not self.stopped.is_set():
+                try: self.refresh_conversion()
+                except Exception as exc:
+                    r=self.runtime
+                    with lock_scope(r.lock,'maintenance_publish'):
+                        if self is r.maintenance: r.plan['conversion_error']=str(exc)
+                self.stopped.wait(3)
+            return
         if lane=='commission':
             while not self.stopped.is_set():
                 try: commission_reference.refresh(self,lambda:self._terminal('commission'))
@@ -439,7 +489,10 @@ class NativePairRuntime:
         with lock_scope(self.lock,'connect'):
             if self._native_connection_pending(): raise ValueError('双品种行情仍在连接，请等待当前检查完成')
             if self.engine.state.get('enabled'): raise ValueError('先暂停新开仓，再重新连接')
-            if any(g['key']!=pair_key(c) for g in self.engine.active()): raise ValueError('仍有其他组合未平仓，禁止切换连接')
+            active=self.engine.active()
+            owner=copy.deepcopy(active[0]) if active and active[0].get('conversion') else None
+            if owner and index_hedge.lot_mode(c)=='manual': c['_pair_factor']=owner.get('index_factor')
+            if (owner or index_hedge.lot_mode(c)!='manual') and any(g['key']!=pair_key(c) for g in active): raise ValueError('仍有其他组合未平仓，禁止切换连接')
             if c['mt5']['adapter']!='native': raise ValueError('同一 MT5 双品种需要 Windows 原生终端；可使用真实行情进行纸面验证')
             self._connection_started=time.monotonic()
             self.connection_attempt=dict(state='connecting',stage='准备连接',started_ms=stamp(),elapsed_ms=0,timings=[])
@@ -462,19 +515,23 @@ class NativePairRuntime:
             terminal=stage('初始化 MT5 执行会话',lambda:Terminal(settings_for(c),c['execution']['magic'],timeout_seconds=remaining()))
             specs={leg:stage(label,lambda name=name:terminal.call('pair_spec',symbol=name,timeout_seconds=remaining()))
                    for leg,name,label in (('binance',short_symbol(c),'核验品种 A 规格'),('mt5',c['mt5']['symbol'],'核验品种 B 规格'))}
-            plan=equal_lot_plan(c,specs)
+            plan=equal_lot_plan(c,specs,locked=owner)
+            if index_hedge.lot_mode(c)=='manual': c['_pair_factor']=plan['index_factor']
             snap=stage('读取账户与交易权限',lambda:terminal.call('snapshot',timeout_seconds=remaining()))
             if snap['account']['currency']!='USD' or snap['account']['margin_mode']!=2:
                 raise ValueError('当前仅支持 USD 对冲账户，无法按票据安全管理其他账户模式')
             if mode=='live' and not snap['allowed']: raise ValueError('MT5 自动交易权限未开启')
             reader=stage('初始化 MT5 行情会话',lambda:Terminal(settings_for(c),c['execution']['magic'],read_only=True,timeout_seconds=remaining()))
             pump=NativePairPump(self,reader,c)
+            pump.conversion=plan.get('conversion')
             quote=stage('读取双品种首轮报价',lambda:pump.refresh(publish=False,timeout_seconds=remaining()))
             remaining()
             with lock_scope(self.lock,'connect'):
                 if self.stop_event.is_set(): raise ValueError('程序正在退出，连接已取消')
                 if self.engine.state.get('enabled'): raise ValueError('自动开仓状态发生变化，请先暂停后重新连接')
-                if any(g['key']!=pair_key(c) or g.get('leg_contracts')!=plan['leg_contracts'] for g in self.engine.active()):
+                if any(g['key']!=pair_key(c) or g.get('leg_contracts')!=plan['leg_contracts'] or
+                       g.get('leg_profit_currencies')!=plan.get('leg_profit_currencies') or
+                       g.get('leg_lots')!=plan.get('leg_lots') for g in self.engine.active()):
                     raise ValueError('未平交易组与当前组合或合约大小不符，禁止重新绑定')
                 self.connection_attempt['stage']='启用行情与后台观察'
                 # Keep the previous connection intact if storage is unavailable.
@@ -499,7 +556,7 @@ class NativePairRuntime:
                 self.engine.exit_confirmations.clear()
                 self.pump=pump;pump_installed=True;self.pump.bridge=self.push_bridge
                 self.pump.publish(quote);self.pump.start()
-                if mode=='live':
+                if mode=='live' or plan.get('conversion'):
                     self.maintenance=NativePairObserver(self);self.maintenance.start()
                 self.connected=True;self.reconciled=mode=='paper'
                 self.connection_attempt.update(state='connected',stage='双品种行情已连接',elapsed_ms=round((time.monotonic()-self._connection_started)*1000))
@@ -587,6 +644,8 @@ class NativePairRuntime:
             if not self.connected or (current_config is not None and self.config_changed(current_config)):
                 raise ValueError('请先保存并连接当前组合')
             if not self.reconciled: raise ValueError('请先完成双品种持仓对账')
+            if self.plan.get('conversion') and native_points.stale(self.plan['conversion'],stamp()):
+                raise ValueError('MT5 外币点值试算已过期，等待后台刷新')
             if self.config['execution']['mode']=='live':
                 self._native_reconcile()
                 margin=self._native_margin();self.engine.state['entry_margin']=margin

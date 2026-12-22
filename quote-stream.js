@@ -165,6 +165,8 @@
       if(g.status!=='open'||g.valuation_status==='unverified'||!v||!c||g.key!==q.key)return g;
       const b=Number(v.remaining?.binance||0),m=Number(v.remaining?.mt5||0);
       if(g.pair?.type==='mt5_mt5') {
+        // Converted positions use the server's signed P/L and current MT5 rates.
+        if(g.conversion)return g;
         const reverse=g.direction==='reverse';
         const shortMove=(reverse?b*(q.binance.bid-basis.binance.bid):-b*(q.binance.ask-basis.binance.ask))*g.leg_contracts.binance;
         const longMove=(reverse?-m*(q.mt5.ask-basis.mt5.ask):m*(q.mt5.bid-basis.mt5.bid))*g.leg_contracts.mt5;
@@ -233,6 +235,7 @@
     // exposure. Unequal contract multipliers have no unique break-even spread.
     let units=0,weighted=0;
     for(const g of groups){
+      if(g.conversion)return summary;
       const lots=g.pair?.type==='mt5_mt5',remaining=g.valuation?.remaining;
       const a=remaining?.binance*(lots?g.leg_contracts?.binance:1);
       const b=remaining?.mt5*(lots?g.leg_contracts?.mt5:1);

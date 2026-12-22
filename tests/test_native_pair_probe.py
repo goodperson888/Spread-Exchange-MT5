@@ -54,6 +54,42 @@ class NativePairProbeTests(unittest.TestCase):
         fake.symbols_get.assert_not_called()
         self.assertFalse(r['real_order_enabled'])
 
+    def test_usd_and_eur_lots_report_both_problems_in_one_check(self):
+        fake=PairTerminal();a,b=fake.symbols
+        a.volume_min=.05;a.volume_step=.01;b.volume_min=.07;b.currency_profit='EUR'
+        fake.order_calc_profit.side_effect=lambda side,name,*args: None if name==b.name else fake.profit(side,name,*args)
+        r=self.inspect(fake,pair_lots=.01)
+        self.assertFalse(r['pair_ready'])
+        self.assertIn('0.05',r['pair_checks']['binance']['errors'][0])
+        self.assertIn('0.07',r['pair_checks']['mt5']['errors'][0])
+        self.assertIn('EUR',r['pair_checks']['mt5']['errors'][1])
+
+    def test_usd_eur_pair_uses_terminal_gain_and_loss_values(self):
+        fake=PairTerminal();a,b=fake.symbols
+        a.volume_min=.05;a.volume_step=.01;b.volume_min=.07;b.volume_step=.01;b.currency_profit='EUR'
+        a.trade_contract_size=b.trade_contract_size=1
+        def profit(side,name,*args):
+            value=fake.profit(side,name,*args)
+            return value if name==a.name else value*(1.105 if value>0 else 1.107)
+        fake.order_calc_profit.side_effect=profit
+        result=self.inspect(fake,pair_lots=.05,pair_lot_mode='manual',pair_lots_b=.07)
+        self.assertTrue(result['pair_ready'],result)
+        self.assertAlmostEqual(result['index_factor'],1.106*.07/.05)
+        self.assertEqual(result['pair_specs']['mt5']['contract_size_oz'],1)
+        self.assertAlmostEqual(result['conversion']['legs']['mt5']['loss'],1.107)
+        self.assertEqual(fake.order_calc_profit.call_count,12)
+
+    def test_nonlinear_foreign_currency_cannot_pass(self):
+        fake=PairTerminal();fake.symbols[1].currency_profit='EUR'
+        fake.order_calc_profit.side_effect=lambda side,name,lots,a,b: fake.profit(side,name,lots,a,b)*(abs(a-b) if name==fake.symbols[1].name else 1)
+        self.assertFalse(self.inspect(fake)['pair_ready'])
+
+    def test_custom_sizes_do_not_require_a_common_step(self):
+        fake=PairTerminal();fake.symbols[1].volume_step=.07;fake.symbols[1].volume_min=.07
+        r=self.inspect(fake,pair_lot_mode='manual',pair_lots_b=.21)
+        self.assertTrue(r['pair_ready'],r);self.assertNotIn('pair_lot_rules',r)
+        self.assertEqual(r['leg_lots'],dict(binance=.1,mt5=.21));self.assertEqual(r['index_factor'],.21)
+
     def test_missing_short_symbol_still_checks_long_and_blocks_apply(self):
         fake = PairTerminal(); fake.symbols.pop(0)
         r = self.inspect(fake)

@@ -12,43 +12,64 @@ const dirtyFields = new Set();
 const dirtySecrets = new Set();
 const indexDefaults={enabled:false,factor:1,low:30,high:70,zone:'Asia/Shanghai',start:'00:00',end:'00:00',trail_start:0,trail_gap:0,daily_limit:0,daily_action:'pause'};
 const indexField=k=>'index-'+k.replaceAll('_','-');
+const sizingIds=['lot-mode','lots','lots-b','index-factor'];
+let checkedSizing=null;
 function indexForm(){
-  if(!$('index-settings')||$('index-settings').hidden)return {};
-  return Object.fromEntries(Object.entries(indexDefaults).map(([k,v])=>{
+  if($('lot-mode-field').hidden)return {};
+  const mode=value('lot-mode'),fields={pair_lot_mode:mode};
+  if(mode==='manual')fields.pair_lots_b=Number(value('lots-b'));
+  if(mode==='factor')fields.index_factor=Number(value('index-factor'));
+  if(!$('index-settings').hidden)for(const [k,v] of Object.entries(indexDefaults)){
+    if(k==='factor')continue;
     const input=$(indexField(k));
-    return ['index_'+k,k==='enabled'?input.checked:typeof v==='number'?(input.value===''?null:Number(input.value)):input.value];
-  }));
+    fields['index_'+k]=k==='enabled'?input.checked:typeof v==='number'?(input.value===''?null:Number(input.value)):input.value;
+  }
+  return fields;
 }
 function indexConfigure(c){
   const p=c.pair||{},a=p.short_symbol,b=c.mt5.symbol;
   const family=x=>String(x).match(/(?:(?:US|DJI?|DOW)[._-]?30|(?:US|SPX?)[._-]?500|(?:US|NAS|NASDAQ)[._-]?100)(?![0-9])/i)?.[0].match(/[0-9]+/)[0];
-  const box=$('index-settings');if(!box)return;
-  box.hidden=!(p.type==='mt5_mt5'&&p.mode!=='pool'&&!p.endpoints&&family(a)&&family(b));
+  const single=p.type==='mt5_mt5'&&p.mode!=='pool'&&!p.endpoints;
+  checkedSizing=null;
+  $('lot-mode-field').hidden=$('lot-mode-help').hidden=!single;
+  $('lot-mode').value=c.strategy.pair_lot_mode??(c.strategy.index_enabled?'factor':'equal');
+  $('lots-b').value=c.strategy.pair_lots_b??c.strategy.mt5_lots;
+  const box=$('index-settings');
+  box.hidden=!(single&&family(a)&&family(b));
   const preset=family(a)==='30'&&family(b)==='500';
   for(const [k,v] of Object.entries(indexDefaults)){
     const input=$(indexField(k));
     if(k==='enabled')input.checked=!box.hidden&&c.strategy.index_enabled===true;
     else input.value=c.strategy['index_'+k]??(k==='factor'&&preset?7:v);
   }
-  $('index-hint').textContent=a+' − K × '+b+'。'+(preset?'7 是研究预设，可修改。':'')+'启用后请重新核对手数和开仓上下限。';
+  $('index-hint').textContent='手数和价差公式由「每组数量与配平」决定。关闭指数监控不改变配比。';
   syncIndex();
 }
 function syncIndex(){
-  if(!$('index-settings')||$('index-settings').hidden)return;
-  const on=$('index-enabled').checked;
-  $('index-fields').hidden=!on;
-  if(on){$('lots').min='0.000001';$('lots').max='10000';$('lots').step='any';}
-  const label=$('lots').closest('label');
-  const title=label&&[...label.childNodes].find(x=>x.nodeType===3&&x.textContent.trim());
-  if(title)title.textContent=on?'品种 A 基准手数':'每组每腿手数（两腿相同）';
-  $('pair-active-detail').textContent=on?'同一 MT5 · 指数配比':'同一 MT5 · 双腿相同手数';
+  const single=!$('lot-mode-field').hidden,mode=value('lot-mode');
+  $('index-fields').hidden=$('index-settings').hidden||!$('index-enabled').checked;
+  $('lots-b-field').hidden=!single||mode!=='manual';
+  $('lot-factor-field').hidden=!single||mode!=='factor';
+  if(!single)return;
+  const a=value('mt5-short-symbol'),b=value('mt5-symbol');
+  const title=(id,text)=>{
+    const node=[...($(id).closest?.('label')?.childNodes||[])].find(x=>x.nodeType===3&&x.textContent.trim());
+    if(node)node.textContent=text;
+  };
+  title('lots',mode==='equal'?'每组每腿手数（两腿相同）':`A · ${a} 手数`);
+  title('lots-b',`B · ${b} 手数`);
+  $('lots').min='0.000001';$('lots').max='10000';$('lots').step='any';
+  $('pair-active-detail').textContent='同一 MT5 · '+({equal:'双腿相同手数',manual:'自定义双腿手数',factor:'按系数换算手数'}[mode]);
+  $('lot-mode-help').textContent=mode==='equal'?'价差为 A − B。相同手数不一定代表相同点值。':
+    (mode==='manual'?'按两腿实际点值反推 K。':'填写 A 手数和 K，按两腿每手点值换算 B 手数。')+
+    '总手数上限按 A 计，B 允许的价格滑点为设定值 ÷ K。请核对入场与退出阈值，重新连接后生效。';
 }
 const sectionFields = {
   mt5: new Set([...Object.values(bindings.mt5), 'mt5-mcp-token']),
   lighter:new Set(['lighter-account-index','lighter-api-key-index','lighter-private-key','lighter-proxy']),
   binance: new Set(['symbol','recv-window','binance-proxy','trading-api-key','trading-api-secret']),
   execution: new Set(['exec-mode','entry-leg','entry-dispatch','mt5-quote-poll-ms','poll-ms','magic','close-retries']),
-  strategy: new Set([...Object.keys(indexDefaults).map(indexField),...Object.values(bindings.strategy),'entry-completion-on','entry-confirm-mode','entry-spread-guard-on','liquidity-guard-on','grid-enabled','cooldown','max-total','exit-mode','target-mode','native-dynamic-reference','native-reference-window','native-entry-deviation',
+  strategy: new Set([...sizingIds,...Object.keys(indexDefaults).map(indexField),...Object.values(bindings.strategy),'entry-completion-on','entry-confirm-mode','entry-spread-guard-on','liquidity-guard-on','grid-enabled','cooldown','max-total','exit-mode','target-mode','native-dynamic-reference','native-reference-window','native-entry-deviation',
     'absolute-exit','direction-mode','entry-lower','require-net','min-net','group-loss-on','group-loss','total-loss-on','total-loss','max-hold','rollover-guard-on','rollover-utc-hour','rollover-utc-minute','rollover-guard-minutes']),
   risk_alerts: new Set(Object.values(bindings.risk_alerts)),
 };
@@ -269,7 +290,7 @@ function syncConditionalFields(source='') {
       compatibility.textContent='多 MT5 使用各自的 Windows 原生终端；纸面模式读取真实行情，两腿相同手数并核验相同合约大小。';
       compatibility.classList.toggle('error',value('mt5-adapter')!=='native');
     } else if(same) {
-      compatibility.textContent='同一 MT5 双品种使用 Windows 原生终端；纸面模式也需读取该终端的两路真实行情，默认双腿相同手数，指数配比按点值换算。';
+      compatibility.textContent='同一 MT5 双品种使用 Windows 原生终端；纸面模式也需读取该终端的两路真实行情，默认双腿相同手数，也可自定义配比。';
       compatibility.classList.toggle('error',value('mt5-adapter')!=='native');
     } else if (incompatible) {
       compatibility.textContent='当前组合不能实盘：MT5 MCP 只提供只读行情。页面保留你的选择；需要实盘时请改用 Windows MT5 原生终端。';
@@ -478,16 +499,18 @@ function showPairResult(r) {
       lines.push(`检查时 Bid ${q.bid??'无效'} / Ask ${q.ask??'无效'}；原始时间与本机差 ${q.age_ms??'未知'} 毫秒`);
       if(q.valid_price){$(bid).value=q.bid;$(ask).value=q.ask;}
     }
-    if(row.verification?.passed)lines.push('USD 线性盈亏计算：多空、涨跌四项校验通过');
+    if(s?.usd_points)lines.push(`${s.currency_profit} → USD · MT5 试算每手每点：盈利 ${Number(s.usd_points.gain.toPrecision(8))} / 亏损 ${Number(s.usd_points.loss.toPrecision(8))} USD`);
+    else if(row.verification?.passed)lines.push('USD 线性盈亏计算：多空、涨跌四项校验通过');
     for(const error of row.errors||[])lines.push(`${side}待处理：${error}`);
   }
-  if(r.leg_lots)lines.push('指数配比已核验 · A '+r.leg_lots.binance+' 手 / B '+r.leg_lots.mt5+' 手');
+  if(r.leg_lots)lines.push('双腿配比已核验 · K = '+r.index_factor+' · A '+r.leg_lots.binance+' 手 / B '+r.leg_lots.mt5+' 手');
   if(r.pair_lot_rules) {
     const rule=r.pair_lot_rules;
     lines.push(`两腿共同手数规则：最小 ${rule.min} / 步长 ${rule.step} / 最大 ${rule.max} 手${r.pair_lots!==undefined?'；当前每腿 '+r.pair_lots+' 手':''}`);
     $('lots').min=rule.min;$('lots').max=rule.max;$('lots').step=rule.step;
   }
-  for(const reason of r.blockers||[])lines.push('待处理：'+reason);
+  const shown=new Set(Object.values(r.pair_checks||{}).flatMap(row=>(row.errors||[]).map(error=>`${row.side} ${row.name}：${error}`)));
+  for(const reason of r.blockers||[])if(!shown.has(reason))lines.push('待处理：'+reason);
   for(const warning of r.warnings||[])lines.push('提示：'+warning);
   lines.push('单次检查不代表持续行情已就绪；连接行情与对账后会继续检查报价更新。');
   hasResult=Boolean(r.connected&&r.identity_matches&&r.pair_ready);
@@ -500,13 +523,35 @@ function showPlan(p, executable=false) {
   $('plan-state').textContent=executable?'双边规则已校验':'配平已自动计算';
   $('plan-state').classList.remove('warning');
 }
-function previewPlan() {
+function previewSizing(runtime){
+  const mode=value('lot-mode'),a=Number(value('lots')),b=Number(value('lots-b')),k=Number(value('index-factor'));
+  const pair=window.GoldPairPairs.info(),nameA=pair.short_symbol,nameB=value('mt5-symbol');
+  const dirty=[...dirtyFields].some(id=>sizingIds.includes(id)||sectionFields.mt5.has(id));
+  const plan=runtime?.plan;
+  if(plan?.leg_contracts&&!runtime.config_pending&&!dirty&&runtime.pair?.id===configPairId&&
+     (plan.pair_lot_mode||'equal')===mode&&plan.lots===a&&
+     (mode!=='manual'||plan.leg_lots?.mt5===b)&&(mode!=='factor'||plan.index_factor===k))checkedSizing=plan;
+  const badge=$('plan-state'),fmt=x=>String(Number(x.toPrecision(10)));
+  const show=(label,text,bad=false)=>{
+    badge.textContent=label;badge.classList.toggle('warning',bad);message('plan-result',text,bad);
+  };
+  if(!(a>0)||mode==='manual'&&!(b>0)||mode==='factor'&&!(k>0))return show('配比需调整','手数和价差系数必须大于 0。',true);
+  const lotsB=mode==='equal'?a:mode==='manual'?b:checkedSizing?.leg_lots?.mt5;
+  const weight=mode==='equal'?1:mode==='factor'?k:checkedSizing?.index_factor;
+  const sizes=`A ${nameA} ${a} 手 / B ${nameB} ${lotsB?fmt(lotsB)+' 手':'待换算'}`;
+  const formula=weight?`${nameA} − ${mode==='equal'?'':fmt(weight)+' × '}${nameB}`:'K 待核验';
+  if(!checkedSizing)return show('等待 MT5 核验',`${sizes} · ${formula}\n请检查 MT5 双品种或重新连接，核对每手点值和两腿步长。`);
+  const fx=checkedSizing.conversion;
+  const va=fx?.legs.binance.mid??checkedSizing.leg_contracts.binance,vb=fx?.legs.mt5.mid??checkedSizing.leg_contracts.mt5;
+  const note=fx?'\n'+Object.values(checkedSizing.leg_profit_currencies).join(' / ')+' → USD · 按 MT5 试算折算，K 在连接期间固定，盈亏随汇率变化。':'';
+  if(fx&&checkedSizing.conversion_error)return show('点值刷新异常',checkedSizing.conversion_error+'；超过 15 秒未重获试算结果将暂停新开仓和普通止盈。',true);
+  const worth=Math.abs(a*va*weight-lotsB*vb)>1e-8?'两腿点值不同，无法按单一价差换算盈亏':`价差每变动 1 点，毛盈亏约 ${fmt(a*va)} USD`;
+  show('双腿手数已核验',`${sizes} · 手数比 1 : ${fmt(lotsB/a)}\n${formula}（K = ${fmt(weight)}） · ${worth}\n每手每点 A ${fmt(va)} / B ${fmt(vb)} USD${note}`);
+}
+function previewPlan(runtime) {
   if(window.GoldPairPool?.preview())return;
   if(window.GoldPairPairs?.info()?.type==='mt5_mt5') {
-    const p=window.GoldPairPairs.info();
-    if(indexForm().index_enabled){message('plan-result',p.short_symbol+' − '+value('index-factor')+' × '+value('mt5-symbol')+' · A '+value('lots')+' 手。检查 MT5 后显示按点值换算的双腿手数。');return;}
-    message('plan-result',`卖 ${p.short_symbol} / 买 ${value('mt5-symbol')}：每腿 ${value('lots')} 手。\n连接时分别读取两腿合约大小、手数范围和步长；相同手数可能对应不同名义金额。`);
-    return;
+    return previewSizing(runtime);
   }
   ++planGeneration;
   const lots=Number(value('lots')), contract=Number(value('contract'));
@@ -610,6 +655,9 @@ $('check-mt5').onclick = () => action('check-mt5', async () => {
     }
     // 应用规格信息
     for (const [key,id] of [['contract_size_oz','contract'], ['volume_min','volume-min'], ['volume_step','volume-step']]) $(id).value = mt5[key];
+    if(same&&result.pair_specs?.binance&&result.pair_specs?.mt5)checkedSizing={
+      leg_lots:result.leg_lots,index_factor:result.index_factor,conversion:result.conversion,leg_profit_currencies:result.leg_profit_currencies,
+      leg_contracts:{binance:result.pair_specs.binance.contract_size_oz,mt5:result.pair_specs.mt5.contract_size_oz}};
     const rule=same?result.pair_lot_rules:null;
     $('lots').step = rule?.step??mt5.volume_step; $('lots').min = rule?.min??mt5.volume_min; $('lots').max = rule?.max??mt5.volume_max;
     syncIndex();
@@ -674,12 +722,12 @@ for(const input of document.querySelectorAll('input:not([readonly]), select')) {
       message('public-ip-result','代理配置已修改，请重新检测币安出口 IP。');
     }
     if(Object.values(bindings.mt5).includes(input.id) || input.id==='mt5-mcp-token' ||
-       (window.GoldPairPairs?.info()?.type==='mt5_mt5'&&['lots','exec-mode','index-enabled','index-factor'].includes(input.id))) {
-      hasResult=false; controls();
+       (window.GoldPairPairs?.info()?.type==='mt5_mt5'&&[...sizingIds,'exec-mode','index-enabled'].includes(input.id))) {
+      checkedSizing=null;hasResult=false; controls();
       message('mt5-result','连接配置已修改，请重新检查 MT5；显示的规格为上次保存值。');
     }
-    if(input.id.startsWith('index-'))syncIndex();
-    if(['index-enabled','index-factor','lots','symbol','mt5-symbol','mt5-adapter','account','mt5-server'].includes(input.id)) {
+    if(input.id.startsWith('index-')||input.id==='lot-mode')syncIndex();
+    if(['index-enabled',...sizingIds,'exec-mode','symbol',...sectionFields.mt5].includes(input.id)) {
       previewPlan();
       clearTimeout(planTimer);
       if(hasResult) planTimer=setTimeout(()=>calculatePlan(true),500);
@@ -704,7 +752,7 @@ async function loadInitialConfig() {
     // Always load untouched saved fields, even if the user typed while GET
     // was in flight. Current edits win over the draft and the saved config.
     restoreFields(draft?.fields); restoreFields(pending);
-    syncConditionalFields(); loaded=true; controls(); previewPlan();
+    syncConditionalFields(); syncIndex(); loaded=true; controls(); previewPlan();
     if(dirtyFields.size) {
       revision++; saveDraft(); queueAutoSave();
       message('config-status','已恢复未保存的输入，正在继续保存；其余字段已读取本机配置。');

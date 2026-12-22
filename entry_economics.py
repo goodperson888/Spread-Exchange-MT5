@@ -36,6 +36,11 @@ def estimate(config, plan, quote, reference=None, exchange_reference=None, *, fr
     lots = plan.get('lots')
     if not finite(lots) or lots <= 0: return None
     contracts = plan.get('leg_contracts', {}) if native else {}
+    conversion = plan.get('conversion')
+    if conversion:
+        from native_points import stale
+        if stale(conversion,now): return None
+        contracts = {leg:v['mid'] for leg,v in conversion['legs'].items()}
     exposures = ({leg: plan.get('leg_lots',{}).get(leg,lots)*contracts.get(leg, 0) for leg in ('binance', 'mt5')}
                  if native else dict(binance=plan.get('qty', 0), mt5=lots*plan.get('contract', 0)))
     if not all(finite(v) and v > 0 for v in exposures.values()): return None
@@ -67,7 +72,8 @@ def estimate(config, plan, quote, reference=None, exchange_reference=None, *, fr
             f['round_trip'] = f['open']+f['close'] if all(finite(f[k]) for k in ('open', 'close')) else None
             rebate_key = ('mt5_short_rebate_percent' if native else 'binance_rebate_percent') if leg == 'binance' else 'mt5_rebate_percent'
             f['estimated_rebate'] = f['round_trip']*c.get(rebate_key, 0)/100 if finite(f['round_trip']) else None
-            f['spread_loss'] = (books[leg]['ask']-books[leg]['bid'])*exposures[leg]*(fx if not native and leg == 'binance' else 1) if prices_ok else None
+            loss_units = plan.get('leg_lots',{}).get(leg,lots)*conversion['legs'][leg]['loss'] if conversion else exposures[leg]
+            f['spread_loss'] = (books[leg]['ask']-books[leg]['bid'])*loss_units*(fx if not native and leg == 'binance' else 1) if prices_ok else None
         total = sum(f['round_trip'] for f in fees.values()) if all(finite(f['round_trip']) for f in fees.values()) else None
         rebate = sum(f['estimated_rebate'] for f in fees.values()) if total is not None else None
         spread_loss = sum(f['spread_loss'] for f in fees.values()) if prices_ok else None

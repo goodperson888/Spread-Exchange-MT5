@@ -554,17 +554,18 @@ class Lighter:
                     received_ms=book['time_ms'],time_basis='receipt_only')
 
     def chart_bars(self,symbol,period,start,end,check):
-        interval={'M1':60000,'M5':300000,'M15':900000}[period]
+        from chart_periods import PERIODS, RESOLUTIONS, MAX_PAGES, PAGE_SIZE
+        interval=PERIODS[period]
         cursor=start;rows=[]
-        for _ in range(9):
+        for _ in range(MAX_PAGES):
             check()
             if cursor>=end:break
-            stop=min(end,cursor+499*interval)
+            stop=min(end,cursor+PAGE_SIZE*interval)
             page=self.public('/api/v1/candles',dict(market_id=self.spec(symbol)['market_id'],
-                resolution={'M1':'1m','M5':'5m','M15':'15m'}[period],start_timestamp=cursor,
+                resolution=RESOLUTIONS[period],start_timestamp=cursor,
                 end_timestamp=stop-1,count_back=(stop-cursor)//interval,set_timestamp_to_end='false'))
             data=page.get('c')
-            if not isinstance(data,list) or len(data)>499:raise ValueError('Lighter 历史 K 线不完整')
+            if not isinstance(data,list) or len(data)>PAGE_SIZE:raise ValueError('Lighter 历史 K 线不完整')
             batch=[dict(t=int(r['t']),close=float(r['c'])) for r in data]
             if any(not cursor<=r['t']<stop for r in batch):raise ValueError('Lighter 历史 K 线超出请求区间')
             rows.extend(batch);cursor=stop

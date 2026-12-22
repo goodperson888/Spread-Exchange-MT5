@@ -231,6 +231,12 @@ test('native check saves latest lots, renders both legs, and applies common step
   assert.ok(f.calls.some(c=>c.url==='/api/mt5/apply'));assert.equal(f.run('hasResult'),true);
   f.edit('lots','.2');assert.equal(f.run('hasResult'),false);
 });
+test('foreign MT5 check shows both converted USD values alongside EUR lot rules',async()=>{
+  const result=nativeCheckResult();Object.assign(result.pair_checks.mt5.spec,{currency_profit:'EUR',usd_points:{gain:1.101,loss:1.103}});
+  const f=await fixture({'/api/mt5/check':()=>({result})});nativeUi(f);
+  await f.el('check-mt5').onclick();
+  assert.match(f.el('mt5-result').textContent,/EUR → USD .*盈利 1.101 \/ 亏损 1.103 USD/);
+});
 test('native one-leg failure cannot auto-apply a usable long-leg symbol',async()=>{
   const result=nativeCheckResult();result.pair_ready=false;
   result.pair_checks.binance.passed=false;result.pair_checks.binance.errors=['不支持当前手数'];
@@ -596,4 +602,32 @@ test('choosing a saved exchange key sends only the source and pair identity and 
   assert.equal(f.el('pair-credential-picker').hidden,true);
   assert.match(f.el('pair-credential-note').textContent,/平台甲/);
   assert.equal(f.el('lighter-private-key').value,'');
+});
+
+test('native lots can be sized independently of index risk and stale plans cannot overwrite edits',async()=>{
+ const f=await fixture({}, {readyState:'loading'});
+ f.config.pair={id:'gold',name:'期现',type:'mt5_mt5',short_symbol:'GC'};
+ f.config.mt5.symbol='GOLD';f.config.mt5.adapter='native';f.loadPairUI();await f.domReady();
+ assert.equal(f.el('lot-mode-field').hidden,false);assert.equal(f.el('index-settings').hidden,true);
+ f.edit('lot-mode','manual');f.edit('lots','0.01');f.edit('lots-b','0.07');
+ assert.equal(f.el('lots-b-field').hidden,false);assert.equal(f.el('lot-factor-field').hidden,true);
+ await f.run('saveConfig()');const payload=f.calls.at(-1).body.strategy;
+ assert.equal(payload.pair_lot_mode,'manual');assert.equal(payload.pair_lots_b,.07);assert.equal(payload.index_enabled,undefined);
+ const live=`previewPlan({pair:{id:'gold'},plan:{lots:.01,pair_lot_mode:'manual',leg_lots:{binance:.01,mt5:.07},index_factor:.7,leg_contracts:{binance:100,mt5:10}}})`;
+ f.run(live);assert.match(f.el('plan-result').textContent,/手数比 1 : 7/);assert.match(f.el('plan-result').textContent,/K = 0.7/);
+ f.edit('lots-b','0.09');f.run(live);assert.match(f.el('plan-result').textContent,/0.09 手/);assert.match(f.el('plan-result').textContent,/待核验/);
+ f.edit('lot-mode','factor');f.edit('index-factor','2.3');
+ assert.equal(f.el('lots-b-field').hidden,true);assert.equal(f.el('lot-factor-field').hidden,false);
+ const s=f.run('formConfig().strategy');assert.equal(s.index_factor,2.3);assert.equal(s.pair_lots_b,undefined);
+ f.run('populate({...formConfig(),pair:{type:"exchange_mt5",id:"new"}})');
+ assert.equal(f.el('lot-mode-field').hidden,true);assert.equal(f.run('formConfig().strategy.pair_lot_mode'),undefined);
+});
+
+test('legacy index strategy retains its K after monitoring is switched off',async()=>{
+ const f=await fixture({}, {readyState:'loading'});
+ f.config.pair={id:'idx',name:'指数',type:'mt5_mt5',short_symbol:'US30m'};
+ f.config.mt5.symbol='US500m';Object.assign(f.config.strategy,{index_enabled:true,index_factor:6});
+ f.loadPairUI();await f.domReady();assert.equal(f.el('lot-mode').value,'factor');
+ f.el('index-enabled').checked=false;f.run('syncIndex()');
+ assert.equal(f.run('formConfig().strategy.index_factor'),6);assert.equal(f.el('lot-factor-field').hidden,false);
 });

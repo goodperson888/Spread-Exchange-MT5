@@ -13,7 +13,7 @@
     current=config;
     const same=native(config),a=same?config.pair.short_symbol:config.symbol,b=config.mt5.symbol;
     node('pair-active-name').textContent=config.pair?.name||`${a} × ${b}`;
-    node('pair-active-detail').textContent=same?'同一 MT5 · 双腿相同手数':'币安永续 × MT5 · 黄金数量配平';
+    node('pair-active-detail').textContent=same?'同一 MT5 · 双品种':'币安永续 × MT5 · 黄金数量配平';
     node('pair-direction').textContent=same?`${a} / ${b} · ${{auto:'两种买卖组合自动选择',reverse:`买 ${a}／卖 ${b}`,forward:`卖 ${a}／买 ${b}`}[config.strategy.direction_mode||'forward']}`:`卖 ${a} · 买 ${b} · 币安 × MT5`;
     node('exchange-symbol-field').hidden=same;node('exchange-network').hidden=same;
     node('exchange-heading').textContent=same?'执行模式与优先腿':'币安连接配置';
@@ -48,15 +48,15 @@
     if(same)for(const option of node('direction-mode').options)option.textContent=({auto:'两种买卖组合自动选择',forward:`卖 ${a}／买 ${b}`,reverse:`买 ${a}／卖 ${b}`})[option.value]||option.textContent;
     node('risk-binance-heading').closest('.risk-card').hidden=same;
     for(const id of ['risk-binance-warning','risk-binance-danger','recv-window'])node(id).closest('label').hidden=same;
-    label('bid',same?'品种 A Bid（USD）':'参考币安 Bid（USDT）');
-    label('binance-ask',same?'品种 A Ask（USD）':'币安 Ask（USDT）');
-    label('mt5-bid',same?'品种 B Bid（USD）':'MT5 Bid（USD）');
-    label('mt5-ask',same?'品种 B Ask（USD）':'MT5 Ask（USD）');
+    label('bid',same?'品种 A Bid（原始报价）':'参考币安 Bid（USDT）');
+    label('binance-ask',same?'品种 A Ask（原始报价）':'币安 Ask（USDT）');
+    label('mt5-bid',same?'品种 B Bid（原始报价）':'MT5 Bid（USD）');
+    label('mt5-ask',same?'品种 B Ask（原始报价）':'MT5 Ask（USD）');
     label('contract',same?'品种 B 每手合约数量':'每手盎司');
     label('volume-min',same?'品种 B 最小手数':'最小手数');
     label('volume-step',same?'品种 B 手数步长':'手数步长');
-    label('entry',same?`卖 ${a}／买 ${b} · 开仓上限（USD/报价单位）`:'自动开仓阈值（USD/盎司）');
-    if(same)label('entry-lower',`买 ${a}／卖 ${b} · 开仓下限（USD/报价单位）`);
+    label('entry',same?`卖 ${a}／买 ${b} · 开仓上限（价差点）`:'自动开仓阈值（USD/盎司）');
+    if(same)label('entry-lower',`买 ${a}／卖 ${b} · 开仓下限（价差点）`);
     label('lots',same?'每组每腿手数（两腿相同）':'每组 MT5 手数');
     label('mt5-fee',same?'品种 B 备用佣金（USD/手/单边）':'MT5 备用佣金（USD/手/单边）');
     label('auto-mt5-fee',same?'后台获取品种 B 佣金参考':'后台获取 MT5 佣金参考');
@@ -64,7 +64,12 @@
     label('exit-rule-binance-rebate',same?'本组品种 A 佣金返佣（%）':'本组币安手续费返佣（%）');
     label('exit-rule-mt5-rebate',same?'本组品种 B 佣金返佣（%）':'本组 MT5 佣金返佣（%）');
     for(const input of document.querySelectorAll('label'))for(const text of input.childNodes) {
-      if(text.nodeType===3)text.textContent=text.textContent.replace(same?'USD/盎司':'USD/报价单位',same?'USD/报价单位':'USD/盎司');
+      if(text.nodeType===3) {
+        if(same&&/USD\/(?:盎司|报价单位)/.test(text.textContent)) {
+          text.originalSpreadUnit=text.textContent.includes('USD/盎司')?'USD/盎司':'USD/报价单位';
+          text.textContent=text.textContent.replace(text.originalSpreadUnit,'价差点');
+        } else if(!same&&text.originalSpreadUnit)text.textContent=text.textContent.replace('价差点',text.originalSpreadUnit);
+      }
     }
     node('adoption-panel').hidden=same;
     node('entry-leg').options[0].textContent=same?'品种 A 优先（买卖随本组方向）':'币安优先（先卖币安，再买 MT5）';
@@ -107,7 +112,7 @@
     node('pair-short').closest('label').hidden=pool;node('pair-long').closest('label').hidden=pool;
     if(pool){node('pair-preview').textContent='2～3 个独立 MT5 同时读取黄金报价，自动选择买入与卖出终端。每组两腿同手数、相同合约大小。保存并切换后，到连接设置填写各终端路径、品种及独立组合参数。';return;}
     node('pair-preview').textContent=(same?`品种 A：${node('pair-short').value||'待选'} / 品种 B：${node('pair-long').value||'待选'}\n`:`卖 ${node('pair-short').value||'待选 A'} / 买 ${node('pair-long').value||'待选 B'}\n`)+
-      (same?'默认每组两腿使用相同手数，分别校验步长。两个美股指数可在策略中启用按点值换算的配比。':'按 MT5 实际合约大小换算交易所黄金数量，并校验交易所数量规则。');
+      (same?'默认每组两腿使用相同手数，分别校验步长。可在策略中分别指定手数，或按价差系数换算。':'按 MT5 实际合约大小换算交易所黄金数量，并校验交易所数量规则。');
   }
   function choose(id) {
     const p=catalogue?.profiles.find(x=>x.id===id);
@@ -120,7 +125,7 @@
     node('pair-activate').disabled=!p||p.id===catalogue.active_id;
     node('pair-delete').disabled=!p||p.id===catalogue.active_id;
     const s=p?.strategy,c=p?.costs;
-    node('pair-parameters-preview').textContent=s?`此组合已保存：${s.index_enabled?'指数系数 '+s.index_factor+' · A 基准':'每腿'} ${s.mt5_lots} 手 · 最多 ${s.max_groups} 组 · 总手数 ${s.max_total_lots} · 开仓上限 ${s.entry_spread_usd}${p.type==='mt5_mt5'?' / 下限 '+(s.entry_lower_usd??-5)+' / '+(p.mode==='pool'?'按各终端对独立规则':{auto:'两种买卖组合自动选择',reverse:`买 ${p.short_symbol}／卖 ${p.long_symbol}`,forward:`卖 ${p.short_symbol}／买 ${p.long_symbol}`}[s.direction_mode||'forward']):''} · 收窄 ${s.take_contraction_usd} · 最低净收益 ${s.min_net_profit_usd} USD · ${p.type==='mt5_mt5'?'A/B 单边佣金 '+(c.mt5_short_commission_per_lot_side||0)+' / '+c.mt5_commission_per_lot_side:'吃单费率 '+c.binance_taker_percent+'%'}。设为当前组合后在主页面编辑，仅保存到此组合。`:'新组合将初次复制当前参数，保存后可切换并独立调整。';
+    node('pair-parameters-preview').textContent=s?`此组合已保存：${s.pair_lot_mode==='manual'?'B '+s.pair_lots_b+' 手 · A':(s.pair_lot_mode==='factor'||(!s.pair_lot_mode&&s.index_enabled))?'K = '+s.index_factor+' · A':'每腿'} ${s.mt5_lots} 手 · 最多 ${s.max_groups} 组 · 总手数 ${s.max_total_lots} · 开仓上限 ${s.entry_spread_usd}${p.type==='mt5_mt5'?' / 下限 '+(s.entry_lower_usd??-5)+' / '+(p.mode==='pool'?'按各终端对独立规则':{auto:'两种买卖组合自动选择',reverse:`买 ${p.short_symbol}／卖 ${p.long_symbol}`,forward:`卖 ${p.short_symbol}／买 ${p.long_symbol}`}[s.direction_mode||'forward']):''} · 收窄 ${s.take_contraction_usd} · 最低净收益 ${s.min_net_profit_usd} USD · ${p.type==='mt5_mt5'?'A/B 单边佣金 '+(c.mt5_short_commission_per_lot_side||0)+' / '+c.mt5_commission_per_lot_side:'吃单费率 '+c.binance_taker_percent+'%'}。设为当前组合后在主页面编辑，仅保存到此组合。`:'新组合将初次复制当前参数，保存后可切换并独立调整。';
     preview();
   }
   async function refresh(id) {

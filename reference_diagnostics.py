@@ -15,7 +15,7 @@ class ReferenceDiagnostics:
                 'checked_ms','start_ms','end_ms','display_offset_ms','history_clock_adjustment_ms',
                 'paired_count','fetched_count','unpaired_count','clock_tolerance_ms','cache_fallback_ms')
                 and isinstance(v,(int,float)) and not isinstance(v,bool) and math.isfinite(v)}
-            for k,allowed in [('state',('error','ready')),('period',('M1','M5','M15')),
+            for k,allowed in [('state',('error','ready')),('period',('M1','M5','M15','H1')),
                               ('stage',('initialize','clock','rates','exchange','align','complete')),
                               ('error_code',('unconfirmed_clock','missing_time','inconsistent_clocks','clock_jump',
                                              'unstable_offset','ticks_not_advancing','bar_clock_mismatch','fetch_failed')),

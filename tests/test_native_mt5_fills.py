@@ -184,10 +184,11 @@ class NativeMT5FillTests(unittest.TestCase):
         self.assertEqual(r['qty'],1);self.assertAlmostEqual(r['price'],4000.4)
 
     def test_close_uses_sell_exit_deals_and_original_position_ticket(self):
-        self.d.type=1;self.d.entry=1;self.h.type=1
+        self.d.type=1;self.d.entry=1;self.h.type=1;self.d.profit=-3.27
         o={**self.o,'id':'gptest-close','action':'close','position':'900','result':{'ticket':'500'}}
         r=self.f.query(o)
         self.assertEqual((r['status'],r['position'],r['qty']),('done','900',1))
+        self.assertEqual(r['realized_usd'],-3.27)
         self.mt.positions_get.assert_not_called()
 
     def test_missing_ticket_index_recovers_by_exact_position_history(self):
@@ -258,7 +259,7 @@ class NativeMT5FillTests(unittest.TestCase):
         self.mt.ORDER_FILLING_IOC=1;self.mt.ORDER_FILLING_FOK=0
         self.mt.ORDER_TYPE_BUY=0;self.mt.ORDER_TYPE_SELL=1
         self.mt.TRADE_ACTION_DEAL=1;self.mt.ORDER_TIME_GTC=0
-        self.mt.account_info.return_value=NS(login=123,server='TEST',trade_allowed=True,trade_expert=True,margin_free=1000)
+        self.mt.account_info.return_value=NS(login=123,server='TEST',currency='USD',trade_allowed=True,trade_expert=True,margin_free=1000)
         self.mt.terminal_info.return_value=terminal or NS(connected=True,trade_allowed=True,tradeapi_disabled=False)
         self.mt.symbol_info_tick.return_value=NS(ask=4000,bid=3999.9)
         self.mt.order_check.return_value=NS(retcode=0);self.mt.order_send.return_value=self.ack
@@ -269,6 +270,16 @@ class NativeMT5FillTests(unittest.TestCase):
                 '\n'.join(json.dumps(x) for x in messages))),patch('sys.stdout',output):
             worker_main()
         return [json.loads(x) for x in output.getvalue().splitlines()][-1]
+
+    def test_foreign_pair_worker_preserves_contract_size_and_requires_two_symbols(self):
+        self.mt.symbol_info.return_value=NS(name='DE30m',trade_contract_size=1,point=.01,volume_min=.07,
+            volume_max=300,volume_step=.01,trade_mode=4,currency_base='EUR',currency_profit='EUR',expiration_time=0)
+        self.mt.order_calc_profit.side_effect=lambda side,name,lots,a,b:round((1 if side==0 else -1)*lots*(b-a)*1.12,2)
+        r=self.run_worker({},'pair_spec',settings=dict(pair_symbols=['XAUUSD','DE30m']))
+        self.assertTrue(r['ok'],r);self.assertEqual(r['data']['contract_size_oz'],1)
+        self.assertAlmostEqual(r['data']['usd_points']['mid'],1.12)
+        self.assertFalse(self.run_worker({},'pair_spec')['ok'])
+        self.mt.order_send.assert_not_called();self.mt.order_check.assert_not_called()
 
     def test_pool_worker_rejects_wrong_directory_even_with_matching_account(self):
         terminal=NS(connected=True,path=r'C:\wrong',trade_allowed=True,tradeapi_disabled=False)

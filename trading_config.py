@@ -200,7 +200,7 @@ def rollover_status(strategy, now=None):
                          if enabled else '未启用结算前保护；MT5 实际结算时间需按经纪商设置填写'))
 
 
-def pair_key(c):
+def pair_key(c, *, configured=False):
     if pool_pair(c) or c.get('pair',{}).get('endpoints'):
         import hashlib,json
         from mt5_pool_config import clean_pool,endpoint_ref
@@ -210,7 +210,14 @@ def pair_key(c):
         return '|'.join(('mt5_pool' if pool_pair(c) else 'mt5_edge',c['execution']['mode'],str(c['execution']['magic']),c['pair']['id'],digest))
     if native_pair(c):
         import index_hedge
-        prefix=('index:'+str(Decimal(str(index_hedge.factor(c))).normalize())+'|') if index_hedge.enabled(c) else ''
+        mode=index_hedge.lot_mode(c)
+        prefix=''
+        if mode=='manual':
+            # Keep raw config comparisons possible before the terminal is available.
+            a,b=(Decimal(str(c['strategy'][k])).normalize() for k in ('mt5_lots','pair_lots_b'))
+            prefix=f"manual:{a}:{b}:{'pending' if configured else c.get('_pair_factor','pending')}|"
+        elif mode=='factor':
+            prefix='index:'+str(Decimal(str(index_hedge.factor(c))).normalize())+'|'
         return prefix+'mt5_mt5|'+ '|'.join(str(x) for x in (c['execution']['mode'],c['mt5']['adapter'],
             c['mt5'].get('terminal_path'),c['mt5'].get('account'),c['mt5'].get('server'),
             short_symbol(c),c['mt5']['symbol'],c['execution']['magic'],c.get('pair',{}).get('id','legacy')))

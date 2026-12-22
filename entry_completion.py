@@ -96,7 +96,10 @@ def assess(g, first, q, now, book=None):
             fees[side]=opening+closing
         rebate=sum(max(0,fees[side])*c.get(('mt5_short_rebate_percent' if native else 'binance_rebate_percent') if side=='binance' else 'mt5_rebate_percent',0)/100 for side in fees)
         if native:
-            a,b=(g.get('leg_lots',{}).get(k,g['lots'])*g['leg_contracts'][k] for k in ('binance','mt5'))
+            values=g['leg_contracts']
+            if g.get('conversion'):
+                values={leg:v['mid'] for leg,v in (q.get('conversion') or g['conversion'])['legs'].items()}
+            a,b=(g.get('leg_lots',{}).get(k,g['lots'])*values[k] for k in ('binance','mt5'))
             scale=a if math.isclose(a*g.get('index_factor',1),b,rel_tol=1e-9,abs_tol=1e-10) else None
         else: scale=g['qty']
         cost_guard=not native and g.get('pair',{}).get('exchange')=='lighter' and s.get('liquidity_guard_enabled',False)

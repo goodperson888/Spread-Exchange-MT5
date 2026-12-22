@@ -22,7 +22,11 @@
 <section id="pool-opportunities" class="panel" hidden aria-labelledby="pool-opportunity-title"><div class="heading"><div><p class="eyebrow">跨终端择优</p><h2 id="pool-opportunity-title">候选买卖组合</h2></div><span id="pool-candidate-summary" class="badge neutral">等待连接</span></div><p class="note">按每行终端名称、比较符和当前连接生效条件判断；价差的计算顺序固定，见各行公式。候选表是当前筛选状态，实际判断记录可导出执行诊断；入选后仍须通过下单前复查。优先选择扣除预计往返佣金后的报价优势，每组由原来的终端管理。</p><div id="pool-terminal-status" class="pool-status-grid"></div><div class="records-scroll"><table><thead><tr><th>实际买卖方向</th><th>对应可成交价差</th><th>当前连接生效条件</th><th>卖减买扣预计佣金后</th><th>当前候选状态</th></tr></thead><tbody id="pool-candidate-rows"></tbody></table></div></section>
 
 <section class="panel" aria-labelledby="chart-heading">
-<div class="heading"><div><p class="eyebrow">行情监控</p><h2 id="chart-heading">实时价差</h2><details class="help-details"><summary>价差计算与历史记录说明</summary><p class="muted">入场线：卖出腿 A Bid − 买入腿 B Ask；退出线：买回 A Ask − 卖出 B Bid。已完成分钟归档点不会被后续采样改写，最右侧当前分钟和实时点会继续增长；缩放最低到 1 秒；EA 接入后由新报价唤醒策略，跨平台正常双边平仓并发发出；同一 MT5 原生调用有序发送。图表长连接推送，按浏览器绘制帧更新。历史稀疏展示，最近一分钟保留逐报价曲线。紫色点线为平台同周期收盘价计算的历史参考，仅补充本机缺失区间；不代表当时 Bid/Ask 可成交价差，不参与下单判断。启用动态参考价差时，图表会显示动态参考基线和有效入场阈值，可通过“动态参考线”或图例分别隐藏。历史按原始 UTC 时间精确配对，不填充单边缺失 K 线；MT5 时间明显错位时停止补取。跨平台参考使用当前汇率，不还原历史汇率。</p></details></div><div class="chart-actions"><label class="reference-control" title="补取平台同周期收盘价参考，只用于填补本机缺失历史，不参与下单判断"><input id="chart-reference-enabled" type="checkbox" checked> 补取历史参考</label><label id="chart-dynamic-lines-control" class="reference-control" title="显示或隐藏动态参考基线和动态入场阈值；只对已启用动态参考价差的同一 MT5 双品种组合生效"><input id="chart-dynamic-lines" type="checkbox" checked> 动态参考线</label><button id="chart-latest" type="button">回到最新</button><label>观察窗口<select id="chart-window"><option value="60">1 小时</option><option value="360">6 小时</option><option value="1440" selected>1 天</option><option value="10080">7 天</option><option value="43200">30 天</option></select></label></div></div>
+<div class="heading"><div><p class="eyebrow">行情监控</p><h2 id="chart-heading">实时价差</h2><details class="help-details"><summary>价差计算与历史记录说明</summary><p class="muted">同一 MT5 的入场线为 A Bid − K × B Ask，退出线为 A Ask − K × B Bid；相同手数模式下 K 为 1。已完成分钟归档点不会被后续采样改写，最右侧当前分钟和实时点会继续增长；缩放最低到 1 秒；EA 接入后由新报价唤醒策略，跨平台正常双边平仓并发发出；同一 MT5 原生调用有序发送。图表长连接推送，按浏览器绘制帧更新。历史稀疏展示，最近一分钟保留逐报价曲线。紫色点线为平台同周期收盘价计算的历史参考，仅补充本机缺失区间；不代表当时 Bid/Ask 可成交价差，不参与下单判断。启用动态参考价差时，图表会显示动态参考基线和有效入场阈值，可通过“动态参考线”或图例分别隐藏。历史按原始 UTC 时间精确配对，不填充单边缺失 K 线；MT5 时间明显错位时停止补取。跨平台参考使用当前汇率，不还原历史汇率。</p></details></div><div class="chart-actions"><label class="reference-control" title="补取平台同周期收盘价参考，只用于填补本机缺失历史，不参与下单判断"><input id="chart-reference-enabled" type="checkbox" checked> 补取历史参考</label><label id="chart-dynamic-lines-control" class="reference-control" title="显示或隐藏动态参考基线和动态入场阈值；只对已启用动态参考价差的同一 MT5 双品种组合生效"><input id="chart-dynamic-lines" type="checkbox" checked> 动态参考线</label><button id="chart-latest" type="button">回到最新</button><label>观察窗口<select id="chart-window"><option value="60">1 小时</option><option value="360">6 小时</option><option value="1440" selected>1 天</option><option value="10080">7 天</option><option value="43200">30 天</option><option value="129600">90 天</option><option value="259200">180 天</option><option value="custom" id="chart-custom-option">自定义…</option></select></label></div></div>
+<div id="chart-custom" hidden role="group" aria-label="自定义观察窗口">
+<label>最近<input id="chart-duration" type="number" min="1" max="180" step="1" value="45" aria-describedby="chart-duration-hint"></label>
+<select id="chart-unit" aria-label="时长单位"><option value="1">分钟</option><option value="60">小时</option><option value="1440" selected>天</option></select>
+<button type="button" id="chart-apply">应用窗口</button><span id="chart-duration-hint" class="note" role="status">最长 180 天，按回车应用</span></div>
 <p id="quote-latency" class="note">等待行情 · 连接后显示报价年龄与传输方式。</p>
 <p id="quote-summary" class="state">等待双边行情。</p><span id="chart-live-status" class="badge neutral">未连接 · 图表保留历史</span>
 <div id="spread-stats" class="stats" aria-label="价差窗口摘要"></div>
@@ -112,7 +116,11 @@
 </div><div id="view-strategy" class="workspace-view" role="tabpanel" aria-labelledby="tab-strategy" hidden><div class="workspace-columns"><details class="panel config-panel" open><summary>每组数量与配平</summary><section aria-labelledby="plan-heading">
 <div class="heading"><div><p class="eyebrow">每组配置</p><h2 id="plan-heading">每组数量与配平</h2></div><span id="plan-state" class="badge neutral">等待 MT5 规格</span></div>
 <div class="grid">
+<label id="lot-mode-field" hidden>配比方式<select id="lot-mode"><option value="equal">相同手数</option><option value="manual">自定义双腿手数</option><option value="factor">按价差系数 K 换算</option></select></label>
 <label>每组 MT5 手数<input id="lots" type="number" step="any" value="0.02"></label>
+<label id="lots-b-field" hidden>品种 B 手数<input id="lots-b" type="number" min="0.000001" max="10000" step="any"></label>
+<label id="lot-factor-field" hidden>价差系数 K<input id="index-factor" type="number" min="0.000001" max="10000" step="any" value="1"></label>
+<p class="note" id="lot-mode-help" hidden></p>
 </div><details class="quote-details"><summary>查看双边盘口报价</summary><div class="grid"><label>参考币安 Bid（USDT）<input id="bid" type="number" step="any" placeholder="仅用于估算名义金额" readonly></label>
 <label>币安 Ask（USDT）<input id="binance-ask" type="number" step="any" placeholder="纸面撮合用" readonly></label>
 <label>MT5 Bid（USD）<input id="mt5-bid" type="number" step="any" placeholder="纸面撮合用" readonly></label>
@@ -137,16 +145,15 @@
 <div id="runtime-plan" class="runtime-plan" role="status">引擎尚未连接。</div></section></details>
 <details class="panel config-panel"><summary>策略、退出条件与费用</summary><section aria-labelledby="execution-heading">
 <div class="heading"><div><p class="eyebrow">自动执行</p><h2 id="execution-heading">策略与自动执行</h2><p id="pair-parameter-scope" class="note" role="status"></p></div><span id="trading-mode" class="badge neutral">未连接</span></div>
-<details class="help-details"><summary>执行与参数说明</summary><p class="note">交易所组合可选择卖交易所／买 MT5 或买交易所／卖 MT5；MT5 配对还可自动选择两种买卖组合。图表和规则按实际终端名或品种名标明买卖组合与报价公式。空仓择向，持仓锁定方向；双边确认平仓后才可换向。启用动态参考价差后，单个 MT5 双品种会用最近可成交价差的 EMA 计算当前上下限，预热不足时回退固定阈值；它只影响新开仓，已有组规则不变。交易所组合将 A 按 USDT/USD 换算，同一 MT5 默认直接相减，指数配比按 A − K × B 计算。先连通和对账，才能启动自动开仓。暂停只停止新开仓；已有交易组会继续按已锁定的规则管理。网格补仓会按“开仓阈值 + 间距 × 次数”逐级增加配对交易组，并受总手数和持仓组数上限共同限制。整篮子模式会等价差条件和整篮子净收益条件同时满足后一次性平仓。</p></details>
+<details class="help-details"><summary>执行与参数说明</summary><p class="note">交易所组合可选择卖交易所／买 MT5 或买交易所／卖 MT5；MT5 配对还可自动选择两种买卖组合。图表和规则按实际终端名或品种名标明买卖组合与报价公式。空仓择向，持仓锁定方向；双边确认平仓后才可换向。启用动态参考价差后，单个 MT5 双品种会用最近可成交价差的 EMA 计算当前上下限，预热不足时回退固定阈值；它只影响新开仓，已有组规则不变。交易所组合将 A 按 USDT/USD 换算，同一 MT5 默认直接相减，自定义或按系数配比时按 A − K × B 计算。先连通和对账，才能启动自动开仓。暂停只停止新开仓；已有交易组会继续按已锁定的规则管理。网格补仓会按“开仓阈值 + 间距 × 次数”逐级增加配对交易组，并受总手数和持仓组数上限共同限制。整篮子模式会等价差条件和整篮子净收益条件同时满足后一次性平仓。</p></details>
 <div class="grid">
 <label id="native-direction-settings" hidden>买卖组合<select id="direction-mode"><option value="auto">两种买卖组合自动选择</option><option value="forward" selected>卖出首个品种／买入另一个品种</option><option value="reverse">买入首个品种／卖出另一个品种</option></select><span class="muted">上下限允许相等、零和负数；两项同时到价且空仓时等待报价区分。修改买卖模式后重新连接生效；已有组买卖方式不变。</span></label>
 <label id="entry-lower-field" hidden>开仓下限（USD/报价单位）<input id="entry-lower" type="number" value="-5" step="0.01"><span id="entry-lower-effective" class="muted"></span></label>
 <section class="index-box" id="index-settings" hidden>
-<label class="check"><input type="checkbox" id="index-enabled"> 启用指数配比与风控</label>
+<label class="check"><input type="checkbox" id="index-enabled"> 启用指数监控与风控</label>
 <p class="note" id="index-hint"></p>
 <div id="index-fields" hidden>
 <div class="grid">
-<label>价差系数 K<input id="index-factor" type="number" min="0.000001" max="10000" step="any" value="1"></label>
 <label>低位观察区（%）<input id="index-low" type="number" min="0" max="100" step="any" value="30"></label>
 <label>高位观察区（%）<input id="index-high" type="number" min="0" max="100" step="any" value="70"></label>
 <label>时段和日界线<select id="index-zone"><option value="Asia/Shanghai">北京时间</option><option value="America/New_York">纽约时间（自动夏令时）</option></select></label>
@@ -157,7 +164,7 @@
 <label>当日亏损上限（USD）<input id="index-daily-limit" type="number" step="0.01" min="0" value="0"></label>
 <label>达到当日上限<select id="index-daily-action"><option value="pause">仅暂停新开仓</option><option value="close">平掉本组合并停手（含全手动模式）</option></select></label>
 </div>
-<p class="note">A 手数为基准，B 手数按 K × A 每点价值 ÷ B 每点价值换算。总手数上限按 A 计。滑点按合成点数设置，B 原价允许偏移为滑点 ÷ K。更改系数前需平仓，重新连接后生效。上下限控制入场，观察分区与动量只作参考。</p>
+<p class="note">上下限控制入场，观察分区与动量只作参考。</p>
 <p class="note">起止相同为全天，可跨午夜。时段限制手动和自动开仓。金额填 0 关闭对应保护。自动平仓模式下，组合浮动净收益达到启动金额后按峰值回撤退出，组成员变化重新计峰，原有止盈仍有效。日亏按本组合当日已平净收益加当前浮动净收益计算，含隔夜仓全部浮盈亏及预计返佣。触发后当日禁开，次日需手动启动。</p>
 </div></section>
 <div id="native-reference-settings" hidden><label class="check dynamic-reference-toggle"><input id="native-dynamic-reference" type="checkbox"><span>启用动态参考价差 <span class="field-help" tabindex="0" role="img" aria-label="动态参考价差说明" title="根据最近可成交价差计算平滑参考值。参考窗口越大越稳定，入场偏离越大越谨慎。重新连接后累计 20 个报价才生效，预热期间使用固定阈值；只影响新开仓。">ⓘ</span></span></label><label>参考窗口（分钟）<span class="field-help" tabindex="0" role="img" aria-label="参考窗口说明" title="EMA 的时间平滑窗口。240 分钟表示参考值大约按 4 小时的节奏平滑更新，不是只取 4 小时最高或最低价差。">ⓘ</span><input id="native-reference-window" type="number" min="1" max="43200" step="1" value="240"></label><label>入场偏离参考（USD/报价单位）<span class="field-help" tabindex="0" role="img" aria-label="入场偏离说明" title="卖出首个品种、买入另一个品种，需对应价差高于动态参考加此数值；相反的买卖组合，需对应价差低于动态参考减此数值。数值越大，触发越谨慎。">ⓘ</span><input id="native-entry-deviation" type="number" min="0" max="100000" step="0.1" value="1"></label><p id="native-reference-effective" class="note" role="status">启用后使用最近报价的 EMA 参考，累计至少 20 个报价后生效。</p></div>
@@ -223,7 +230,7 @@
 <label>目标账号（选填，用于核对）<input id="account" inputmode="numeric" maxlength="30" placeholder="留空先读取，再应用"></label>
 <label>目标服务器（选填，用于核对）<input id="mt5-server" maxlength="120" placeholder="留空先读取，再应用"></label>
 </div>
-<p id="mt5-pair-help" class="note" hidden>品种在顶部组合管理中修改。一次检查同时核对两腿规格、报价、USD 盈亏计算及相同手数规则；不会下单，也不以新仓保证金是否充足阻止读取账户。</p>
+<p id="mt5-pair-help" class="note" hidden>品种在顶部组合管理中修改。USD 对冲账户可检查不同盈亏币种。按 MT5 试算的美元点值核对两腿配比和手数，外币折算随汇率变化；不会下单，也不以新仓保证金是否充足阻止读取账户。</p>
 <div class="grid" id="mcp-fields">
 <label>MT5 MCP 地址<input id="mcp-url" value="http://127.0.0.1:22346/mcp" spellcheck="false"></label>
 <label>MCP Token（本机保存，刷新后保留）<span class="secret-input"><input id="mt5-mcp-token" type="password" autocomplete="off" placeholder="或启动前设置 MT5_TERMINAL_MCP_TOKEN"><button class="secret-toggle" type="button" data-toggle-secret="mt5-mcp-token" aria-controls="mt5-mcp-token" aria-label="显示 MCP Token" aria-pressed="false" title="显示 MCP Token"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2.5 12s3.5-6 9.5-6 9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6Z"/><circle cx="12" cy="12" r="2.8"/><path class="eye-slash" d="m4 4 16 16"/></svg></button></span></label>

@@ -80,6 +80,19 @@ class PairProfilesHttpTests(unittest.TestCase):
         self.assertEqual(self.request('/api/pairs/activate', {'id':selected})[0], 200)
         self.assertEqual(self.request('/api/config', {'mt5':{'adapter':'native'}, 'strategy':{'mt5_lots':.1}})[0], 200)
 
+    def test_sizing_is_scoped_and_frozen_while_in_use(self):
+        self.activate_native();pid=server.load_config()['pair']['id']
+        change={'strategy':dict(pair_lot_mode='manual',pair_lots_b=.07)}
+        self.assertEqual(self.request('/api/config',change)[0],200)
+        self.runtime.engine.active.return_value=[{'status':'open'}]
+        for patch_data in (dict(pair_lots_b=.08),dict(mt5_lots=.05),dict(pair_lot_mode='equal')):
+            self.assertEqual(self.request('/api/config',{'strategy':patch_data})[0],400)
+        self.runtime.engine.active.return_value=[]
+        self.assertEqual(self.request('/api/pairs/activate',{'id':'legacy'})[0],200)
+        self.assertNotIn('pair_lot_mode',server.load_config()['strategy'])
+        self.assertEqual(self.request('/api/pairs/activate',{'id':pid})[0],200)
+        self.assertEqual(server.load_config()['strategy']['pair_lots_b'],.07)
+
     def test_native_check_uses_one_bounded_probe_for_both_symbols_and_current_lots(self):
         from test_native_pair_probe import PairTerminal
         self.activate_native()

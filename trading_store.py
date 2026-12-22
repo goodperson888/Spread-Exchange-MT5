@@ -139,7 +139,7 @@ class Store:
         key=str(key or '')
         if not key:
             return []
-        if key.startswith(('mt5_edge|','index:')):
+        if key.startswith(('mt5_edge|','index:','manual:')):
             return [key]
         parts=key.split('|')
         if len(parts)<3 or not parts[2]:

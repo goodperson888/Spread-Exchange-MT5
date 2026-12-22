@@ -221,6 +221,8 @@ def mt5_backfill(state, config, group, current, deals):
             raise ValueError('MT5 平仓成交字段无效')
         record=external_order(group,'mt5',[d],qty,price,-number(d['commission'])-number(d['fee']),
                               d['order'],at,position_ticket,identifier,number(d['swap']))
+        if group.get('conversion') and type(d.get('profit')) in (int,float) and math.isfinite(d['profit']):
+            record['result']['realized_usd']=d['profit']
         record['_opening_identity']=dict(id=opening['id'],position=position_ticket,position_identifier=identifier)
         result.append(record)
     return result

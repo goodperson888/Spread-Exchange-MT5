@@ -11,6 +11,9 @@ def preview(config, plan, quote, book, now, *, available=False, references=None,
     if not config or not plan:return None
     s=config['strategy'];q=quote or {};native=native_pair(config)
     valid=bool(available and valid_quote(q,config,now=now))
+    if plan.get('conversion'):
+        from native_points import stale
+        valid=valid and not stale(q.get('conversion'),now)
     parallel=Engine._parallel_entry(config)
     completion=s.get('entry_completion_enabled') is True and not parallel
     recovery=s.get('entry_recovery_ms',0) if completion else 0
