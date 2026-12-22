@@ -757,7 +757,7 @@
     const labels=nativeLabels(last),level=x=>Math.abs(x)<.001?precise(x):n(x);
     card.dataset.sign=net>0?'gain':net<0?'loss':'';
     text('position-net',money(net));
-    text('position-side',field?`平仓看${field==='exit'? '上沿':'下沿'} · ${field==='exit'?labels.buy:labels.sell}`:'方向不同，请选择单组');
+    text('position-side',field?`${spreadOutlook(field==='exit')} · 平仓看${field==='exit'? '上沿':'下沿'} · ${field==='exit'?labels.buy:labels.sell}`:'方向不同，请选择单组');
     const levels=[];
     if(field)levels.push(`当前平仓价差 ${level(price)}`);
     if(Number.isFinite(entry))levels.push(`${selected.length>1?'加权':''}开仓价差 ${level(entry)}`);
@@ -886,6 +886,10 @@
   let tradeModeDraft=null,manualEntryRequest=null;
   const controlModes={auto:'全自动',manual_entry:'手动开仓＋自动平仓',manual:'全手动'};
   let pendingControls=false;
+  // The chart plots a signed spread. Moving down widens a negative gap.
+  function spreadOutlook(forward) {
+    return forward?'↓ 价差下降有利':'↑ 价差上升有利';
+  }
   function renderManualControls(pending=false) {
     if(!el('trade-control-mode'))return;
     const state=last?.state||{},mode=last?.control_mode||last?.strategy_runtime?.control_mode||el('control-mode')?.value||'auto';
@@ -919,10 +923,10 @@
         continue;
       }
       const forward=d==='forward';
-      const direction=forward?'↓ 做价差缩小 · 看数值下降':'↑ 做价差扩大 · 看数值上升';
-      const example=forward?'22 → 21，或 −22 → −23':'22 → 23，或 −22 → −21';
+      const direction=spreadOutlook(forward);
+      const example=forward?'−19 → −20（离 0 更远），或 19 → 18（离 0 更近）':'−19 → −18（离 0 更近），或 19 → 20（离 0 更远）';
       const status=reason||(!allowed?'此买卖组合未启用，请修改买卖模式并重新连接':held?'本组合持有相反方向仓位，请先平仓':'按当前报价开一组，不等待自动阈值与连续报价确认。');
-      const description=`${direction}\n例如 ${example}。\n平仓看「${forward?labels.buy:labels.sell}」的可成交价差，净收益还要扣除费用。\n${status}`;
+      const description=`${direction}\n例如 ${example}。\n平仓看${forward?'上沿':'下沿'}「${forward?labels.buy:labels.sell}」的可成交价差，净收益还要扣除费用。\n${status}`;
       if(hint.textContent!==description)hint.textContent=description;
     }
     const preview=last?.manual_entry_preview,previewNode=el('manual-entry-preview');
