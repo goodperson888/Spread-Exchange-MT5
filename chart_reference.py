@@ -128,7 +128,7 @@ def native_clock(terminal, names, cancel, check, diagnostics):
     raise HistoryError('MT5 两腿未同时确认报价更新，不能区分时间偏移与旧报价；行情恢复后自动重试',diagnostics,'ticks_not_advancing')
 
 
-def exchange_clock(terminal,symbol,cancel,check,diagnostics):
+def exchange_clock(terminal,symbol,cancel,check,diagnostics,*,verify_with_rates=False):
     """Measure the MT5 clock in the display worker, never the execution session.
 
     Require two distinct tick advances. A single old/frozen quote cannot be
@@ -147,22 +147,39 @@ def exchange_clock(terminal,symbol,cancel,check,diagnostics):
     observed,tick=sample();initial=tick-observed
     offset=round(initial/quantum)*quantum
     diagnostics.update(display_offset_ms=offset,alignment='mt5_to_exchange_utc',clock_tolerance_ms=tolerance)
-    if abs(offset)>14*3600000 or abs(initial-offset)>tolerance:
-        raise HistoryError('MT5 报价过旧或时间偏移无法确认，暂不配对跨平台历史，请稍后重试',diagnostics,'inconsistent_clocks')
-    advances=0
+    residual=initial-offset
+    detail=f'扣除时区后 MT5 相对本机 {residual/1000:+.1f} 秒'
+    # Only the full bar reader can validate a provisional adjustment against
+    # the current candle. A tick-only probe must stay strict.
+    if abs(offset)>14*3600000:
+        raise HistoryError('MT5 报价与本机相差超过可识别的时区范围，请检查行情及系统时间',diagnostics,'inconsistent_clocks')
+    limit=MAX_HISTORY_ADJUSTMENT_MS if verify_with_rates else tolerance
+    if abs(residual)>limit:
+        raise HistoryError(f'{detail}，超出 {limit//1000} 秒校验范围，请检查行情及系统时间',diagnostics,'inconsistent_clocks')
+    updates=[]
     for _ in range(8):
         if cancel.wait(.35):raise Cancelled()
         observed2,tick2=sample();elapsed=observed2-observed;advanced=tick2-tick
         if elapsed<=0 or advanced<0 or advanced>elapsed+3000:
             raise HistoryError('MT5 报价时间跳变，暂不配对跨平台历史，请稍后重试',diagnostics,'clock_jump')
-        if abs(tick2-observed2-offset)>tolerance or abs(tick2-observed2-initial)>3000:
-            raise HistoryError('MT5 时间偏移不稳定，暂不配对跨平台历史，请稍后重试',diagnostics,'unstable_offset')
-        if advanced>0:advances+=1
+        delta=tick2-observed2-offset
+        if abs(delta-residual)>3000 or (advanced and abs(delta)>limit):
+            raise HistoryError(f'MT5 时间偏移不稳定（{detail}），暂不配对跨平台历史',diagnostics,'unstable_offset')
         observed,tick=observed2,tick2
-        if advances>=2:
+        if not advanced:continue
+        updates.append((observed,delta))
+        values=[v for _,v in updates]
+        if len(updates)>=2 and all(abs(v)<=tolerance for v in values):
             diagnostics['clock_state']='mt5_advancing'
             return offset
-    raise HistoryError('MT5 报价未确认持续更新，不能区分时间偏移与旧报价；行情恢复后自动重试',diagnostics,'ticks_not_advancing')
+        if verify_with_rates and len(updates)>=3 and observed-updates[0][0]>=1000:
+            # Never translate bar timestamps by seconds: only the quarter-hour
+            # zone is used for matching. Recheck the residual at chart_rates.
+            if max(values)-min(values)>HISTORY_JITTER_MS:
+                raise HistoryError(f'MT5 更新时偏差波动超过 2 秒（{detail}），暂不配对跨平台历史',diagnostics,'unstable_offset')
+            diagnostics.update(history_clock_adjustment_ms=max(values),clock_tolerance_ms=HISTORY_JITTER_MS)
+            return offset
+    raise HistoryError(f'MT5 报价未确认持续更新（{detail}，检测到 {len(updates)} 次更新），行情恢复后自动重试',diagnostics,'ticks_not_advancing')
 
 
 def period_for(minutes):
@@ -214,7 +231,7 @@ def fetch_bars(config,period,start,end,cancel):
         if native_pair(config):
             offset=native_clock(terminal,[settings['symbol'],short_symbol(config)],cancel,check,diagnostics)
         else:
-            offset=exchange_clock(terminal,settings['symbol'],cancel,check,diagnostics)
+            offset=exchange_clock(terminal,settings['symbol'],cancel,check,diagnostics,verify_with_rates=True)
         if offset%interval:
             raise HistoryError('报价时间偏移与历史周期不匹配，暂不换算显示时间',diagnostics)
         adjustment=diagnostics.get('history_clock_adjustment_ms',0)
@@ -247,6 +264,7 @@ def fetch_bars(config,period,start,end,cancel):
                 return [bar for bar in result['bars'] if bar['t']+interval<=current]
             return result['bars']
         long=read(settings['symbol'],'mt5')
+        if adjustment and not native_pair(config):diagnostics['clock_state']='mt5_compensated'
         if native_pair(config): short=read(short_symbol(config),'binance')
         else:
             diagnostics['stage']='exchange'

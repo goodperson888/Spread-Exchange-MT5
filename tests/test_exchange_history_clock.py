@@ -70,7 +70,8 @@ class ExchangeClockTests(unittest.TestCase):
 
 
 class ExchangeHistoryTests(unittest.TestCase):
-    def run_fetch(self,venue='lighter',offset=OFFSET,period='M1',bar_offset=None,rate_drift=0,frozen=False):
+    def run_fetch(self,venue='lighter',offset=OFFSET,period='M1',bar_offset=None,rate_drift=0,frozen=False,
+                  skew=-5500,steps=None):
         interval={'M1':60000,'M5':300000,'M15':900000}[period]
         end=NOW//interval*interval;start=end-interval*3
         c=config();c['mt5'].update(adapter='native',symbol='XAUUSD')
@@ -78,15 +79,15 @@ class ExchangeHistoryTests(unittest.TestCase):
         c['symbol']='XAU' if venue=='lighter' else 'XAUUSDT'
         c['lighter']=dict(proxy_url='http://127.0.0.1:7891')
         original=copy.deepcopy(c)
-        terminal=Mock();series=iter(probes(offset,[0]*9 if frozen else None))
+        terminal=Mock();series=iter(probes(offset+skew+5500,[0]*9 if frozen else steps))
         def call(command,**kwargs):
             if command=='chart_clock':return next(series)
             self.assertEqual(command,'chart_rates')
             self.assertEqual(kwargs['start_ms'],start+offset)
             self.assertEqual(kwargs['end_ms'],end+offset)
             self.assertEqual(kwargs['clock_offset_ms'],offset)
-            observed=NOW+1050;tick=observed+offset-5500+rate_drift
-            current=(observed+offset-5500)//interval*interval
+            observed=NOW+3500;tick=observed+offset+skew+rate_drift
+            current=(observed+offset+skew)//interval*interval
             if bar_offset is not None:current=current-offset+bar_offset
             # Missing middle MT5 bar must remain a hole, never nearest-joined.
             return dict(symbol='XAUUSD',observed_ms=observed,tick_time_ms=tick,current_bar_ms=current,
@@ -126,6 +127,41 @@ class ExchangeHistoryTests(unittest.TestCase):
                         self.lighter.assert_not_called()
                         self.assertNotIn('key',self.binance.call_args.kwargs)
                         self.assertEqual(self.exchange.request.call_args.args[1]['startTime'],start)
+
+    def test_stable_skew_requires_advances_and_bar_check_without_shifting_utc_keys(self):
+        for venue,offset,skew in [('lighter',OFFSET,-26700),('binance',0,39500),('lighter',-OFFSET,27000)]:
+            with self.subTest(venue=venue,skew=skew):
+                rows=self.run_fetch(venue=venue,period='M5',offset=offset,skew=skew)
+                start,_,interval=self.bounds
+                self.assertEqual([r['time_ms'] for r in rows],[start,start+2*interval])
+                self.assertEqual(rows[0]['mt5_source_time_ms'],start+offset)
+                self.assertEqual(rows[0]['exchange_source_time_ms'],start)
+                diagnostics=ReferenceDiagnostics();diagnostics.set_chart([rows.diagnostics])
+                info=diagnostics.snapshot()['chart_reference'][0]
+                self.assertEqual(info['clock_state'],'mt5_compensated')
+                self.assertEqual(info['history_clock_adjustment_ms'],skew)
+                samples=info['clock_samples']
+                self.assertGreaterEqual(samples[-1]['observed_ms']-samples[1]['observed_ms'],1000)
+
+    def test_compensation_does_not_cache_forming_minute_when_local_clock_is_ahead(self):
+        rows=self.run_fetch(skew=-50000)
+        self.assertEqual([r['time_ms'] for r in rows],[self.bounds[0]])
+
+    def test_unproven_skew_cannot_reach_exchange(self):
+        for extra,code in [({'frozen':True},'ticks_not_advancing'),
+                           ({'steps':[0,350]+[700]*7},'ticks_not_advancing'),
+                           ({'steps':[0,350,700,3150,3500]},'unstable_offset'),
+                           ({'steps':[0,350,0]},'clock_jump'),
+                           ({'skew':-61000},'inconsistent_clocks'),
+                           ({'skew':61000},'inconsistent_clocks'),
+                           ({'rate_drift':3500},'unconfirmed_clock'),
+                           ({'bar_offset':0},'bar_clock_mismatch')]:
+            with self.subTest(extra=extra):
+                with self.assertRaises(HistoryError) as caught:
+                    self.run_fetch(**{'skew':-26700,**extra})
+                self.assertEqual(caught.exception.diagnostics['error_code'],code)
+                if code=='ticks_not_advancing':self.assertIn('-26.7 秒',str(caught.exception))
+                self.lighter.assert_not_called();self.terminal.close.assert_called_once()
 
     def test_zero_and_negative_offsets_also_validate_and_pair_both_clocks(self):
         for offset in (0,-OFFSET):

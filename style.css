@@ -127,6 +127,11 @@ button.saved{background:#f5f8fa;color:#647487;border-color:#d7e1ea}
 
 /* Chart-adjacent controls share one execution state with the toolbar. */
 .chart-trading-layout{display:grid;grid-template-columns:minmax(0,1fr) 280px;gap:16px;align-items:stretch}.chart-trading-layout>.chart-wrap{min-width:0}.chart-trade-panel{border:1px solid #d7e1ea;border-radius:12px;background:#f8fafc;padding:16px;display:flex;flex-direction:column;gap:8px;min-width:0}.chart-trade-panel h3{margin:0 0 4px;font-size:16px}.chart-trade-panel .note{margin:0;line-height:1.55;overflow-wrap:anywhere}.chart-trade-panel label{font-size:13px;font-weight:600}.chart-trade-panel select,.chart-trade-panel button{width:100%;min-height:44px}.manual-entry-actions{display:grid;gap:8px}.chart-trade-panel button:disabled{opacity:.55;cursor:not-allowed}.chart-trade-panel button:focus-visible,.chart-trade-panel select:focus-visible{outline:2px solid #1d5b80;outline-offset:3px}.chart-trade-panel .pending-mode{color:#8a461e}
+.manual-open-choice{position:relative;min-width:0}
+.manual-open-hint{display:none;position:absolute;z-index:20;right:calc(100% + 10px);top:50%;transform:translateY(-50%);width:300px;padding:12px 14px;border-radius:8px;background:#20394e;color:white;box-shadow:0 6px 20px #17344a33;white-space:pre-line;overflow-wrap:anywhere;font-size:13px;line-height:1.6;pointer-events:none}
+.manual-open-hint::first-line{font-size:14px;font-weight:700;color:#fff}
+.manual-open-choice:hover .manual-open-hint,.manual-open-choice button:focus-visible + .manual-open-hint{display:block}
+@media(max-width:1050px){.manual-open-hint{right:auto;left:0;top:auto;bottom:calc(100% + 8px);transform:none;width:min(100%,360px)}}
 @media(max-width:1050px){.chart-trading-layout{grid-template-columns:minmax(0,1fr)}.chart-trade-panel{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:start}.chart-trade-panel h3,.chart-trade-panel p,.manual-entry-actions{grid-column:1/-1}.manual-entry-actions{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:560px){.chart-trade-panel,.manual-entry-actions{display:flex;flex-direction:column}.chart-trade-panel>*{width:100%}}
 

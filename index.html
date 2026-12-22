@@ -76,7 +76,16 @@
 <button id="trade-mode-apply" type="button" disabled>模式已应用</button>
 <p id="trade-mode-status" class="note" role="status">全自动：启动后按策略入场，已有仓位按退出规则管理。</p>
 <p id="manual-trade-plan" class="note">连接后显示当前组合、平台与每腿数量。</p>
-<div class="manual-entry-actions"><button id="manual-open-forward" type="button" disabled>卖平台 A／买平台 B</button><button id="manual-open-reverse" type="button" disabled>买平台 A／卖平台 B</button></div>
+<div class="manual-entry-actions">
+  <div class="manual-open-choice">
+    <button id="manual-open-forward" type="button" aria-describedby="manual-hint-forward" disabled>卖平台 A／买平台 B</button>
+    <div id="manual-hint-forward" class="manual-open-hint" role="tooltip"></div>
+  </div>
+  <div class="manual-open-choice">
+    <button id="manual-open-reverse" type="button" aria-describedby="manual-hint-reverse" disabled>买平台 A／卖平台 B</button>
+    <div id="manual-hint-reverse" class="manual-open-hint" role="tooltip"></div>
+  </div>
+</div>
 <p id="manual-entry-status" class="note" role="status">切换到手动开仓模式后使用；按当前报价执行，无需等待入场线。</p>
 <label for="manual-close-group">平仓范围</label><select id="manual-close-group"><option value="all">当前图表全部交易组</option></select>
 <div id="manual-close-preview" class="note" hidden></div>

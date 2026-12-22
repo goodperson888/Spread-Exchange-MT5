@@ -911,8 +911,19 @@
       button.textContent=d==='forward'?labels.sell:labels.buy;
       const held=peers.some(g=>(g.direction||'forward')!==d);
       button.disabled=manualEntryRequest?Boolean(busy||manualEntryRequest.direction!==d):Boolean(reason||!allowed||held);
-      if(manualEntryRequest&&manualEntryRequest.direction===d)button.textContent='核对上次手动开仓结果';
-      button.title=reason||(!allowed?'此买卖组合未启用，请修改买卖模式并重新连接':held?'本组合持有相反方向仓位，请先平仓':'按当前报价开一组；不等待自动阈值与连续报价确认');
+      const hint=el('manual-hint-'+d);
+      if(manualEntryRequest) {
+        const retry=manualEntryRequest.direction===d;
+        if(retry)button.textContent='核对上次手动开仓结果';
+        hint.textContent=retry?'仅查询上次开仓结果，不会重复下单。':'请先核对上次手动开仓结果。';
+        continue;
+      }
+      const forward=d==='forward';
+      const direction=forward?'↓ 做价差缩小 · 看数值下降':'↑ 做价差扩大 · 看数值上升';
+      const example=forward?'22 → 21，或 −22 → −23':'22 → 23，或 −22 → −21';
+      const status=reason||(!allowed?'此买卖组合未启用，请修改买卖模式并重新连接':held?'本组合持有相反方向仓位，请先平仓':'按当前报价开一组，不等待自动阈值与连续报价确认。');
+      const description=`${direction}\n例如 ${example}。\n平仓看「${forward?labels.buy:labels.sell}」的可成交价差，净收益还要扣除费用。\n${status}`;
+      if(hint.textContent!==description)hint.textContent=description;
     }
     const preview=last?.manual_entry_preview,previewNode=el('manual-entry-preview');
     if(previewNode) {
