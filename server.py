@@ -21,7 +21,7 @@ import time
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 from mt5_connector import run_probe
 from mt5_mcp import DEFAULT_URL as DEFAULT_MCP_URL, McpTerminal, inspect_mcp_terminal, validate_mcp_url
 from mt5_paper import inspect_paper_terminal
@@ -58,6 +58,7 @@ from native_pair import NativePairRuntime, settings_for
 from pair_instruments import native_pair, pool_pair, pair_info, short_symbol, direction_quote, position_side, reverse_pair, entry_direction
 from mt5_pool import PoolRuntime
 import pair_profiles
+import spread_study
 
 ROOT = Path(__file__).resolve().parent
 DATA = (Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'GoldPairLocal') if getattr(sys, 'frozen', False) else ROOT / 'data'
@@ -112,6 +113,7 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
         register_runtime_lock(self.lock)
         self.store = Store(TRADING_DB_PATH)
         self.engine = Engine(self.store, PaperBroker())
+        self.engine.studies = spread_study.Studies(TRADING_DB_PATH,DATA/'spread-studies.json',atomic_write_json)
         from execution_dispatch import warm_dispatch_pool
         self.engine.dispatch_pool = warm_dispatch_pool()
         self.latency = PROCESS_LATENCY
@@ -176,6 +178,7 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
         if self.risk_monitor:
             self.risk_monitor.close()
         if self.binance and hasattr(self.binance,'close'): self.binance.close()
+        if getattr(self.engine,'studies',None):self.engine.studies.close()
         self.store.close()
 
     def connect(self, config, api_key='', api_secret='', mt5_mcp_token=''):
@@ -966,9 +969,13 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
             return False
 
     def _loop(self):
+        timeout=.1
         while not self.stop_event.is_set():
-            changed = self.market_wake.wait(.1)
-            self.market_wake.clear()
+            changed = self.market_wake.wait(timeout)
+            timeout=.1
+            # A quote arriving just after a timed-out wait belongs to the next
+            # iteration. Never clear that notification on the idle path.
+            if changed:self.market_wake.clear()
             lock_queued=time.monotonic()
             with lock_scope(self.lock,'strategy'):
                 latency=getattr(self,'latency',None)
@@ -977,8 +984,18 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
                     continue
                 poll = self.config['execution']['poll_ms'] / 1000
                 last = getattr(self, '_last_poll', 0)
+                # Quiet markets must not round a 100 ms confirmation up to poll_ms.
+                # Manual actions also register hints under this same runtime lock.
+                wakes=getattr(getattr(self,'engine',None),'reconcile_wakes',None)
                 if not changed and time.monotonic() - last < poll:
-                    continue
+                    if not wakes: continue
+                    remaining=min(wakes.values())-now_ms()
+                    if remaining>0:
+                        timeout=min(.1,remaining/1000)
+                        continue
+                # Rebuild from orders actually visited this pass. Disconnected or
+                # retired pairs cannot keep the scheduler spinning on a past due.
+                if wakes: wakes.clear()
                 self._last_poll = time.monotonic()
                 cycle_started=time.monotonic()
                 try:
@@ -1001,6 +1018,8 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
                             self.engine.state['alarm']=self.last_error
                 finally:
                     if latency: latency.record('strategy_cycle_ms',(time.monotonic()-cycle_started)*1000)
+                    if wakes:
+                        timeout=min(.1,max(.001,(min(wakes.values())-now_ms())/1000))
 
     def config_changed(self, current_config):
         incoming=copy.deepcopy(current_config);effective=copy.deepcopy(self.config)
@@ -1120,6 +1139,39 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
             self.market_wake.set()
             return self.snapshot()
 
+    def configure_study(self,body):
+        with lock_scope(self.lock,'entry_threshold'):
+            if not self.connected or self.config_changed(load_config()):raise ValueError('请先连接当前组合')
+            c=self.pool.contexts[self.pool.chart_key].config if self.pool else self.config
+            k=pair_key(c);studies=self.engine.studies
+            if body.get('id')!=studies.identity(k):raise ValueError('图表组合已变化，请重新选择指标')
+            rule=spread_study.validate(body.get('rule'))
+            previous=studies.records.get(body['id'],{})
+            if self.engine.state['enabled'] and ('filter' in (previous.get('mode'),rule['mode'])):
+                raise ValueError('调整自动过滤前，请先暂停自动新开仓')
+            studies.save(k,rule)
+            if 'filter' in (previous.get('mode'),rule['mode']):self.engine.entry_confirmations.reset(k)
+        return self.snapshot()
+
+    def _manual_exchange_margin(self,config,direction):
+        mode=self.binance.position_mode
+        workers=getattr(self.engine,'dispatch_pool',None)
+        # Only Binance needs a remote mode lookup. Use a separate worker for
+        # that read, never for a second simultaneous call on the same terminal.
+        def check_mode(current):
+            if current!=mode:
+                self.reconciled=False
+                raise ValueError('交易所持仓模式变化，请重新连接并对账')
+        if workers is None or not isinstance(self.binance,Binance):
+            check_mode(self.binance.refresh_position_mode())
+            return self._mt5_entry_margin_check(config,self.terminal,direction)
+        lookup=workers.submit(self.binance.refresh_position_mode)
+        try:
+            return self._mt5_entry_margin_check(config,self.terminal,direction)
+        finally:
+            # Join even when MT5 fails: no pending mode change after lock release.
+            check_mode(lookup.result())
+
     def manual_open(self,body):
         with lock_scope(self.lock,'manual_open'):
             request_id=body.get('request_id')
@@ -1134,24 +1186,30 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
                 edge=body.get('edge');ctx=self.pool.contexts.get(edge)
                 if ctx is None:raise ValueError('请选择图表中的固定终端对')
                 config,p=ctx.config,ctx.plan
+            if body.get('key')!=pair_key(config):raise ValueError('图表组合已变化，请查看当前组合后重新点击')
+            if config['strategy'].get('control_mode','auto')=='auto':raise ValueError('请先切换到手动开仓模式')
+            if getattr(self,'pool',None):
                 code,reason=self.pool.block_info(ctx,direction)
                 if reason:raise ValueError(reason)
                 q=self.pool.pump.for_key(pair_key(config))
             else:
-                q=self._execution_quote()
                 if config['execution']['mode']=='live':
                     error=self._account_health_error()
                     if error:raise ValueError(error)
                     if native_pair(config):margin=self._native_margin(direction)
-                    else:
-                        mode=self.binance.position_mode
-                        if self.binance.refresh_position_mode()!=mode:
-                            self.reconciled=False;raise ValueError('交易所持仓模式变化，请重新连接并对账')
-                        margin=self._mt5_entry_margin_check(config,self.terminal,direction)
+                    else:margin=self._manual_exchange_margin(config,direction)
                     self.engine.state['entry_margin']=margin
                     if not margin['ready']:raise ValueError(margin['message'])
-            if body.get('key')!=pair_key(config):raise ValueError('图表组合已变化，请查看当前组合后重新点击')
-            if config['strategy'].get('control_mode','auto')=='auto':raise ValueError('请先切换到手动开仓模式')
+                    error=self._account_health_error()
+                    if error:raise ValueError(error)
+                # Use the book after any blocking account checks for both the
+                # indicator decision and the order, preserving its receipt time.
+                q=self._execution_quote()
+            studies=getattr(self.engine,'studies',None)
+            if studies and studies.records.get(studies.identity(body['key']),{}).get('mode')=='confirm':
+                signal=studies.inspect(body['key'],pair_info(config),config['strategy'],q,now_ms())
+                if not spread_study.allowed(signal,direction):raise ValueError('指标未就绪或当前报价已不符合指标条件，未下单')
+                if body.get('study_confirmed') is not True:raise ValueError('请先确认本次指标入场')
             receipt=self.engine.manual_open(config,p,q,direction,request_id,body.get('requested_ms'))
             self.market_wake.set()
             return {**self.snapshot(),'manual_entry':copy.deepcopy(receipt)}
@@ -1216,18 +1274,23 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
                 raise ValueError('请先完成持仓对账，再请求平仓')
             if not self.quote:
                 raise ValueError('尚无可用报价，不能请求平仓')
+            close_quote=self.quote
+            if not getattr(self,'pool',None) and getattr(self,'pump',None):
+                latest,_,error=self.pump.read()
+                if not error and valid_group_quote(latest,pair_key(self.config),self.config['strategy']):
+                    close_quote=latest
             ids=[g['id'] for g in self.engine.active() if (group is None or g['id']==group) and (key is None or g['key']==key)]
             if key is not None and not ids:raise ValueError('当前图表终端对没有可平仓交易组，请刷新持仓')
             for g in self.engine.active():
                 if g['id'] in ids:
-                    quote=self._pool_execution_quote(g) if getattr(self,'pool',None) else self.quote
+                    quote=self._pool_execution_quote(g) if getattr(self,'pool',None) else close_quote
                     g['exit_signal']=direction_quote(quote,g).get('exit') if quote else None
             if key is None:self.engine.request_close(group, reason)
             else:
                 for gid in ids:self.engine.request_close(gid, reason)
             # One immediate attempt; the background loop performs retries.
             if getattr(self,'pool',None): self._pool_poll()
-            else:self.engine.tick(self.config, self.plan, self.quote)
+            else:self.engine.tick(self.config, self.plan, close_quote)
             result=self.snapshot()
             targets=[g for g in self.engine.state['groups'] if g['id'] in ids]
             if any(self.engine.uncertain(g) for g in targets):
@@ -1655,6 +1718,11 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
         # Sorting latency windows and projecting chart evidence do not need
         # the strategy lock. Use the same captured configuration throughout.
         key=pair_key(preview_config) if preview_config else None
+        studies=getattr(self.engine,'studies',None)
+        if studies and key and result['connected']:
+            result['study']=studies.inspect(key,result['pair'],preview_config['strategy'],quote if not quote_wait else None,now_ms())
+            result['study']['presets']={name:dict(label=spec[0],why=spec[3],rule=spread_study.defaults(name))
+                                        for name,spec in spread_study.PRESETS.items()}
         result['manual_entry_preview']=manual_entry_preview(preview_config,preview_plan,quote,close_book,now_ms(),
             available=available,references=reference.get('legs',{}) if key and reference.get('key')==key else {},
             orders=st['orders'],groups=st['groups'])
@@ -1662,7 +1730,7 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
         result['latency']=PROCESS_LATENCY.snapshot()
         return result
 
-    def chart(self, since):
+    def _chart_key(self):
         with lock_scope(self.lock,'chart'):
             # Keep history available after a page refresh or service restart,
             # before a new connection has established the runtime key.
@@ -1671,7 +1739,34 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
                 from mt5_pool_config import candidates
                 config=candidates(config)[config['mt5_pool']['chart_pair']]
             key = pair_key(self.pool.contexts[self.pool.chart_key].config) if getattr(self,'pool',None) else pair_key(config) if config else ''
-        return self.store.read_samples(key, since)
+        return key
+
+    def chart(self, since):
+        return self.store.read_samples(self._chart_key(), since)
+
+    def chart_detail(self, since, until):
+        """Display-only replay: recent source ticks plus a bounded, finer SQLite slice."""
+        key=self._chart_key();now=now_ms()
+        since=max(since,now-86400000);until=min(until,now)
+        if not key or since>until:return dict(key=key,samples=[])
+        recent=[q for _,q in self.quote_events.chart_snapshot()
+                if q.get('key')==key and q.get('kind')!='execution_progress' and q.get('time_ms',0)<=until]
+        # The in-memory stream precedes history coalescing. Keep every quote/wait
+        # in that tail, reading only the older, non-overlapping part from disk.
+        cutoff=min(until,recent[0]['time_ms']-1) if recent else until
+        fields=('time_ms','entry','exit','valid','kind','quote_health','sample_interval_ms',
+                'reference_ready','reference_entry','reference_exit','entry_threshold','entry_lower_threshold')
+        def point(q):
+            result={k:q[k] for k in fields if k in q}
+            gap=q.get('gap_before')
+            if gap and gap.get('key')==q.get('key') and since<=gap.get('time_ms',0)<q['time_ms']:
+                result['gap_before']={k:gap[k] for k in fields if k in gap}
+            return result
+        samples=[]
+        if since<=cutoff:
+            samples=[point(q) for q in self.store.read_samples(key,since,limit=10000,until=cutoff)]
+        samples.extend(point(q) for q in recent if q['time_ms']>=since)
+        return dict(key=key,samples=samples)
 
     def chart_reference(self,minutes,samples,enabled=True):
         if not enabled:
@@ -1684,7 +1779,9 @@ class TradingRuntime(PoolRuntime, NativePairRuntime, MaintenanceWork):
                 from mt5_pool_config import candidates
                 config=candidates(config)[config['mt5_pool']['chart_pair']]
             connected=self.connected
-        return self.reference_history.request(config,minutes,samples,connected=connected)
+        studies=getattr(getattr(self,'engine',None),'studies',None)
+        study=studies.chart_request(pair_key(config),pair_info(config),now_ms()) if connected and config and studies else None
+        return self.reference_history.request(config,minutes,samples,connected=connected,study=study)
 
 
 TRADING = TradingRuntime()
@@ -2053,7 +2150,7 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(data)
             return
-        if path in ("/app.js", "/workspace.js", "/pair-app.js", "/exchange-ui.js", "/pool-app.js", "/trading-app.js", "/quote-stream.js", "/style.css", "/echarts.min.js"):
+        if path in ("/app.js", "/workspace.js", "/pair-app.js", "/exchange-ui.js", "/pool-app.js", "/trading-app.js", "/quote-stream.js", "/spread-study.js", "/style.css", "/echarts.min.js"):
             suffix = path[1:]
             data = (ROOT / suffix).read_bytes()
             content_type = "text/javascript; charset=utf-8" if suffix.endswith("js") else "text/css; charset=utf-8"
@@ -2122,6 +2219,15 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers();self.wfile.write(data)
             finally:
                 DIAGNOSTIC_EXPORT_LOCK.release()
+            return
+        if path == '/api/trading/chart-detail':
+            try:
+                params=parse_qs(urlparse(self.path).query,max_num_fields=2)
+                since=int(params['since'][0]);until=int(params['until'][0])
+                if not 0<=since<=until:raise ValueError
+            except (KeyError,ValueError):
+                self.send_json({'ok':False,'error':'图表时间区间无效'},400);return
+            self.send_json({'ok':True,**TRADING.chart_detail(since,until)})
             return
         if path == "/api/trading/chart":
             query = urlparse(self.path).query
@@ -2394,6 +2500,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == '/api/trading/control-mode':
                 self.send_json({'ok':True,**TRADING.set_control_mode(body.get('control_mode'))})
+                return
+            if path == '/api/trading/study':
+                self.send_json({'ok':True,**TRADING.configure_study(body)})
                 return
             if path == '/api/trading/manual-open':
                 self.send_json({'ok':True,**TRADING.manual_open(body)})

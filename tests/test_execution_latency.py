@@ -118,6 +118,69 @@ class LatencyTests(unittest.TestCase):
         self.assertEqual(snapshot['phases']['binance_push_to_strategy_ms']['median_ms'],12)
         self.assertEqual(snapshot['phases']['binance_push_to_strategy_ms']['samples'],1)
 
+    def test_quiet_market_reconciles_open_and_close_without_waiting_for_poll(self):
+        import _test_runtime
+        from server import TradingRuntime
+        from test_trading_engine import ReconcileThenFillBroker
+        from test_residual_close import ResidualBroker
+        for closing in (False,True):
+            with self.subTest(closing=closing), tempfile.TemporaryDirectory() as temp:
+                store=Store(Path(temp)/'state.db')
+                try:
+                    r=TradingRuntime.__new__(TradingRuntime);r.lock=threading.RLock()
+                    r.config=c=config();c['execution']['poll_ms']=5000;r.connected=True
+                    broker=ResidualBroker(store) if closing else ReconcileThenFillBroker()
+                    r.engine=e=Engine(store,broker);e.latency=LatencyStats();e.start(c)
+                    p=dict(lots=.02,qty=2,contract=100)
+                    if closing:
+                        e.tick(c,p,quote(c));broker.native_ack=broker.mt5_unknown=True
+                    # Exercise the active-order index during a receipt update and
+                    # a new second-leg append, with unrelated archived orders.
+                    e.state['orders'][:0]=[dict(id=str(i),group='past',result={'status':'done'}) for i in range(40)]
+                    ticks=[];elapsed=[0];r.stop_event=threading.Event()
+                    class QuietMarket:
+                        def wait(self,seconds):
+                            if not ticks:return True
+                            elapsed[0]+=round(seconds*1000)
+                            if elapsed[0]>5100:raise AssertionError('confirmation never ran')
+                            return False
+                        def clear(self):pass
+                    r.market_wake=QuietMarket()
+                    def poll():
+                        ticks.append(elapsed[0])
+                        if len(ticks)>5: r.stop_event.set()
+                        e.tick(c,p,quote(c,4302,4302.1) if closing else quote(c))
+                        if broker.queries:r.stop_event.set()
+                        else:elapsed[0]+=37  # other work after the first receipt
+                    r._poll=poll
+                    with patch('time.monotonic',side_effect=lambda:100+elapsed[0]/1000), patch('time.time',side_effect=lambda:1800000000+elapsed[0]/1000):
+                        r._loop()
+                    self.assertEqual(ticks,[0,100]);self.assertEqual(broker.queries,1)
+                    self.assertEqual(e.state['groups'][0]['status'],'closed' if closing else 'open')
+                    self.assertEqual(len(broker.sent if closing else broker.submitted),4 if closing else 2)
+                    self.assertEqual(e.latency.snapshot()['phases']['confirmation_lag_ms']['latest_ms'],0)
+                    self.assertFalse(e.reconcile_wakes)
+                finally:store.close()
+
+    def test_quote_arriving_right_after_timeout_is_not_discarded(self):
+        import _test_runtime
+        from server import TradingRuntime
+        r=TradingRuntime.__new__(TradingRuntime);r.stop_event=threading.Event()
+        class BoundaryQuote(threading.Event):
+            waits=0
+            def wait(self,timeout):
+                self.waits+=1
+                if self.waits==1:
+                    self.set()  # publisher runs just as wait returns False
+                    return False
+                if self.waits>2:raise AssertionError('quote wake lost')
+                return self.is_set()
+        r.market_wake=BoundaryQuote();r.connected=True;r.lock=threading.RLock()
+        r.config={'execution':{'poll_ms':5000}};r._last_poll=100.
+        r._poll=r.stop_event.set
+        with patch('server.time.monotonic',return_value=100.1):r._loop()
+        self.assertTrue(r.stop_event.is_set())
+
     def test_strategy_lock_wait_and_cycle_are_separate(self):
         import _test_runtime
         from server import TradingRuntime

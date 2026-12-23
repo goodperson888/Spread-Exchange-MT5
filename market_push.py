@@ -70,6 +70,11 @@ class QuoteEvents:
             self.rows.append((self.sequence, quote))
             self.condition.notify_all()
 
+    def chart_snapshot(self):
+        # Copy references only. Filtering/encoding a chart must not hold up publishers.
+        with self.condition:
+            return list(self.rows)
+
     def read(self, cursor, timeout=10):
         with self.condition:
             if self.sequence == cursor:

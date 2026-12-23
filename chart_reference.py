@@ -383,7 +383,7 @@ class ReferenceHistory:
             if self.pending: self.entries[self.pending[0]]['state']='idle'
             self.pending=None;self.cancel.set()
 
-    def request(self,config,minutes,local_samples,connected=True):
+    def request(self,config,minutes,local_samples,connected=True,*,study=None):
         minutes=max(1,min(MAX_WINDOW_MINUTES,int(minutes)));interval=PERIODS[period_for(minutes)]
         now=int(time.time()*1000);start=now-minutes*60000
         if not config or config['mt5']['adapter']!='native':
@@ -458,7 +458,12 @@ class ReferenceHistory:
         if connected and state=='error':message+='。约 1 分钟后自动重试。'
         if state=='ready' and unmatched:
             message+=f' {unmatched} 个完整周期无配对数据（可能休市或历史不足），不跨缺口连线。'
-        return dict(state=state,message=message,unpaired_count=unmatched,samples=[row for row in values if row['time_ms']//interval not in covered],
+        preview={}
+        if study and connected and state=='ready':
+            # Use a single consistent series, including bars hidden under local quotes.
+            from spread_study import close_reference
+            preview['study_reference']=close_reference(values,interval,now,study)
+        return dict(**preview,state=state,message=message,unpaired_count=unmatched,samples=[row for row in values if row['time_ms']//interval not in covered],
                     stats=stats,interval_ms=interval,period=period_for(minutes),fx=fx,reference_only=True,
                     source=f'MT5 收盘价 A − {index_hedge.factor(config):g} × B' if index_hedge.lot_mode(config)!='equal' else 'MT5 双品种收盘价' if native_pair(config) else ('Lighter' if config.get('pair',{}).get('exchange')=='lighter' else '币安')+'合约成交收盘价 × 当前参考汇率 − MT5 收盘价',
                     coverage_start=values[0]['time_ms'] if values else None,

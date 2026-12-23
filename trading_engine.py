@@ -7,6 +7,7 @@ from trading_config import pair_key, rollover_status
 from execution_evidence import reason_code, REASON_LABELS, result_evidence, validation_issues
 from execution_dispatch import dispatch_order, dispatch_pair, not_dispatched
 import index_hedge
+import spread_study
 import native_points
 from pair_instruments import (native_pair, pair_info, native_valuation, native_thresholds, reverse_pair,
                               position_side, order_sells, direction_quote, entry_direction, entry_ambiguous)
@@ -58,6 +59,9 @@ class Engine:
         self._close_confirmation_deadlines={}
         self._execution_timers={}
         self._reconcile_notices={}
+        # Scheduling hints only. resolve() owns the actual query/backoff gate.
+        self.reconcile_wakes={}
+        self._tick_orders=None
         self.entry_confirmations=EntryConfirmations()
         self.exit_confirmations=EntryConfirmations()
         self.state=store.load() or dict(groups=[],orders=[],last_open_ms=0,enabled=False,mode='paper',key=None,alarm='',recovery=False)
@@ -198,6 +202,7 @@ class Engine:
 
     def pause(self, reason='已暂停新开仓；已有仓位继续管理', keep_entry=False, *, cause=None):
         self.entry_confirmations.reset()
+        if getattr(self,'studies',None):self.studies.reset()
         if not keep_entry: self._interrupt_completions()
         self._close_confirmation_deadlines.clear()
         code=reason_code(reason)
@@ -217,6 +222,7 @@ class Engine:
             raise ValueError('尚有未完成或异常交易组')
         before={key:self.state[key] for key in ('key','mode','last_start_ms') if key in self.state}
         self.entry_confirmations.reset()
+        if getattr(self,'studies',None):self.studies.reset()
         self.state.update(enabled=True,key=pair_key(c),mode=c['execution']['mode'],alarm='')
         self.state['last_start_ms']=stamp()
         try:
@@ -228,15 +234,24 @@ class Engine:
             if 'last_start_ms' not in before: self.state.pop('last_start_ms',None)
             raise
 
-    def amounts(self, g):
+    def group_orders(self, g):
+        orders=self.state['orders']
+        # Background fee verification uses a state-only Engine snapshot.
+        index=getattr(self,'_tick_orders',None)
+        if index is not None:
+            source,count,by_group=index
+            if source is orders and count==len(orders) and g['id'] in by_group:
+                return by_group[g['id']]
+        return [o for o in orders if o['group']==g['id']]
+
+    def amounts(self, g, orders=None):
         amounts={'binance':0.,'mt5':0.}
-        for o in self.state['orders']:
-            if o['group']==g['id']:
-                amounts[o['leg']]+=(1 if o['action']=='open' else -1)*o.get('result',{}).get('qty',0)
+        for o in self.group_orders(g) if orders is None else orders:
+            amounts[o['leg']]+=(1 if o['action']=='open' else -1)*o.get('result',{}).get('qty',0)
         return {k:max(0,v) for k,v in amounts.items()}
 
     def uncertain(self, g):
-        return [o for o in self.state['orders'] if o['group']==g['id'] and o.get('result',{}).get('status')!='done']
+        return [o for o in self.group_orders(g) if o.get('result',{}).get('status')!='done']
 
     def _entry_in_progress(self,g):
         return self.state['enabled'] or (g.get('entry_source')=='manual' and g['id'] in self._entry_deadlines)
@@ -561,6 +576,7 @@ class Engine:
             now_ms=receipt['response_received_ms']
             o['reconcile']={'attempts':0,'next_ms':now_ms+100,'started_ms':now_ms,
                             'cancel_sent':False}
+            self._schedule_confirmation(o)
         o['initial_result']={**initial_evidence,**({'request_ms':result['request_ms']} if 'request_ms' in result else {}),
                              'response_received_ms':result['response_received_ms'],'valid':valid}
         o['result']=result
@@ -667,6 +683,14 @@ class Engine:
             if age>=minimum: return delay
         return 0
 
+    def _schedule_confirmation(self, order):
+        retry=order['reconcile']
+        due=retry.get('next_ms',0)
+        if not retry.get('background') and 0<due<=retry.get('started_ms',0)+self.RECENT_RECONCILE_MS:
+            self.reconcile_wakes[order['id']]=due
+        else:
+            self.reconcile_wakes.pop(order['id'],None)
+
     def resolve(self, g, force=False):
         now_ms=stamp()
         for o in self.uncertain(g):
@@ -686,8 +710,12 @@ class Engine:
                         not self.result_valid(cached,o['requested']) or not cached.get('ticket') or
                         cached['qty']<o['result'].get('qty',0) or (o['result'].get('ticket') and
                         str(o['result']['ticket'])!=str(cached['ticket']))):cached=None
-            if cached is None and now_ms < int(reconcile.get('next_ms',0)):
+            due=int(reconcile.get('next_ms',0))
+            if cached is None and now_ms < due:
+                self._schedule_confirmation(o)
                 continue
+            if cached is None and not force and due>0 and not reconcile.get('background'):
+                self._latency('confirmation_lag_ms',max(0,stamp()-due))
             confirmed_cancel=cached
             if cached is None and o['result'].get('status')=='pending':
                 if not reconcile.get('cancel_sent'):
@@ -776,6 +804,7 @@ class Engine:
                 if r.get('status')=='done':
                     self._close_confirmation_deadlines.pop(o['id'],None)
                     self._reconcile_notices.pop(o['id'],None)
+                    self.reconcile_wakes.pop(o['id'],None)
                     self.save('order_reconciled',{'id':o['id'],'result':merged,
                               'attempt':reconcile['attempts'],'query_ms':query_ms,'query_timeout_ms':query_budget})
                     self._receipt_progress(g,o)
@@ -814,6 +843,7 @@ class Engine:
             if old_delay and isinstance(retry_after,(int,float)) and not isinstance(retry_after,bool) and math.isfinite(retry_after) and retry_after>0:
                 reconcile['next_ms']=max(reconcile['next_ms'],stamp()+min(60000,retry_after)+100)
                 reconcile['interval_ms']=max(reconcile['interval_ms'],reconcile['next_ms']-stamp())
+            self._schedule_confirmation(o)
             # Stable unknown reads need no synchronous journal commit every
             # two seconds. Persist all fill/identity/stage changes immediately,
             # plus a periodic heartbeat; intent/result durability is unchanged.
@@ -838,10 +868,11 @@ class Engine:
 
     def valuation(self, g, q):
         if g.get('pair',{}).get('type')=='mt5_mt5': return native_valuation(self,g,q)
+        orders=self.group_orders(g)
         c=g['costs'];fx=q.get('usdt_usd',c['usdt_usd']);fees=0
         if g.get('status')=='closed':
             # Freeze historical PnL conversion, including when fees arrive later.
-            closes=[o for o in self.state['orders'] if o['group']==g['id'] and o['leg']=='binance'
+            closes=[o for o in orders if o['leg']=='binance'
                     and o['action']=='close' and o.get('result',{}).get('qty',0)>0]
             total=sum(o['result']['qty'] for o in closes)
             historical=sum(o['result']['qty']*o.get('fx',c['usdt_usd']) for o in closes)/total if total else c['usdt_usd']
@@ -849,9 +880,8 @@ class Engine:
         pnl=dict(binance=0.,mt5=0.)
         mt5_rates={action:fee_rate(g,'mt5',action) for action in ('open','close')}
         fee_base=dict(binance=0.,mt5=0.);fee_flags=[]
-        owned=self.amounts(g)
-        for o in self.state['orders']:
-            if o['group']!=g['id']: continue
+        owned=self.amounts(g,orders)
+        for o in orders:
             r=o.get('result',{});qty=r.get('qty',0);price=r.get('price',0)
             sign=1 if order_sells(g,o['leg'],o['action']) else -1
             order_fx=o.get('fx',g['costs']['usdt_usd'])
@@ -1547,6 +1577,23 @@ class Engine:
             self.pause(g['reason'])
 
     def tick(self, c, p, q):
+        # Index only active groups for this serialized decision. Receipts mutate
+        # the same order dicts; an append or journal replacement bypasses the
+        # index immediately. Never carry quantities or statuses into another tick.
+        orders=self.state['orders']
+        if len(orders)<32:
+            return self._tick(c,p,q)
+        by_group={g['id']:[] for g in self.active()}
+        if not by_group:
+            return self._tick(c,p,q)
+        for order in orders:
+            rows=by_group.get(order['group'])
+            if rows is not None: rows.append(order)
+        self._tick_orders=orders,len(orders),by_group
+        try:return self._tick(c,p,q)
+        finally:self._tick_orders=None
+
+    def _tick(self, c, p, q):
         self.reconcile_pending(c)
         if self.state['recovery']:
             self.entry_confirmations.reset(pair_key(c))
@@ -1715,17 +1762,21 @@ class Engine:
         open_threshold=-effective_lower if direction=='reverse' else effective_upper
         rollover=rollover_status(s) if s.get('rollover_guard_enabled') else {'blocked':False}
         index_block=index_hedge.blocked(index_status)
+        study=spread_study.entry_signal(self,c,p,q,stamp())
+        study_block=bool(direction and not spread_study.allowed(study,direction))
+        if study and direction and not study_block:
+            open_threshold=max(open_threshold,study[direction]['floor'])
         confirmation={}
         for d in ('forward','reverse'):
             bound=effective_lower if d=='reverse' else effective_upper
             confirmation[d]=self.entry_confirmations.observe(q['key'],s,q,d,bound,
-                enabled=not index_block and self.state['enabled'] and s.get('control_mode','auto')=='auto' and s.get('direction_mode','forward') in ('auto',d),level=grid_index)
+                enabled=not index_block and spread_study.allowed(study,d) and self.state['enabled'] and s.get('control_mode','auto')=='auto' and s.get('direction_mode','forward') in ('auto',d),level=grid_index)
         confirmed=confirmation.get(direction,{}).get('ready',False)
         should_open = (not index_block and self.state['enabled'] and s.get('control_mode','auto')=='auto' and getattr(self,'entry_candidate_key',q['key'])==q['key'] and not exit_event and all(g['status']=='open' for g in all_active)
             and grid_allowed and len(active)<s['max_groups']
             and sum(g['lots'] for g in all_active)+p['lots']<=s['max_total_lots']+1e-9
             and direction is not None and stamp()-self.state['last_open_ms']>=s['cooldown_seconds']*1000
-            and confirmed
+            and confirmed and not study_block
             and not rollover.get('blocked'))
         if self.state['enabled'] and rollover.get('blocked'):
             self.state['alarm']=rollover['message']
@@ -1741,6 +1792,7 @@ class Engine:
                     'AMBIGUOUS_THRESHOLD' if direction is None and entry_ambiguous(c,q,scoped() if getattr(self,'multi_pair',False) else all_active) else
                     'DIRECTION_OR_THRESHOLD' if direction is None else
                     'COOLDOWN' if stamp()-self.state['last_open_ms']<s['cooldown_seconds']*1000 else
+                    'STUDY_FILTER' if study_block else
                     'WAIT_THRESHOLD' if not confirmation.get(direction,{}).get('matched') else
                     'WAIT_CONFIRMATION' if not confirmed else
                     'ROLLOVER_GUARD' if rollover.get('blocked') else 'DIRECTION_OR_THRESHOLD')

@@ -99,6 +99,25 @@ test('every new live tick is rendered; closed UTC buckets remain stable',()=>{
  assert.ok(next.some(x=>x.time_ms===6999000));
 });
 
+test('thinning keeps both real quote extrema and both sides of brief waits inside one bucket',()=>{
+ const rows=Array.from({length:7100},(_,i)=>q(i*100));
+ rows[10].entry=-5;rows[11].exit=12;rows[12].entry=7;rows[12].exit=8;
+ rows[13].entry=-4;rows[13].exit=-3;
+ rows[25]={kind:'quote_wait',valid:false,time_ms:2500,key:'a'};
+ const {samples,lines}=chartSeries(rows,86400000);
+ assert.ok(samples.length<rows.length);
+ for(const i of [10,11,12,13,24,26])assert.ok(samples.includes(rows[i]));
+ const index=lines.findIndex(row=>row.entry===null);
+ assert.equal(lines[index-1],rows[24]);assert.equal(lines[index+1],rows[26]);
+});
+
+test('zoom detail survives archive reloads without replacing live prices or leaking to another pair',()=>{
+ const b=new ChartBuffer();b.merge([q(3,30)],0,'a');
+ b.replaceFocus([q(2,20),q(3,99)],0,'a');
+ assert.deepEqual(b.replaceHistory([q(1),q(2,7)],0,'a').map(x=>x.entry),[1,20,30]);
+ assert.deepEqual(b.merge([q(4,4,'b')],0,'b').map(x=>x.entry),[4]);
+});
+
 test('zoomed viewport retains subsecond historical quotes',()=>{
  const rows=Array.from({length:7000},(_,i)=>q(i*50));
  const visible=renderPoints(rows,86400000,{start:100000,end:101000});

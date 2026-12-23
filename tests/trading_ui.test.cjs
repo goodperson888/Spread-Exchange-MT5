@@ -298,6 +298,7 @@ function pageFixture(reconcileFails = false, handlers = {}) {
           body=snapshot();
         }
       } else if (action==='status') body=snapshot();
+      else if (action.startsWith('chart-detail?')) body=await handlers.detail?.(url)??{samples:[],key:'a'};
       else if (action.startsWith('chart?')) body={samples:[]};
       else throw Error('Unexpected endpoint: '+url);
       return {ok:status===200, json:async()=>body};
@@ -577,6 +578,36 @@ test('hidden page disconnects quotes; resume loads history once and never sends 
   assert.equal(calls.filter(c=>c.url.includes('/chart?')).length,2);
   assert.ok(calls.every(c=>c.method==='GET'));
   assert.equal(charts.length,2);
+});
+
+test('resume restores pending frames, subsecond spikes and true gaps without replaying them as live',async()=>{
+ const start=Date.now()-4000,snapshot=monitoredSnapshot(start);
+ const f=pageFixture(false,{'/api/trading/status':()=>snapshot,
+   '/api/trading/chart?minutes=1440':()=>({samples:[snapshot.quote]}),
+   detail:()=>({key:'a',samples:[{time_ms:start+100,entry:8,exit:9},
+     {time_ms:start+120,valid:false,kind:'quote_wait'}, {time_ms:start+140,entry:6,exit:7}]})});
+ await f.refresh();f.listeners.visibilitychange();await flushUI();
+ f.streams.at(-1).emit({samples:[{...snapshot.quote,time_ms:start+10,entry:4}]});
+ f.doc.hidden=true;f.listeners.visibilitychange();
+ snapshot.quote={...snapshot.quote,time_ms:start+3000};
+ f.doc.hidden=false;f.listeners.visibilitychange();await flushUI();
+ f.streams.at(-1).emit({reset:true,samples:[snapshot.quote]});await flushUI();f.paint();
+ const data=f.charts.at(-1).series.find(s=>s.id==='entry').data;
+ assert.deepEqual(Array.from(data,p=>p[1]),[4,8,null,6,3]);
+ assert.equal(f.calls.filter(c=>c.url.includes('chart-detail?')).length,1);
+ assert.ok(f.calls.every(c=>c.method==='GET'));
+ assert.doesNotMatch(f.el('chart-live-status').textContent,/等待 Lighter/);
+});
+
+test('a delayed detail response cannot cross a market switch',async()=>{
+ let finish;const snapshot=monitoredSnapshot();
+ const f=pageFixture(false,{'/api/trading/status':()=>snapshot,detail:()=>new Promise(resolve=>{finish=resolve;})});
+ await f.refresh();f.doc.hidden=true;f.listeners.visibilitychange();
+ f.doc.hidden=false;f.listeners.visibilitychange();await flushUI();
+ f.streams.at(-1).emit({reset:true,samples:[snapshot.quote]});await flushUI();
+ snapshot.quote={...snapshot.quote,key:'b'};await f.refresh();
+ finish({key:'a',samples:[{time_ms:f.now()-100,entry:77,exit:78}]});await flushUI();f.paint();
+ assert.ok(!f.charts.at(-1).series.find(s=>s.id==='entry').data.some(p=>p[1]===77));
 });
 
 test('hidden page cancels outstanding historical request and ignores late response',async()=>{

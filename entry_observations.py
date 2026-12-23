@@ -10,6 +10,7 @@ from liquidity_guard import LABELS as LIQUIDITY_LABELS, safe_evidence as liquidi
 
 LABELS = {
     **LIQUIDITY_LABELS,
+    'STUDY_FILTER': '指标未就绪、未满足边界或回头条件，或回归净空间不足',
     'WAIT_CONFIRMATION': '等待连续新报价确认',
     'WAIT_THRESHOLD': '对应方向的可成交价差未到阈值',
     'AMBIGUOUS_THRESHOLD': '两种买卖组合同时到价，等待报价区分',

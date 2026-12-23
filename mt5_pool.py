@@ -22,6 +22,7 @@ from entry_observations import PROCESS_ENTRY_OBSERVATIONS
 from quote_health import PROCESS_QUOTE_HEALTH
 from native_pair import NativePairBroker, NativePairObserver
 import external_closes
+import spread_study
 
 LEGS=('binance','mt5')
 
@@ -364,6 +365,7 @@ class PoolOwner:
         rows=[]
         for edge,ctx in self.contexts.items():
             c=ctx.config;q=quotes.get(edge);s=c['strategy'];key=ctx.engine.key
+            study=spread_study.entry_signal(self.runtime.engine,c,ctx.plan,q,stamp(),observe=observe) if q else None
             for direction in ('forward','reverse'):
                 projected=direction_quote(q,dict(pair=c['pair'],direction=direction)) if q else None
                 threshold=s['entry_spread_usd'] if direction=='forward' else -s.get('entry_lower_usd',-5)
@@ -373,7 +375,7 @@ class PoolOwner:
                 if observe:
                     progress=confirmations.observe(key,s,q,direction,
                         -threshold if direction=='reverse' else threshold,valid=valid,
-                        enabled=enabled and not recovery and self.runtime.engine.state.get('enabled',False))
+                        enabled=enabled and spread_study.allowed(study,direction) and not recovery and self.runtime.engine.state.get('enabled',False))
                 else:
                     progress=confirmations.snapshot(key,max_age_ms=s['max_quote_age_ms']).get(direction,{})
                 code='';reason=''
@@ -383,6 +385,7 @@ class PoolOwner:
                 elif entry_ambiguous(c,q,ctx.engine.active()):code,reason='AMBIGUOUS_THRESHOLD','两种买卖组合同时到价，等待报价区分'
                 elif not reached(s,direction,q['exit'] if direction=='reverse' else q['entry'],
                                  -threshold if direction=='reverse' else threshold):code,reason='WAIT_THRESHOLD','未到独立开仓阈值'
+                elif not spread_study.allowed(study,direction):code,reason='STUDY_FILTER','等待指标边界、回头确认或回归净空间'
                 else:code,reason=self.block_info(ctx,direction)
                 if not reason:
                     active=self.runtime.engine.active()

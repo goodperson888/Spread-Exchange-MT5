@@ -125,6 +125,20 @@ class DefinitionTests(unittest.TestCase):
 
 
 class PoolTests(unittest.TestCase):
+    def test_study_filter_skips_unready_pair_in_execution_and_status(self):
+        import spread_study
+        studies=spread_study.Studies(self.store.path,self.store.path.with_suffix('.json'),lambda p,v:None)
+        self.addCleanup(studies.worker.shutdown)
+        self.r.engine.studies=studies
+        studies.save(pair_key(self.owner.contexts['t1~t3'].config),dict(spread_study.defaults('venues'),mode='filter'))
+        self.r._pool_poll()
+        groups=self.r.engine.active()
+        self.assertEqual(len(groups),1)
+        self.assertEqual([x['id'] for x in groups[0]['pair']['endpoints'].values()],['t1','t2'])
+        self.owner.rank(self.owner.pump.all())
+        row=next(x for x in self.owner.ranking if x['edge']=='t1~t3' and x['direction']=='forward')
+        self.assertEqual(row['reason_code'],'STUDY_FILTER')
+
     def test_unconfirmed_best_score_does_not_starve_confirmed_pair(self):
         self.owner.contexts['t1~t3'].config['strategy']['entry_forward_confirmation_ticks']=5
         self.r._pool_poll()

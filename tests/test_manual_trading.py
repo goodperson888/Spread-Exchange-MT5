@@ -36,6 +36,38 @@ class ManualTradingTests(unittest.TestCase):
     def manual(self,direction='reverse',key='manual-click-00000001'):
         return self.e.manual_open(self.c,self.p,self.q,direction,key,stamp())
 
+    def test_manual_entry_overlaps_independent_checks_then_reads_latest_quote(self):
+        from execution_dispatch import warm_dispatch_pool
+        r=TradingRuntime.__new__(TradingRuntime);r.lock=threading.RLock();r.connected=r.reconciled=True
+        r.config=self.c;r.plan=self.p;self.c['execution']['mode']='live'
+        r.engine=self.e;r.market_wake=threading.Event();r.snapshot=lambda:{}
+        r.config_changed=lambda _:False;r.terminal=Mock();r.binance=Binance()
+        pool=warm_dispatch_pool();self.addCleanup(pool.shutdown);self.e.dispatch_pool=pool
+        rendezvous=threading.Barrier(2,timeout=2);completed=[]
+        def mode():rendezvous.wait();completed.append('mode');return 'one_way'
+        def margin(*args):rendezvous.wait();completed.append('margin');return {'ready':True}
+        r.binance.refresh_position_mode=mode;r._mt5_entry_margin_check=margin
+        def latest():self.assertCountEqual(completed,['mode','margin']);return self.q
+        r._execution_quote=latest;self.e.manual_open=Mock(return_value={'state':'submitted'})
+        body=dict(request_id='manual-test-000001',direction='forward',requested_ms=stamp(),key=pair_key(self.c))
+        with patch('server.load_config',return_value=self.c):
+            r.manual_open(body);self.assertIs(self.e.manual_open.call_args.args[2],self.q)
+            r._mt5_entry_margin_check=lambda *args:dict(ready=False,message='保证金不足')
+            r.binance.refresh_position_mode=lambda:'one_way'
+            with self.assertRaisesRegex(ValueError,'保证金不足'):r.manual_open(body)
+            r.binance.refresh_position_mode=lambda:'hedge'
+            with self.assertRaisesRegex(ValueError,'持仓模式变化'):r.manual_open(body)
+            self.assertFalse(r.reconciled);self.e.manual_open.assert_called_once()
+
+    def test_manual_close_can_use_valid_published_pair_before_next_strategy_tick(self):
+        self.manual();g=self.e.active()[0]
+        r=TradingRuntime.__new__(TradingRuntime);r.lock=threading.RLock();r.config=self.c
+        r.engine=self.e;r.plan=self.p;r.quote=copy.deepcopy(self.q);r.snapshot=lambda:{}
+        for leg in ('binance','mt5'):r.quote[leg]['time_ms']-=60000
+        r.pump=Mock();r.pump.read.return_value=(self.q,2,'')
+        r.close_group(g['id']);self.assertEqual(g['status'],'closed')
+        self.assertEqual(len(self.e.state['orders']),4)
+
     def test_manual_bypasses_signal_confirmation_without_arming_auto(self):
         self.c['strategy'].update(entry_forward_confirmation_ticks=999,entry_reverse_confirmation_ticks=999)
         result=self.manual();g=self.e.active()[0]
@@ -248,6 +280,23 @@ class ModeRuntimeTests(unittest.TestCase):
             self.assertEqual(write.call_args.args[0]['strategy']['control_mode'],mode)
             self.assertEqual(ctx.config['strategy']['control_mode'],mode);self.assertEqual(r.config['strategy']['control_mode'],mode)
         self.assertEqual(r.engine.pause.call_count,3);r.engine.start.assert_not_called()
+
+    def test_study_manual_confirmation_rechecks_quote_and_cannot_bypass_with_old_click(self):
+        r=TradingRuntime.__new__(TradingRuntime);r.lock=threading.RLock();r.connected=True;r.reconciled=True
+        c=config();c['strategy']['control_mode']='manual_entry';r.config=c;r.plan=dict(qty=1,lots=.01)
+        r.engine=Mock();r.engine.state={'recovery':False};r.market_wake=threading.Event();r.snapshot=Mock(return_value={})
+        r._execution_quote=Mock(return_value=quote(c));r.engine.manual_open.return_value={'state':'submitted'}
+        service=r.engine.studies;service.identity.return_value='active';service.records={'active':{'mode':'confirm'}}
+        service.inspect.return_value={'ready':True,'forward':{'matched':True}}
+        body=dict(request_id='study-request-000001',requested_ms=stamp(),direction='forward',key=pair_key(c))
+        with patch('server.load_config',return_value=c):
+            with self.assertRaisesRegex(ValueError,'请先确认'):r.manual_open(body)
+            body['study_confirmed']=True
+            service.inspect.return_value={'ready':False}
+            with self.assertRaisesRegex(ValueError,'未就绪'):r.manual_open(body)
+            r.engine.manual_open.assert_not_called()
+            service.inspect.return_value={'ready':True,'forward':{'matched':True}}
+            r.manual_open(body);r.engine.manual_open.assert_called_once()
 
     def test_pool_manual_uses_explicit_edge_even_when_other_edge_is_ranked_best(self):
         r=TradingRuntime.__new__(TradingRuntime);r.lock=threading.RLock();r.connected=True;r.reconciled=True

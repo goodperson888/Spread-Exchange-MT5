@@ -5,10 +5,11 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import _test_runtime
 from server import TradingRuntime
+from market_push import QuoteEvents
 from trading_config import pair_key
 from trading_store import Store
 from test_trading_engine import config
@@ -105,6 +106,23 @@ class ChartHistoryTests(unittest.TestCase):
                 self.assertEqual([x['entry'] for x in rows],expected)
                 self.assertTrue(all(x['sample_interval_ms']>=60000 for x in rows if x['entry']>1))
                 self.assertTrue(all(x['sample_interval_ms']>=1 for x in rows))
+
+    def test_chart_detail_prefers_uncoalesced_tail_without_replaying_progress_or_other_pairs(self):
+        r=TradingRuntime.__new__(TradingRuntime);r.lock=threading.RLock();r.config=self.c
+        r.store=self.store;r.quote_events=QuoteEvents()
+        self.sample(self.key,self.at,1);self.sample(self.key,self.at+100,99)
+        for dt,extra in [(100,dict(entry=2,exit=3)),(101,dict(entry=17,exit=18)),
+                         (102,dict(kind='execution_progress')),(103,dict(key='other',entry=42,exit=43)),
+                         (104,dict(kind='quote_wait',valid=False)),(105,dict(entry=3,exit=4))]:
+            r.quote_events.publish(dict({'time_ms':self.at+dt,'key':self.key,'binance':{'bid':23}},**extra))
+        result=r.chart_detail(self.at,self.at+104)
+        self.assertEqual(result['key'],self.key)
+        rows=result['samples']
+        self.assertEqual([x.get('entry') for x in rows],[1,2,17,None])
+        self.assertEqual(rows[-1]['kind'],'quote_wait')
+        self.assertFalse(any('binance' in x for x in rows))
+        with patch.object(self.store,'read_samples',side_effect=AssertionError('unexpected disk read')):
+            self.assertEqual([x['entry'] for x in r.chart_detail(self.at+100,self.at+101)['samples']],[2,17])
 
     def test_runtime_does_not_hold_execution_lock_during_chart_database_read(self):
         r=TradingRuntime.__new__(TradingRuntime);r.lock=threading.RLock();r.config=self.c

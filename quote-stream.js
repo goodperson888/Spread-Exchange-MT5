@@ -51,20 +51,31 @@
   }
   // Historical display points have their own budget. A busy live stream must
   // not evict a week/month of archived minutes from the selected window.
+  function combineRows(base,priority) {
+    if(!priority.length)return base;
+    if(!base.length)return priority;
+    const rows=[];let i=0,j=0;
+    while(i<base.length||j<priority.length){
+      if(i===base.length)rows.push(priority[j++]);
+      else if(j===priority.length||base[i].time_ms<priority[j].time_ms)rows.push(base[i++]);
+      else {if(base[i].time_ms===priority[j].time_ms)i++;rows.push(priority[j++]);}
+    }
+    return rows;
+  }
   class ChartBuffer {
     constructor(liveCapacity=30000,historyCapacity=20000) {
       this.live=new QuoteBuffer(liveCapacity);this.historyCapacity=historyCapacity;
-      this.history=new QuoteBuffer(historyCapacity);this.rows=[];
+      this.history=new QuoteBuffer(historyCapacity);this.focus=new QuoteBuffer(20000);this.rows=[];
     }
     merge(samples,since=0,key=null) {
       const live=this.live.merge(samples,since,key),history=this.history.merge([],since,key);
-      const rows=[];let i=0,j=0;
-      while(i<history.length||j<live.length) {
-        if(i===history.length)rows.push(live[j++]);
-        else if(j===live.length||history[i].time_ms<live[j].time_ms)rows.push(history[i++]);
-        else {if(history[i].time_ms===live[j].time_ms)i++;rows.push(live[j++]);}
-      }
-      this.rows=rows;return rows;
+      this.rows=combineRows(combineRows(history,this.focus.merge([],since,key)),live);
+      return this.rows;
+    }
+    replaceFocus(samples,since,key) {
+      this.focus=new QuoteBuffer(20000);
+      this.focus.merge(samples,since,key);
+      return this.merge([],since,key);
     }
     replaceHistory(samples,since,key) {
       this.history=new QuoteBuffer(this.historyCapacity);
@@ -72,12 +83,31 @@
       return this.merge([],since,key);
     }
   }
-  // Fixed UTC buckets keep past representatives stable as the right edge grows.
-  function renderPoints(rows,windowMs,view=null) {
+  // Retain real paired observations, never independent prices stitched into a fake quote.
+  function renderPoints(rows,windowMs,view=null,edges=null) {
     if(rows.length<=6000)return rows;
-    const step=Math.max(1,Math.ceil(windowMs/6000));let previous=null;
-    const liveStart=(rows.at(-1)?.time_ms||0)-60000;
-    return rows.filter(q=>{if(q.time_ms>=liveStart)return true;const localStep=view&&q.time_ms>=view.start&&q.time_ms<=view.end?Math.max(1,Math.ceil((view.end-view.start)/6000)):step;const bucket=Math.floor(q.time_ms/localStep);if(bucket===previous)return false;previous=bucket;return true;});
+    const step=Math.max(1,Math.ceil(windowMs/1200));
+    const zoomStep=view?Math.max(1,Math.ceil((view.end-view.start)/1200)):step;
+    const liveStart=rows.at(-1).time_ms-60000,points=[];
+    for(let i=0;i<rows.length;){
+      const t=rows[i].time_ms;
+      if(t>=liveStart){for(;i<rows.length;i++)points.push(rows[i]);break;}
+      const zoom=view&&t>=view.start&&t<=view.end,width=zoom?zoomStep:step;
+      let stop=Math.min(liveStart,(Math.floor(t/width)+1)*width);
+      if(view&&t<view.start)stop=Math.min(stop,view.start);
+      else if(zoom)stop=Math.min(stop,view.end+1);
+      let lowA=i,highA=i,lowB=i,highB=i,j=i+1;
+      for(;j<rows.length&&rows[j].time_ms<stop;j++){
+        const row=rows[j];
+        if(row.entry<rows[lowA].entry)lowA=j;
+        if(row.entry>rows[highA].entry)highA=j;
+        if(row.exit<rows[lowB].exit)lowB=j;
+        if(row.exit>rows[highB].exit)highB=j;
+      }
+      for(let k=i;k<j;k++)if(k===i||k===j-1||k===lowA||k===highA||k===lowB||k===highB||edges?.has(rows[k]))points.push(rows[k]);
+      i=j;
+    }
+    return points;
   }
   function chartSeries(rows,windowMs,view=null) {
     // Detect holes before display thinning; never draw through invalid quotes.
@@ -85,7 +115,7 @@
     for(let i=1;i<rows.length;i++)if(rows[i].time_ms>rows[i-1].time_ms)intervals.push(rows[i].time_ms-rows[i-1].time_ms);
     intervals.sort((a,b)=>a-b);
     const tolerance=Math.max(10000,Math.min(60000,intervals[Math.floor(intervals.length/2)]||0)*3);
-    const gaps=[],valid=[];let previous=null,invalidStart=null,invalidHealth=null;
+    const gaps=[],valid=[],edges=new Set();let previous=null,invalidStart=null,invalidHealth=null;
     const health=row=>{
       const raw=row?.quote_health;
       if(!raw||!Array.isArray(raw.issues))return null;
@@ -139,15 +169,17 @@
     };
     const cadence=row=>Number.isFinite(row?.sample_interval_ms)?Math.max(0,row.sample_interval_ms):0;
     for(const row of rows) {
-      if(invalidStart===null&&previous&&row.time_ms-previous.time_ms>Math.max(tolerance,3*cadence(previous),3*cadence(row)))
+      if(invalidStart===null&&previous&&row.time_ms-previous.time_ms>Math.max(tolerance,3*cadence(previous),3*cadence(row))){
+        edges.add(previous);edges.add(row);
         gaps.push({start:previous.time_ms,end:row.time_ms,reason:'本机采样缺失'});
+      }
       // Start shading at the first failed observation, never at the last good tick.
       if(row.valid===false) {invalidStart??=row.time_ms;invalidHealth=health(row);continue;}
-      if(invalidStart!==null)finishInvalid(row.time_ms);
+      if(invalidStart!==null){edges.add(previous);edges.add(row);finishInvalid(row.time_ms);}
       valid.push(row);previous=row;
     }
-    if(invalidStart!==null)finishInvalid(rows.at(-1).time_ms,true);
-    const samples=renderPoints(valid,windowMs,view),lines=[];let gapIndex=0;
+    if(invalidStart!==null){edges.add(previous);finishInvalid(rows.at(-1).time_ms,true);}
+    const samples=renderPoints(valid,windowMs,view,edges),lines=[];let gapIndex=0;
     const breakLine=gap=>lines.push({time_ms:gap.start+(gap.reason==='本机采样缺失'?1:0),entry:null,exit:null});
     for(const row of samples) {
       while(gapIndex<gaps.length&&gaps[gapIndex].end<=row.time_ms)breakLine(gaps[gapIndex++]);

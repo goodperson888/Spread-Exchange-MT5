@@ -24,7 +24,7 @@ class LatencyStats:
         'lighter_signer_queue_ms', 'lighter_sign_ms', 'lighter_send_tx_ms', 'lighter_sdk_send_ms',
         'lighter_send_wait_ms', 'lighter_confirmation_wait_ms',
         'intent_journal_ms', 'binance_open_request_ms', 'binance_close_request_ms',
-        'mt5_open_request_ms', 'mt5_close_request_ms', 'confirmation_query_ms',
+        'mt5_open_request_ms', 'mt5_close_request_ms', 'confirmation_lag_ms', 'confirmation_query_ms',
         'pair_open_ms', 'pair_close_ms', 'close_dispatch_gap_ms', 'maintenance_account_ms',
         'maintenance_fx_ms', 'maintenance_funding_ms', 'maintenance_costs_ms'))
 
