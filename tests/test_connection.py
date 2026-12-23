@@ -278,6 +278,16 @@ class HttpTests(unittest.TestCase):
             runtime.chart_reference.assert_called_with(60,runtime.chart.return_value,enabled=False)
             runtime.start.assert_not_called();runtime.pause.assert_not_called()
 
+    def test_chart_local_read_error_does_not_cancel_platform_history(self):
+        import sqlite3
+        with patch.object(server,'TRADING') as runtime:
+            runtime.chart.side_effect=sqlite3.OperationalError('private database path')
+            runtime.chart_reference.return_value={'state':'ready','samples':[{'time_ms':123,'spread':-18}]}
+            code,body=self.request('/api/trading/chart?minutes=10080')
+            self.assertEqual(code,200);self.assertIn('本机历史读取失败',body['local_warning'])
+            self.assertNotIn('private',str(body));self.assertEqual(body['reference']['samples'][0]['spread'],-18)
+            runtime.chart_reference.assert_called_once_with(10080,[],enabled=True)
+
     def test_usd_base_gold_cfd_check_apply_and_quantity_plan(self):
         self.request('/api/config', {'mt5':{'adapter':'native', 'symbol':'xauusdm'},
                                     'strategy':{'mt5_lots':.01}})

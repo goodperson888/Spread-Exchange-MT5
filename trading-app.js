@@ -194,7 +194,7 @@
   let pendingQuotes=[], paintTimer=null, paintFrame=null, plotController=null;
   let latestWait=null,progressState=null,progressRefresh=null;
   let historyDirty=true, historyKey=null, historyLoadedAt=0, historyRevision=0;
-  let referenceHistory=null;
+  let referenceHistory=null,historyWarning='';
   function invalidateHistory(){historyDirty=true;historyRevision++;}
   // Keep the browser-side high-frequency window bounded; longer history comes
   // from the local SQLite chart endpoint and is already downsampled for display.
@@ -842,7 +842,7 @@
     const labels=nativeLabels(last),level=x=>Math.abs(x)<.001?precise(x):n(x);
     card.dataset.sign=net>0?'gain':net<0?'loss':'';
     text('position-net',money(net));
-    text('position-side',field?`${spreadOutlook(field==='exit')} · 平仓看${field==='exit'? '上沿':'下沿'} · ${field==='exit'?labels.buy:labels.sell}`:'方向不同，请选择单组');
+    text('position-side',field?`持仓：${field==='exit'?labels.sell:labels.buy} · ${spreadOutlook(field==='exit')}\n平仓看${field==='exit'? '上沿':'下沿'} · ${field==='exit'?labels.buy:labels.sell}`:'方向不同，请选择单组');
     const levels=[];
     if(field)levels.push(`当前平仓价差 ${level(price)}`);
     if(Number.isFinite(entry))levels.push(`${selected.length>1?'加权':''}开仓价差 ${level(entry)}`);
@@ -975,6 +975,12 @@
   function spreadOutlook(forward) {
     return forward?'↓ 价差下降有利':'↑ 价差上升有利';
   }
+  function zeroOutlook(forward,price) {
+    if(!Number.isFinite(price))return '';
+    if(price===0)return '从 0 出发';
+    const nearer=forward=== (price>0);
+    return (price>0?'正价差':'负价差')+(nearer?'靠近 0':'远离 0');
+  }
   function renderManualControls(pending=false) {
     if(!el('trade-control-mode'))return;
     const state=last?.state||{},mode=last?.control_mode||last?.strategy_runtime?.control_mode||el('control-mode')?.value||'auto';
@@ -998,7 +1004,7 @@
     const peers=(state.groups||[]).filter(g=>g.status!=='closed'&&g.key===q?.key);
     for(const d of ['forward','reverse']) {
       const button=el('manual-open-'+d),allowed=directionMode==='auto'||directionMode===d;
-      button.textContent=d==='forward'?labels.sell:labels.buy;
+      const forward=d==='forward',side=forward?labels.sell:labels.buy;
       const held=peers.some(g=>(g.direction||'forward')!==d);
       const confirmMode=last?.study?.rule?.mode==='confirm';
       const studyWait=confirmMode&&(!last.study.ready||!last.study[d]?.matched||last.study.minute!==Math.floor(Date.now()/60000));
@@ -1006,15 +1012,18 @@
       const hint=el('manual-hint-'+d);
       if(manualEntryRequest) {
         const retry=manualEntryRequest.direction===d;
-        if(retry)button.textContent='核对上次手动开仓结果';
+        button.textContent=retry?'核对上次手动开仓结果':side;
         hint.textContent=retry?'仅查询上次开仓结果，不会重复下单。':'请先核对上次手动开仓结果。';
         continue;
       }
-      const forward=d==='forward';
-      const direction=spreadOutlook(forward);
-      const example=forward?'−19 → −20（离 0 更远），或 19 → 18（离 0 更近）':'−19 → −18（离 0 更近），或 19 → 20（离 0 更远）';
+      const price=fresh&&connected?q[forward?'entry':'exit']:null;
+      const zero=zeroOutlook(forward,price),direction=spreadOutlook(forward);
+      const adding=!held&&peers.some(g=>g.status==='open');
+      const caption=(adding?'加仓 · ':'')+side+'\n'+(held?'已有相反持仓，禁止反向开仓':direction+(zero?' · '+zero:''));
+      if(button.textContent!==caption)button.textContent=caption;
+      const basis=Number.isFinite(price)?'当前开仓报价 '+precise(price)+'（'+zero+'）。':'等待有效开仓报价。';
       const status=reason||(!allowed?'此买卖组合未启用，请修改买卖模式并重新连接':held?'本组合持有相反方向仓位，请先平仓':studyWait?'等待指标就绪并满足入场条件':confirmMode?'点击后需确认，后台将再次核验指标条件。':'按当前报价开一组，不等待自动阈值与连续报价确认。');
-      const description=`${direction}\n例如 ${example}。\n平仓看${forward?'上沿':'下沿'}「${forward?labels.buy:labels.sell}」的可成交价差，净收益还要扣除费用。\n${status}`;
+      const description=`${direction}\n${basis}\n平仓看${forward?'上沿':'下沿'}「${forward?labels.buy:labels.sell}」的可成交价差，净收益还要扣除费用。\n${held?'要退出持仓，请使用下方平仓按钮。':status}`;
       if(hint.textContent!==description)hint.textContent=description;
     }
     const preview=last?.manual_entry_preview,previewNode=el('manual-entry-preview');
@@ -1190,7 +1199,7 @@
     const incomingKey=result.quote?.key;
     if(incomingKey&&incomingKey!==historyKey){
       cancelDetails(true);
-      referenceHistory=null;
+      referenceHistory=null;historyWarning='';
       historyKey=incomingKey;invalidateHistory();
       chartSamples=quoteBuffer?quoteBuffer.merge([],windowStart(),incomingKey):[];
     }
@@ -1539,7 +1548,7 @@
   });
   window.addEventListener('gold-pair-activated',()=>{
     cancelDetails(true);
-    latestLive=null;latestWait=null;historyKey=null;referenceHistory=null;chartSamples=[];pendingQuotes=[];invalidateHistory();
+    latestLive=null;latestWait=null;historyKey=null;referenceHistory=null;historyWarning='';chartSamples=[];pendingQuotes=[];invalidateHistory();
     window.GoldPairStudy?.load(null);
     if(stream){stream.close();stream=null;}startStream();status();
   });
@@ -1629,21 +1638,31 @@
     const generation=++plotGeneration;
     const revision=historyRevision;
     const requestedKey=last?.quote?.key;
+    const minutes=chartMinutes();
+    const enabled=el('chart-reference-enabled').checked!==false;
+    if(!referenceHistory){
+      referenceHistory={state:'reading',message:'正在读取最近 '+durationLabel(minutes)+'的本机记录'+(enabled?'并检查需要补取的历史…':'…')};
+      text('chart-reference-status',referenceHistory.message);
+    }
     plotController?.abort();
     const controller=new AbortController();plotController=controller;
     try {
-      const minutes=chartMinutes();
-      const r=await request('/api/trading/chart?minutes='+minutes+(el('chart-reference-enabled').checked===false?'&reference=0':''),undefined,controller);
+      const r=await request('/api/trading/chart?minutes='+minutes+(enabled?'':'&reference=0'),undefined,controller);
       if(document.hidden||generation!==plotGeneration||requestedKey!==last?.quote?.key||minutes!==chartMinutes())return;
       // Include ticks received during the history request even before the next animation frame.
       flushQuotes();
-      chartSamples=quoteBuffer?quoteBuffer.replaceHistory(r.samples||[],windowStart(),last?.quote?.key):(r.samples||[]);
-      referenceHistory=r.reference||null;
+      historyWarning=r.local_warning||'';
+      if(!historyWarning)chartSamples=quoteBuffer?quoteBuffer.replaceHistory(r.samples||[],windowStart(),last?.quote?.key):(r.samples||[]);
+      referenceHistory=r.reference||{state:'error',message:enabled?'未收到历史参考状态，稍后自动重试。':'历史参考补取已关闭。'};
       window.GoldPairStudy?.reference(referenceHistory);
-      historyDirty=revision!==historyRevision||['loading','queued'].includes(referenceHistory?.state);historyLoadedAt=Date.now();
+      historyDirty=revision!==historyRevision||['loading','queued'].includes(referenceHistory.state);historyLoadedAt=Date.now();
       drawChart(chartSamples);
     } catch(error) {
-      if(generation===plotGeneration&&!document.hidden)throw error;
+      if(generation!==plotGeneration||document.hidden||requestedKey!==last?.quote?.key||minutes!==chartMinutes())return;
+      historyDirty=true;historyLoadedAt=Date.now();
+      historyWarning='最近 '+durationLabel(minutes)+'图表历史'+(error.requestTimedOut?'读取超时':'加载失败：'+error.message)+'，将自动重试。';
+      if(referenceHistory?.state==='reading')referenceHistory=null;
+      text('chart-reference-status',historyWarning,true);
     } finally {if(plotController===controller)plotController=null;}
   }
   function nativeChartView() {
@@ -1880,7 +1899,7 @@
     if(closing&&position?.field===closing){
       const label=scoped.length>1?'加权开仓':'实际开仓';
       addLevel(closing,position.entry,label,label,'#99620b','insideStartTop','dotted');
-      addLevel(closing,position.even,'动态保本','保本约','#515d75','insideEndBottom');
+      addLevel(closing,position.even,'动态保本','保本约','#515d75',closing==='entry'?'insideEndTop':'insideEndBottom');
     }
     for(const g of scoped){
       const value=window.GoldPairQuotes.positionTarget(g,open),field=reverse(g)?'entry':'exit';
@@ -1924,7 +1943,8 @@
       if(Number.isFinite(m.recheck_ms))detail.push(`复查耗时 ${n(m.recheck_ms)} ms`);
       deferred.push({name:'#'+g.id,value:[m.time_ms,canonical(g,m.signal_spread)],detail:detail.join(' · ')});
     }
-    const opened=[],attempted=[],unconfirmed=[];
+    const opened=[],pastEntries=[],attempted=[],unconfirmed=[];
+    const tradeTooltip={trigger:'item',confine:true,formatter:p=>escape(dateTime(p.value[0]))+' · '+escape(p.data.name)+'<br>'+escape(p.data.detail).split(' · ').join('<br>')};
     for(const g of groups.filter(g=>!g.imported)) {
       const orders=openingOrders.get(g.id)||[];
       const fullLeg=leg=>orders.some(o=>o.leg===leg&&o.result?.status==='done'&&
@@ -1935,14 +1955,35 @@
       const hasConfirmation=Number.isFinite(confirmedAt)&&confirmedAt>0;
       const confirmed=hasConfirmation||g.status==='open'||fullLeg('binance')&&fullLeg('mt5');
       const at=hasConfirmation?confirmedAt:g.opened_ms;
-      const value=canonical(g,g.entry);
+      const value=Number.isFinite(g.entry)?canonical(g,g.entry):null;
       if(!(at>=firstTime&&at<=lastTime&&Number.isFinite(value)))continue;
       const pending=!confirmed&&g.status!=='closed'&&
         (orders.some(o=>o.result?.status!=='done')||['opening','unwinding','attention'].includes(g.status));
-      const detail=confirmed?'双边成交已确认':pending?'开仓待确认或双边尚未配平，不代表开仓成功':'仅触发过开仓，未确认双边成交';
-      (confirmed?opened:pending?unconfirmed:attempted).push({name:'#'+g.id,value:[at,value],detail});
+      const point={name:'#'+g.id,value:[at,value]};
+      if(!confirmed){
+        point.detail=pending?'开仓待确认或双边尚未配平，不代表开仓成功':'仅触发过开仓，未确认双边成交';
+        (pending?unconfirmed:attempted).push(point);
+        continue;
+      }
+      const historical=g.status==='closed',buy=reverse(g);
+      const detail=[historical?'已平仓组的开仓':g.status==='open'?'当前持仓':'双边开仓已确认',buy?view.labels.buy:view.labels.sell,
+        '实际开仓价差 '+precise(value),spreadOutlook(!buy)];
+      if(Number.isFinite(g.entry_signal))detail.push('触发价差 '+precise(canonical(g,g.entry_signal)));
+      detail.push('按双腿成交均价标记，可能偏离采样曲线');
+      point.detail=detail.join(' · ');
+      if(!historical){
+        point.symbolRotate=buy?0:180;
+        if(scoped.length===1&&scoped[0].id===g.id)point.label={show:true,position:buy?'bottom':'top',
+          formatter:'持仓 '+precise(value),color:'#714706',backgroundColor:'rgba(255,255,255,.92)',padding:[2,4]};
+      }
+      (historical?pastEntries:opened).push(point);
     }
-    const closed=groups.filter(g=>!g.flat_archive&&g.closed_ms>=firstTime&&g.closed_ms<=lastTime).map(g=>({name:'#'+g.id,value:[g.closed_ms,Number.isFinite(g.exit)?canonical(g,g.exit):nearest(g.closed_ms,'exit')?.[1]]})).filter(x=>Number.isFinite(x.value[1]));
+    const closed=groups.filter(g=>!g.flat_archive&&g.closed_ms>=firstTime&&g.closed_ms<=lastTime).map(g=>{
+      const buy=reverse(g),recorded=Number.isFinite(g.exit);
+      const value=recorded?canonical(g,g.exit):nearest(g.closed_ms,buy?'entry':'exit')?.[1];
+      return {name:'#'+g.id,value:[g.closed_ms,value],detail:'平仓记录 · '+(buy?view.labels.sell:view.labels.buy)+
+        (recorded?' · 记录价差 ':' · 附近报价参考 ')+precise(value)};
+    }).filter(x=>Number.isFinite(x.value[1]));
     const live=latestLive&&last?.quote&&latestLive.key===last.quote.key&&latestLive.time_ms>last.quote.time_ms?latestLive:last?.quote;
     const latest=live&&live.key===last?.quote?.key?live:rawSamples.at(-1);
     const effective=last?.connected?last.strategy_runtime?.entry_spread_usd:null;
@@ -1976,11 +2017,12 @@
     el('chart-empty').classList.toggle('is-hidden',samples.length>0||referenceLines.length>0);
     const referenceStats=referenceHistory?.stats;
     const intervalLabel=referenceHistory?.period==='H1'?'1 小时收盘价':referenceHistory?.period?referenceHistory.period.slice(1)+' 分钟收盘价':'';
-    const referenceMessage=referenceHistory?.message||'本机数据不足时，连接后自动补取历史参考。';
+    const referenceMessage=[historyWarning,referenceHistory?.message].filter(Boolean).join(' ')||
+      (last?.connected?'等待历史参考请求…':'连接后自动检查并补取历史参考。');
     text('chart-reference-status',referenceMessage+(referenceStats?` ${intervalLabel} · ${referenceStats.count} 根已配对 K 线 · 覆盖 ${dateTime(referenceHistory.coverage_start)} 至 ${dateTime(referenceHistory.coverage_end)}。`:'')+
       (referenceHistory?.source?` 来源：${referenceHistory.source}。`:'')+
       (referenceHistory?.fx&&referenceHistory.source?.includes('汇率')?` 使用当前参考汇率 ${referenceHistory.fx}，未还原历史汇率。`:'')+
-      (referenceHistory?.cache_warning?' '+referenceHistory.cache_warning:''),referenceHistory?.state==='error'||Boolean(referenceHistory?.cache_warning));
+      (referenceHistory?.cache_warning?' '+referenceHistory.cache_warning:''),Boolean(historyWarning)||referenceHistory?.state==='error'||Boolean(referenceHistory?.cache_warning));
     el('chart-reference-stats').textContent=referenceStats?`历史收盘参考区间：${n(referenceStats.minimum)} ～ ${n(referenceStats.maximum)} · 中位数 ${n(referenceStats.median)} · 中间 80% 区间 ${n(referenceStats.p10)} ～ ${n(referenceStats.p90)}。仅基于已配对采样，不代表真实最高／最低或可成交范围，不含手续费及收益。`:'';
     el('chart-coverage').textContent=samples.length?`本机可成交价差 ${samples.length.toLocaleString('zh-CN')} 个绘图点 · ${new Date(samples[0].time_ms).toLocaleString()} 至 ${new Date(samples.at(-1).time_ms).toLocaleString()} · 高频记录保留 24 小时，更早按分钟归档保留 30 天；历史保存在本机数据目录。`:'尚无本机历史；连接后开始记录真实 Bid/Ask 可成交价差，历史会保存到本机数据目录。';
     const windowLabel=durationLabel(windowMinutes);
@@ -2024,8 +2066,8 @@
       {name:'可成交价差带',data:bandLow},{name:'可成交价差带',data:bandHigh},{name:'中间价差（参考）',data:middleData,marks:midpointMarks},
       {name:dynamicNames.entry,data:dynamicEntryReference},{name:dynamicNames.upper,data:dynamicEntryThreshold},
       {name:dynamicNames.exit,data:dynamicExitReference},{name:dynamicNames.lower,data:dynamicExitThreshold},
-      {name:'历史参考（收盘价，点线）',data:referenceLines},{name:'双边开仓已确认',data:opened,line:false},
-      {name:'触线未开仓',data:missed,line:false},{name:'开仓触发／未完成',data:attempted,line:false},{name:'开仓待确认／未配平',data:unconfirmed,line:false},{name:'止盈触发后暂缓',data:deferred,line:false},{name:'策略平仓',data:closed,line:false}];
+      {name:'历史参考（收盘价，点线）',data:referenceLines},{name:'持仓开仓点',data:opened,line:false},{name:'已平仓组的开仓',data:pastEntries,line:false},
+      {name:'触线未开仓',data:missed,line:false},{name:'开仓触发／未完成',data:attempted,line:false},{name:'开仓待确认／未配平',data:unconfirmed,line:false},{name:'止盈触发后暂缓',data:deferred,line:false},{name:'平仓记录',data:closed,line:false}];
     const visibleMarks=scaleLines.filter(s=>previousLegendSelection?.[s.name]!==false).flatMap(s=>s.marks||[]).filter(m=>Number.isFinite(m.yAxis));
     const visibleBounds=visibleMarks.map(m=>m.yAxis);
     const zoomScale=zoomed?window.GoldPairQuotes?.chartAxisScale?.(scaleLines,chartView,previousLegendSelection):null;
@@ -2070,7 +2112,7 @@
       const at=Number(point.axisValue??point.value?.[0]);
       let body=originalTooltip?originalTooltip(params):escape(dateTime(at))+'<br>'+items.map(p=>
         escape(p.seriesName)+'：'+chartValue(p.value?.[1])).join('<br>');
-      for(const p of items)if(['open','open-attempt','open-unconfirmed','missed-touch','exit-deferred'].includes(p.seriesId)&&p.data?.detail)
+      for(const p of items)if(['open','past-open','close','open-attempt','open-unconfirmed','missed-touch','exit-deferred'].includes(p.seriesId)&&p.data?.detail)
         body+='<br>'+escape(p.data.name)+'：'+escape(p.data.detail);
       const gap=gaps.find(g=>(g.reason==='本机采样缺失'?g.start<at:g.start<=at)&&(at<g.end||(g.open&&at===g.end)));
       if(!gap)return body;
@@ -2078,7 +2120,7 @@
         (Number.isFinite(gap.quote_health?.checked_ms)?'<br>最近无效采样：'+escape(dateTime(gap.quote_health.checked_ms)):'');
     };
     const dynamicLegendNames=[...(hasDynamicEntry?[dynamicNames.entry,dynamicNames.upper]:[]),...(hasDynamicExit?[dynamicNames.exit,dynamicNames.lower]:[])];
-    const legendNames=[...(midpoint?['中间价差（参考）','可成交价差带']:[]),...(showEntry?[entryName]:[]),...(showExit?[exitName]:[]),...dynamicLegendNames,...studyLines.map(x=>x.name),...(referenceLines.length?['历史参考（收盘价，点线）']:[]),...(opened.length?['双边开仓已确认']:[]),...(missed.length?['触线未开仓']:[]),...(attempted.length?['开仓触发／未完成']:[]),...(unconfirmed.length?['开仓待确认／未配平']:[]),...(deferred.length?['止盈触发后暂缓']:[]),...(closed.length?['策略平仓']:[])];
+    const legendNames=[...(midpoint?['中间价差（参考）','可成交价差带']:[]),...(showEntry?[entryName]:[]),...(showExit?[exitName]:[]),...dynamicLegendNames,...studyLines.map(x=>x.name),...(referenceLines.length?['历史参考（收盘价，点线）']:[]),...(opened.length?['持仓开仓点']:[]),...(pastEntries.length?['已平仓组的开仓']:[]),...(missed.length?['触线未开仓']:[]),...(attempted.length?['开仓触发／未完成']:[]),...(unconfirmed.length?['开仓待确认／未配平']:[]),...(deferred.length?['止盈触发后暂缓']:[]),...(closed.length?['平仓记录']:[])];
     if(midpoint&&closing)legendNames.unshift(view.names[closing]);
     const legend={top:5,type:'scroll',data:legendNames.map(name=>name==='可成交价差带'?{name,icon:'roundRect',itemStyle:{color:'#cbdfe9',opacity:1},lineStyle:{opacity:0}}:name)};
     // notMerge rebuilds the legend on every tick. Anchor by name because
@@ -2112,13 +2154,14 @@
       {id:'reference',name:'历史参考（收盘价，点线）',type:'line',showSymbol:false,connectNulls:false,data:referenceLines,itemStyle:{color:'#8063a8'},lineStyle:{width:1.5,type:'dotted'},z:1},
       ...(singleReferences.length?[{id:'reference-single',name:'历史参考（收盘价，点线）',type:'scatter',symbolSize:5,
         silent:true,tooltip:{show:false},data:singleReferences,itemStyle:{color:'#8063a8'}}]:[]),
-      {id:'open',name:'双边开仓已确认',type:'scatter',symbol:'triangle',symbolSize:12,itemStyle:{color:'#15856b'},data:opened},
+      {id:'open',name:'持仓开仓点',type:'scatter',symbol:'triangle',symbolSize:16,z:9,itemStyle:{color:'#a86408',opacity:1,borderColor:'#fff',borderWidth:1.5},data:opened,tooltip:tradeTooltip},
+      {id:'past-open',name:'已平仓组的开仓',type:'scatter',symbol:'circle',symbolSize:9,z:6,itemStyle:{color:'#66758a',borderColor:'#fff',borderWidth:1},data:pastEntries,tooltip:tradeTooltip},
       {id:'missed-touch',name:'触线未开仓',type:'scatter',symbol:'circle',symbolSize:9,itemStyle:{color:'#d99a22',borderColor:'#fff',borderWidth:1},data:missed},
       {id:'open-attempt',name:'开仓触发／未完成',type:'scatter',symbol:'emptyCircle',symbolSize:12,itemStyle:{color:'#be4040'},data:attempted},
       {id:'open-unconfirmed',name:'开仓待确认／未配平',type:'scatter',symbol:'emptyRect',symbolSize:12,itemStyle:{color:'#c48b2b'},data:unconfirmed},
       {id:'exit-deferred',name:'止盈触发后暂缓',type:'scatter',symbol:'triangle',symbolRotate:180,symbolSize:14,z:6,itemStyle:{color:'#e77314',borderColor:'#fff',borderWidth:1},data:deferred,
         tooltip:{trigger:'item',confine:true,formatter:p=>escape(dateTime(p.value[0]))+'<br>止盈触发后暂缓 '+escape(p.data.name)+'<br>'+escape(p.data.detail).split(' · ').join('<br>')}},
-      {id:'close',name:'策略平仓',type:'scatter',symbol:'diamond',symbolSize:12,itemStyle:{color:'#2862a6'},data:closed}
+      {id:'close',name:'平仓记录',type:'scatter',symbol:'diamond',symbolSize:11,z:7,itemStyle:{color:'#2862a6'},data:closed,tooltip:tradeTooltip}
     ]},{notMerge:true,lazyUpdate:true});
   }
   async function status(withChart=true) {
@@ -2224,11 +2267,10 @@
   async function reloadChart(){
     clearChartHover();
     cancelDetails();replayNote='';
-    resetChartZoom=true;chartView=null;referenceHistory=null;invalidateHistory();
+    resetChartZoom=true;chartView=null;referenceHistory=null;historyWarning='';invalidateHistory();
     window.GoldPairStudy?.reference(null);
     if(chart)paintSoon();
-    try {await plot();}
-    catch(error){text('chart-gaps','图表历史加载失败：'+error.message,true);}
+    await plot();
   }
   el('chart-reference-enabled').onchange=reloadChart;
   el('chart-focus').onchange=()=>{clearChartHover();resetChartZoom=true;renderClosePreview();drawChart(chartSamples);};

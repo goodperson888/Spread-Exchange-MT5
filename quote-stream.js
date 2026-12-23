@@ -5,6 +5,8 @@
   function sameChartMarket(a,b) {
     if(a===b)return true;
     const left=String(a||'').split('|'),right=String(b||'').split('|');
+    if(left.length===12&&right.length===12&&left[0]==='lighter'&&right[0]==='lighter')
+      return left.every((value,i)=>i===7||value===right[i]);
     if(left.length===10&&right.length===10&&left[0]==='mt5_mt5'&&right[0]==='mt5_mt5')
       return left.every((value,i)=>i===3||value===right[i]);
     return left.length===9&&right.length===9&&left.every((value,i)=>i===4||value===right[i]);

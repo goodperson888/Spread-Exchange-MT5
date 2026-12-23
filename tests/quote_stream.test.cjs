@@ -45,6 +45,14 @@ test('reference lines preserve gaps, yield to local quotes and never change exec
  assert.deepEqual(referenceSeries(reference,[{...local[0],valid:false}],100000),[[120000,11],[180000,null],[240000,12]]);
  assert.deepEqual(referenceSeries(null,local,0),[]);
 });
+test('Lighter chart accepts an executable relocation only for the same market and accounts',()=>{
+ const key='lighter|123|3|live|main|PAXG|native|C:/old.exe|1001|broker|XAUUSD|42';
+ const moved=key.replace('C:/old.exe','D:/new.exe');
+ assert.ok(sameChartMarket(key,moved));
+ for(const i of [1,2,3,4,5,6,8,9,10,11]){
+  const parts=moved.split('|');parts[i]+='-other';assert.equal(sameChartMarket(key,parts.join('|')),false);
+ }
+});
 test('same terminal pair chart keeps identity and both symbols isolated on relocation',()=>{
  const key='mt5_mt5|live|native|C:/old.exe|123|broker|GOLD-FUT|GOLD-SPOT|42|p1';
  assert.equal(sameChartMarket(key,key.replace('C:/old.exe','D:/new.exe')),true);

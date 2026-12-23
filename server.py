@@ -15,6 +15,7 @@ import sys
 import tempfile
 import secrets
 import socket
+import sqlite3
 from decimal import Decimal
 import threading
 import time
@@ -2236,9 +2237,18 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 self.send_json({'ok': False, 'error': 'minutes 参数无效'}, 400)
                 return
-            samples=TRADING.chart(now_ms() - minutes * 60000)
-            reference=TRADING.chart_reference(minutes,samples,enabled='reference=0' not in query.split('&'))
-            self.send_json({'ok': True, 'samples': samples,'reference':reference})
+            # A local read failure must not block the independent platform
+            # history worker. The browser keeps prior local rows in this case.
+            warning=''
+            try:samples=TRADING.chart(now_ms() - minutes * 60000)
+            except (sqlite3.Error,OSError,ValueError):
+                samples=[]
+                warning='本机历史读取失败，保留已有曲线并自动重试。'
+            try:
+                reference=TRADING.chart_reference(minutes,samples,enabled='reference=0' not in query.split('&'))
+            except (ValueError,TypeError,KeyError,RuntimeError,OSError) as exc:
+                reference=dict(state='error',samples=[],message='历史参考请求失败（'+type(exc).__name__+'），请检查当前组合；约 1 分钟后自动重试。')
+            self.send_json({'ok':True,'samples':samples,'reference':reference,'local_warning':warning})
             return
         self.send_json({"ok": False, "error": "未找到"}, 404)
 

@@ -294,7 +294,7 @@ def fetch_bars(config,period,start,end,cancel):
                 if len(short)>MAX_POINTS: raise ValueError('历史 K 线超过显示上限')
             if cursor<end and len(page)==PAGE_SIZE: raise ValueError('历史分页超过单次上限')
         check()
-        diagnostics['stage']='align'
+        diagnostics.update(stage='align',short_bars=len(short),long_bars=len(long))
         if native_pair(config):
             rows=align_bars(short,long,start+offset,end+offset,interval)
             # Two symbols on one server share raw bar times.
@@ -406,7 +406,8 @@ class ReferenceHistory:
                 entry=dict(state='idle',rows=[],updated_at=0)
                 self.entries[key]=entry
             if not self.stopped and entry['state'] not in ('loading','queued'):
-                retry=entry['state']=='error' or entry.get('diagnostics',{}).get('history_cached')
+                retry=(entry['state']=='error' or entry.get('diagnostics',{}).get('history_cached')
+                       or (entry['state']=='ready' and not entry['rows']))
                 elapsed=time.monotonic()-entry['updated_at']
                 new_gap=missing[-1]>=entry.get('checked_end',end)
                 stale=not entry['updated_at'] or elapsed>=(60 if retry or new_gap else CACHE_TTL)
@@ -450,12 +451,22 @@ class ReferenceHistory:
             else:
                 message+=f" 两腿原始 K 线按同一服务器时间配对；横轴按本次共同偏移 {hours:+g} 小时换算，仅供参考，历史夏令时未校准。"
         if not connected: message='未连接；保留已缓存的历史参考，不发起平台请求。'
-        if state=='ready' and not values: message='平台未返回可按同一时间配对的完整 K 线，保留空缺。'
+        if state=='ready' and not values:
+            message='平台未返回可按同一时间配对的完整 K 线，保留空缺。'
+            if connected and not rows:message+='约 1 分钟后自动重试。'
+        if state=='ready' and 'short_bars' in diagnostics and 'long_bars' in diagnostics:
+            left,right=(('MT5 A','MT5 B') if native_pair(config) else
+                        ('Lighter' if config.get('pair',{}).get('exchange')=='lighter' else '币安','MT5'))
+            message+=f" 最近一次读取：{left} {diagnostics['short_bars']} 根，{right} {diagnostics['long_bars']} 根。"
         if state=='ready' and connected and diagnostics.get('history_clock_adjustment_ms'):
             delta=diagnostics['history_clock_adjustment_ms']/1000
             message+=f' 历史校验已自动补偿 {delta:+.1f} 秒（扣除时区后 MT5 相对本机），不影响实盘校验。'
         unmatched=len(set(missing)-{v['time_ms'] for v in values})
-        if connected and state=='error':message+='。约 1 分钟后自动重试。'
+        if connected and state=='error':
+            stage={'initialize':'连接终端','clock':'核对报价时间','rates':'读取 MT5 历史',
+                   'exchange':'读取交易所历史','align':'配对双边时间'}.get(diagnostics.get('stage'))
+            if stage:message+=f'（{stage}）'
+            message+='。约 1 分钟后自动重试。'
         if state=='ready' and unmatched:
             message+=f' {unmatched} 个完整周期无配对数据（可能休市或历史不足），不跨缺口连线。'
         preview={}
@@ -534,7 +545,9 @@ class ReferenceHistory:
             try:
                 interval=PERIODS[period]
                 rows=self._read_cache(key,start,end,interval)
-                if rows is not None and allow_fetch and missing[-1]>=rows.checked_end: rows=None
+                # The first MT5 history read may return no bars while the
+                # terminal synchronizes. An empty cache must not mask a retry.
+                if allow_fetch and (not rows or missing[-1]>=rows.checked_end):rows=None
                 from_cache=rows is not None
                 if rows is None and not allow_fetch:
                     with self.lock: self.entries[key].update(state='idle',cache_checked=True)

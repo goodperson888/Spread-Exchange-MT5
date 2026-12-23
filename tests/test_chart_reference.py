@@ -160,6 +160,27 @@ class ReferenceTests(unittest.TestCase):
         self.assertEqual(r['state'],'ready');self.assertEqual(len(r['samples']),3)
         self.assertIn('未写入',r['cache_warning'])
 
+    def test_week_empty_mt5_response_retries_without_reusing_empty_disk_cache(self):
+        from test_exchange_venues import lighter_config
+        self.c=lighter_config();self.c['symbol']=self.c['pair']['short_symbol']='PAXG'
+        self.c['mt5'].update(adapter='native',symbol='XAUUSD')
+        end=self.now//300000*300000
+        local=[dict(time_ms=t,entry=-17,exit=-16) for t in range(end-86400000,end,300000)]
+        def fetch(c,period,start,stop,cancel):
+            self.assertEqual(period,'M5');self.assertEqual(stop,end-86400000)
+            rows=[dict(time_ms=t,short_close=3482,long_close=3500) for t in range(start,stop,300000)]
+            available=rows if self.fetch.call_count>1 else []
+            return HistoryRows(available,dict(stage='complete',short_bars=len(rows),long_bars=len(available)))
+        self.fetch.side_effect=fetch
+        first=self.result(10080,local)
+        self.assertIn('MT5 0 根',first['message']);self.assertIn('自动重试',first['message'])
+        self.result(10080,local);self.assertEqual(self.fetch.call_count,1)
+        next(iter(self.svc.entries.values()))['updated_at']-=61
+        ready=self.result(10080,local)
+        self.assertEqual(self.fetch.call_count,2);self.assertEqual(len(ready['samples']),1727)
+        self.assertEqual(ready['unpaired_count'],0);self.assertEqual(ready['period'],'M5')
+        self.assertIn('Lighter 1727 根',ready['message'])
+
     def test_background_failure_is_reported_and_backed_off(self):
         self.fetch.side_effect=ValueError('history unavailable')
         r=self.result();self.assertEqual(r['state'],'error')

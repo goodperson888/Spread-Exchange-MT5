@@ -122,9 +122,44 @@ test('manual entry sends selected platforms key and direction without arming aut
   body=value;return {...snapshot,manual_entry:{state:'submitted',message:'已提交原订单'}};
  }});await f.refresh();await f.el('manual-open-reverse').onclick();
  assert.equal(body.key,'light-pair');assert.equal(body.direction,'reverse');
+ assert.match(f.el('manual-open-reverse').textContent,/负价差靠近 0/);
+ assert.match(f.el('manual-open-forward').textContent,/负价差远离 0/);
  assert.ok(body.request_id.length>=16);assert.ok(body.requested_ms>0);
  assert.equal(f.calls.filter(c=>c.method==='POST').length,1);
  assert.match(f.el('manual-trade-result').textContent,/原订单/);
+});
+
+test('GC buy opens long spread, locks the opposing entry and keeps historical fills distinct',async()=>{
+ const s=manualSnapshot(),q=s.quote,now=q.time_ms;
+ const pair=s.pair=q.pair={type:'mt5_mt5',short_symbol:'GC',long_symbol:'XAUUSD.s'};
+ const leg_contracts={binance:100,mt5:100};s.plan={lots:.04,qty:.04,leg_contracts};
+ Object.assign(q,{entry:13.73,exit:14.30});Object.assign(q.binance,{bid:4014,ask:4014.30});Object.assign(q.mt5,{bid:4000,ask:4000.27});
+ const group={key:q.key,pair,id:'GC-buy',direction:'reverse',status:'open',entry:-14.30,entry_signal:-14.28,
+   opened_ms:now-500,execution_open:{confirmed_ms:now-300},leg_contracts,lots:.04,qty:.04,costs:{},
+   parameters:{target_mode:'contraction',take_contraction_usd:.6},valuation:{net:-2.88,remaining:{binance:.04,mt5:.04}}};
+ const f=pageFixture(false,{'/api/trading/status':()=>s,'/api/trading/chart?minutes=60':()=>({samples:[{...q,time_ms:now-3000},q]}),
+  '/api/trading/manual-open':body=>{
+   assert.equal(body.direction,'reverse');
+   s.state.groups=[group,{...group,id:'old',status:'closed',entry:-14.09,opened_ms:now-2100,execution_open:{confirmed_ms:now-2000},closed_ms:now-1200}];
+   return s;
+  }});
+ f.el('chart-window').value='60';f.el('chart-focus').value='both';await f.refresh();
+ const sell=f.el('manual-open-forward'),buy=f.el('manual-open-reverse');
+ assert.match(sell.textContent,/卖 GC.*买 XAUUSD.s\s+↓ 价差下降有利 · 正价差靠近 0/);
+ assert.match(buy.textContent,/买 GC.*卖 XAUUSD.s\s+↑ 价差上升有利 · 正价差远离 0/);
+ assert.doesNotMatch(f.el('manual-hint-reverse').textContent,/靠近|更近/);
+ await buy.onclick();await f.refresh();
+ assert.equal(sell.disabled,true);assert.match(sell.textContent,/已有相反持仓/);
+ assert.equal(buy.disabled,false);assert.match(buy.textContent,/加仓 · 买 GC/);
+ assert.match(f.el('position-side').textContent,/持仓：买 GC.*价差上升有利\s+平仓看下沿/);
+ assert.match(f.el('position-levels').textContent,/当前平仓价差 13.73\s+开仓价差 14.3\s+保本约 14.45 · 再升 0.72/);
+ const series=id=>f.charts.at(-1).series.find(x=>x.id===id);
+ const point=series('open').data[0];assert.deepEqual(Array.from(point.value),[now-300,14.3]);
+ assert.equal(point.symbolRotate,0);assert.match(point.label.formatter,/持仓 14.3/);
+ assert.match(series('open').tooltip.formatter({data:point,value:point.value}),/#GC-buy.*买 GC.*实际开仓价差 14.3.*触发价差 14.28/);
+ assert.equal(series('past-open').data[0].value[1],14.09);
+ assert.equal(series('close').data[0].value[1],13.73);assert.match(series('close').data[0].detail,/附近报价参考/);
+ assert.equal(f.calls.filter(c=>c.method==='POST').length,1);
 });
 
 test('manual entry preview shows signed VWAP capacity and timeout risk without sending requests',async()=>{
@@ -752,9 +787,11 @@ test('opening markers distinguish trigger and unknown orders from confirmed dual
    '/api/trading/chart?minutes=60':()=>({samples:[{...snapshot.quote,time_ms:now-2000},snapshot.quote]})});
  f.el('chart-window').value='60';await f.refresh();
  const chart=f.charts.at(-1),series=id=>chart.series.find(s=>s.id===id);
- assert.deepEqual(Array.from(series('open').data,x=>x.name).sort(),['#confirmed','#filled','#legacy']);
+ assert.deepEqual(Array.from(series('open').data,x=>x.name),['#legacy']);
+ assert.deepEqual(Array.from(series('past-open').data,x=>x.name).sort(),['#confirmed','#filled']);
+ assert.equal(series('past-open').symbol,'circle');
  assert.equal(series('open').symbol,'triangle');
- assert.equal(series('open').data.find(x=>x.name==='#confirmed').value[0],now-500);
+ assert.equal(series('past-open').data.find(x=>x.name==='#confirmed').value[0],now-500);
  assert.deepEqual(Array.from(series('open-attempt').data,x=>x.name).sort(),['#failed','#invalid-confirmation','#partial','#zero']);
  assert.deepEqual(Array.from(series('open-unconfirmed').data,x=>x.name).sort(),['#recovery','#waiting<img>']);
  assert.equal(series('open-unconfirmed').symbol,'emptyRect');
@@ -1662,6 +1699,26 @@ test('historical reference stays separate from executable prices and order decis
  assert.ok(!f.el('spread-stats').innerHTML.includes('500'));
  assert.match(f.el('chart-reference-stats').textContent,/历史收盘参考区间.*500/);
  assert.match(f.el('chart-reference-status').textContent,/MT5 双品种收盘价/);
+ assert.ok(f.calls.every(c=>c.method==='GET'));
+});
+
+test('seven-day history error survives live repaints and recovers automatically alongside local rows',async()=>{
+ const now=Date.now(),day=86400000;
+ let fail=true;
+ const f=pageFixture(false,{'/api/trading/chart?minutes=10080':()=>{
+  if(fail)throw Error('本机连接中断');
+  return {samples:[{time_ms:now-day/2,entry:-17,exit:-16}],reference:{state:'ready',period:'M5',interval_ms:300000,
+   message:'已补取双边参考',samples:[{time_ms:now-6*day,spread:-19},{time_ms:now-6*day+300000,spread:-18}]}};
+ }});
+ f.el('chart-window').value='10080';await f.el('chart-window').onchange();
+ f.paint();f.el('chart-focus').onchange();
+ assert.match(f.el('chart-reference-status').textContent,/7 天.*本机连接中断.*自动重试/);
+ fail=false;await f.refresh();
+ assert.match(f.el('chart-reference-status').textContent,/已补取双边参考/);
+ assert.doesNotMatch(f.el('chart-reference-status').textContent,/连接中断/);
+ const series=f.charts.at(-1).series;
+ assert.equal(series.find(s=>s.id==='reference').data.length,2);
+ assert.equal(series.find(s=>s.id==='entry').data.length,1);
  assert.ok(f.calls.every(c=>c.method==='GET'));
 });
 

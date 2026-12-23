@@ -67,6 +67,18 @@ class ChartHistoryTests(unittest.TestCase):
         rows=self.store.read_samples(self.key,self.at-1)
         self.assertEqual([x['entry'] for x in rows],[2,3])
 
+    def test_lighter_history_ignores_only_terminal_path(self):
+        from test_exchange_venues import lighter_config
+        c=lighter_config();c['symbol']=c['pair']['short_symbol']='PAXG'
+        c['mt5'].update(adapter='native',symbol='XAUUSD',terminal_path='D:/new.exe')
+        key=pair_key(c);c['mt5']['terminal_path']='C:/old.exe'
+        self.sample(pair_key(c),self.at,2)
+        for i,(section,field,value) in enumerate([('lighter','account_index',456),('lighter','api_key_index',7),
+                                                ('mt5','account','OTHER'),('mt5','server','OTHER')]):
+            other=copy.deepcopy(c);other[section][field]=value
+            self.sample(pair_key(other),self.at+i+1,9)
+        self.assertEqual([x['entry'] for x in self.store.read_samples(key,self.at-1)],[2])
+
     def test_foreign_account_in_same_bucket_cannot_displace_current_market(self):
         foreign=copy.deepcopy(self.c);foreign['mt5']['server']='OTHER'
         self.sample(self.key,self.at,2)
